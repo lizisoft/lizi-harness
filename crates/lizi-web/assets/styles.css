@@ -2980,3 +2980,17 @@ html[data-detail="balanced"] .turn-status-neutral .usage-summary {
     padding: 18px 20px;
   }
 }
+
+@media (max-width: 760px) {
+  .modal { width: 100%; grid-template-columns: minmax(0, 1fr); }
+  .modal-nav { padding: 8px; }
+  .modal-nav-foot { display: none; }
+  .mnav-btn { padding: 6px; gap: 4px; }
+  .modal-top { padding: 8px 14px; min-height: 44px; }
+  .stab-panel { padding: 14px; }
+  .stab-models-panel { padding: 0; overflow-y: auto; }
+  .models-layout { height: auto; flex: none; grid-template-columns: minmax(0, 1fr); }
+  .provider-col { border-right: 0; border-bottom: 1px solid var(--border); }
+  .provider-list { flex: auto; max-height: 160px; }
+  .editor-col { padding: 14px; overflow: visible; }
+}
