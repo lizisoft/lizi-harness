@@ -1,0 +1,281 @@
+use crate::{routes::build_router, state::AppState};
+use anyhow::{anyhow, Context, Result};
+use lizi_protocol::new_id;
+use lizi_store::EventStore;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, OpenOptions, TryLockError},
+    io,
+    net::{Ipv4Addr, SocketAddrV4},
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+use tokio::{net::TcpListener, task::JoinHandle, time::Instant};
+
+pub(crate) const STUDIO_SERVICE: &str = "lizi-studio";
+const STARTUP_WAIT: Duration = Duration::from_secs(5);
+
+pub struct Studio {
+    pub url: String,
+    /// A new listener owns the workspace lease until the task stops. Reuse returns `None`.
+    pub server: Option<JoinHandle<Result<()>>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Endpoint {
+    port: u16,
+    instance_id: String,
+}
+
+#[derive(Deserialize)]
+struct Health {
+    ok: bool,
+    service: String,
+    instance_id: String,
+}
+
+fn studio_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+/// Returns a bound local listener or reuses the live Studio for the same workspace.
+pub async fn launch(workspace: PathBuf, port: u16) -> Result<Studio> {
+    fs::create_dir_all(&workspace)?;
+    let app_root = workspace
+        .canonicalize()
+        .context("locate Studio workspace")?;
+    let root_store = EventStore::default_in_workspace(&app_root)?;
+    let data_dir = app_root.join(".lizi");
+    let endpoint_path = data_dir.join("studio-endpoint.json");
+    let lease = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_dir.join("studio.lock"))
+        .context("open Studio workspace lease")?;
+    let mut client = None;
+    let deadline = Instant::now() + STARTUP_WAIT;
+
+    loop {
+        match lease.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => {
+                if client.is_none() {
+                    client = Some(health_client()?);
+                }
+                if let Some(url) = probe_existing(&endpoint_path, client.as_ref().unwrap()).await {
+                    return Ok(Studio { url, server: None });
+                }
+                if Instant::now() >= deadline {
+                    return Err(anyhow!(
+                        "当前工作区的 Studio 正在启动或健康检查超时，请稍后重试。"
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(error).context("acquire Studio workspace lease")
+            }
+        }
+    }
+
+    let listener = bind_available(port).await?;
+    let port = listener.local_addr()?.port();
+    let instance_id = new_id("studio");
+    let state = AppState::from_workspace(&app_root, root_store, instance_id.clone());
+    publish_endpoint(&endpoint_path, &Endpoint { port, instance_id })?;
+    let server = tokio::spawn(async move {
+        let _lease = lease;
+        axum::serve(listener, build_router(state)).await?;
+        Ok(())
+    });
+    Ok(Studio {
+        url: studio_url(port),
+        server: Some(server),
+    })
+}
+
+async fn bind_available(preferred: u16) -> Result<TcpListener> {
+    for port in preferred..=u16::MAX {
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        match TcpListener::bind(address).await {
+            Ok(listener) => return Ok(listener),
+            Err(error)
+                if port != 0
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                    ) =>
+            {
+                continue
+            }
+            Err(error) => return Err(error).with_context(|| format!("bind Studio to {address}")),
+        }
+    }
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .context("bind Studio to an available loopback port")
+}
+
+async fn probe_existing(path: &Path, client: &reqwest::Client) -> Option<String> {
+    let endpoint: Endpoint = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    if endpoint.port == 0 {
+        return None;
+    }
+    let url = studio_url(endpoint.port);
+    (probe_health(&url, client).await? == endpoint.instance_id).then_some(url)
+}
+
+fn health_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(400))
+        .build()?)
+}
+
+async fn probe_health(url: &str, client: &reqwest::Client) -> Option<String> {
+    let mut response = client
+        .get(format!("{url}/api/health"))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() + chunk.len() > 4096 {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let health: Health = serde_json::from_slice(&body).ok()?;
+    let suffix = health.instance_id.strip_prefix("studio_")?;
+    (health.ok
+        && health.service == STUDIO_SERVICE
+        && suffix.len() == 12
+        && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then_some(health.instance_id)
+}
+
+fn publish_endpoint(path: &Path, endpoint: &Endpoint) -> Result<()> {
+    let temp = path.with_file_name(format!(".{}.tmp", new_id("studio_endpoint")));
+    let bytes = serde_json::to_vec(endpoint)?;
+    if let Err(error) = fs::write(&temp, bytes).and_then(|()| fs::rename(&temp, path)) {
+        let _ = fs::remove_file(temp);
+        return Err(error).context("publish bound Studio endpoint");
+    }
+    Ok(())
+}
+
+pub async fn serve(workspace: PathBuf, port: u16) -> Result<()> {
+    let Studio { url, server } = launch(workspace, port).await?;
+    println!("=== Lizi Harness Studio v{} ===", env!("CARGO_PKG_VERSION"));
+    println!("URL: {url}");
+    if let Some(server) = server {
+        server.await.context("Studio listener task failed")??;
+    } else if let Err(error) = open_browser(&url) {
+        eprintln!("已复用此工作区的 Studio。浏览器启动失败，请打开 {url}。{error}");
+    }
+    Ok(())
+}
+
+fn open_browser(url: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    let mut browser = Command::new("rundll32.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        browser
+            .arg("url.dll,FileProtocolHandler")
+            .creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(target_os = "macos")]
+    let mut browser = Command::new("open");
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let mut browser = Command::new("xdg-open");
+    lizi_sandbox::strip_sensitive_process_env(&mut browser);
+    browser.arg(url).spawn()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Workspace(PathBuf);
+
+    impl Workspace {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(new_id("lizi_studio_test")))
+        }
+    }
+
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn port(url: &str) -> u16 {
+        reqwest::Url::parse(url).unwrap().port().unwrap()
+    }
+
+    #[tokio::test]
+    async fn simultaneous_launches_share_the_same_workspace_and_release_the_lease() {
+        let root = Workspace::new();
+        let (first, second) = tokio::join!(launch(root.0.clone(), 0), launch(root.0.clone(), 8191));
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(first.url, second.url);
+        assert_ne!(port(&first.url), 0);
+        assert_ne!(first.server.is_some(), second.server.is_some());
+        assert!(probe_health(&first.url, &health_client().unwrap())
+            .await
+            .is_some());
+
+        let server = first.server.or(second.server).unwrap();
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        let replacement = launch(root.0.clone(), 0).await.unwrap();
+        let task = replacement
+            .server
+            .expect("closing the listener releases its lease");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn preferred_port_in_use_switches_to_a_free_local_port() {
+        let foreign = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let foreign_port = foreign.local_addr().unwrap().port();
+        let root = Workspace::new();
+        let studio = launch(root.0.clone(), foreign_port).await.unwrap();
+        assert_ne!(port(&studio.url), foreign_port);
+        assert!(probe_health(&studio.url, &health_client().unwrap())
+            .await
+            .is_some());
+
+        let server = studio.server.unwrap();
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn different_workspaces_use_separate_studio_instances() {
+        let first_root = Workspace::new();
+        let second_root = Workspace::new();
+        let first = launch(first_root.0.clone(), 0).await.unwrap();
+        let second = launch(second_root.0.clone(), port(&first.url)).await.unwrap();
+        assert_ne!(first.url, second.url);
+
+        for studio in [first, second] {
+            let server = studio.server.unwrap();
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+        }
+    }
+}

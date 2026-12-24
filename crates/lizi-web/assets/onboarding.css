@@ -1,0 +1,189 @@
+/* First-run model connection and project settings */
+.welcome:has(> .model-onboarding) {
+  margin-top: clamp(24px, 7vh, 74px);
+}
+
+.main.is-empty .welcome:has(> .model-onboarding) {
+  margin-top: 0;
+}
+
+.model-onboarding {
+  width: min(100%, 530px);
+  margin: 0 auto 20px;
+  padding: 21px 23px 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-sm);
+  text-align: left;
+}
+
+.model-onboarding-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.model-onboarding-icon {
+  display: grid;
+  width: 37px;
+  height: 37px;
+  flex: 0 0 37px;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--bg-soft);
+  color: var(--text);
+}
+
+.model-onboarding-heading h2 {
+  margin: 0 0 4px;
+  color: var(--text);
+  font-size: 16px;
+  line-height: 1.35;
+  font-weight: 650;
+}
+
+.model-onboarding-intro,
+.model-onboarding-hint {
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.model-onboarding-fields {
+  display: grid;
+  grid-template-columns: minmax(140px, 0.85fr) minmax(0, 1.15fr);
+  gap: 10px;
+}
+
+.model-onboarding-field {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.model-onboarding-field[data-field="model"] {
+  grid-column: 1 / -1;
+}
+
+.model-onboarding-field label {
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.model-onboarding-field :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+  padding: 0 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  color-scheme: light dark;
+}
+
+.model-onboarding-field :is(input, select):focus-visible,
+.model-onboarding-offline:focus-visible,
+.model-onboarding-reopen:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.model-onboarding-field :is(input, select):disabled {
+  opacity: 0.7;
+}
+
+.model-onboarding-hint {
+  margin-top: 7px;
+  font-size: 12px;
+}
+
+.model-onboarding-status {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-soft);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.model-onboarding-status.is-error {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.model-onboarding-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 15px;
+}
+
+.model-onboarding-actions button {
+  min-height: 34px;
+}
+
+.model-onboarding-offline,
+.model-onboarding-reopen {
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.model-onboarding-offline:hover,
+.model-onboarding-reopen:hover {
+  background: var(--bg-soft);
+  color: var(--text);
+}
+
+.model-onboarding-offline:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.model-onboarding-reopen {
+  margin-top: 12px;
+}
+
+.repo-map-switch {
+  width: 16px;
+  height: 16px;
+  margin-inline: 7px;
+  flex: 0 0 auto;
+  accent-color: var(--blue);
+  cursor: pointer;
+}
+
+@media (max-width: 520px) {
+  .model-onboarding {
+    padding: 16px;
+  }
+
+  .model-onboarding-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 560px) {
+  .sidebar:not(.collapsed) { max-height: 68dvh; }
+  .welcome:has(> .model-onboarding) { margin-top: 4px; }
+  .welcome:has(> .model-onboarding) > p { margin: 6px auto 12px; font-size: 12px; line-height: 1.55; }
+  .welcome:has(> .model-onboarding) h1 { margin-bottom: 6px; }
+  .model-onboarding { padding: 14px; margin-bottom: 14px; }
+  .model-onboarding-heading { margin-bottom: 12px; }
+}

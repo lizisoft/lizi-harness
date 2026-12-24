@@ -1,0 +1,16 @@
+[package]
+name = "lizi-llm"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+httpdate = "1"
+lizi-context = { path = "../lizi-context" }
+lizi-protocol = { path = "../lizi-protocol" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

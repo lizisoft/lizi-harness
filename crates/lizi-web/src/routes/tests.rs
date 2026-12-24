@@ -1,0 +1,707 @@
+use super::*;
+use crate::{
+    is_masked_api_key, mask_api_key,
+    security::{is_loopback_host, is_loopback_origin, redact_config, restore_masked_keys},
+    state::McpPool,
+};
+use anyhow::anyhow;
+use axum::{
+    body::{to_bytes, Body},
+    extract::{Path, Request},
+    http::{header, HeaderValue, Method, StatusCode},
+    response::Response,
+};
+use lizi_protocol::{
+    new_id, ApprovalDecision, EventKind, ExecutionMode, OutputDetail, SessionKind, SessionMeta,
+    TraceEvent, TurnStatus, Usage,
+};
+use lizi_runtime::{RunControl, TurnOutcome};
+use lizi_sandbox::{CheckpointManager, ProcessManager};
+use lizi_store::{EventStore, HarnessConfig, McpServerConfig};
+use std::{
+    collections::HashMap,
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
+};
+use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
+use tower::ServiceExt;
+
+struct TestWorkspace(PathBuf);
+
+impl TestWorkspace {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(new_id("lizi_web_test"));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn app_state(&self) -> AppState {
+        AppState {
+            instance_id: "test-instance".into(),
+            root_store: EventStore::new(self.0.join("store")).unwrap(),
+            general_workspace: self.0.clone(),
+            active_workspace: Arc::new(RwLock::new(None)),
+            active_runs: Arc::new(Mutex::new(HashMap::new())),
+            processes: Arc::new(ProcessManager::new()),
+            mcp_pool: Arc::new(AsyncMutex::new(McpPool::default())),
+        }
+    }
+}
+
+impl Drop for TestWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn chat_done_reports_every_terminal_status_and_failure_details() {
+    for (status, serialized, ok) in [
+        (TurnStatus::Verified, "verified", true),
+        (TurnStatus::Unverified, "unverified", true),
+        (TurnStatus::VerificationFailed, "verification_failed", false),
+        (TurnStatus::BudgetExhausted, "budget_exhausted", false),
+        (TurnStatus::Aborted, "aborted", false),
+        (TurnStatus::Error, "error", false),
+    ] {
+        let result = chat_done_payload(
+            Ok(TurnOutcome {
+                status,
+                verification_failure: (status == TurnStatus::VerificationFailed)
+                    .then(|| "verification command failed".into()),
+                session_id: "session".into(),
+                final_answer: if status == TurnStatus::Error {
+                    "provider failed"
+                } else {
+                    "Done"
+                }
+                .into(),
+                steps: 2,
+                total_usage: Usage {
+                    input_tokens: 400,
+                    raw_input_tokens: 1000,
+                    cache_read_tokens: 600,
+                    estimated: true,
+                    price_table_version: Some("test-price-table".into()),
+                    ..Usage::default()
+                },
+                budget_stopped: status == TurnStatus::BudgetExhausted,
+                aborted: status == TurnStatus::Aborted,
+            }),
+            "session",
+        );
+        assert_eq!(result["status"], serialized);
+        assert_eq!(result["ok"], ok);
+        assert_eq!(result["aborted"], status == TurnStatus::Aborted);
+        assert_eq!(result["usage"]["raw_input_tokens"], 1000);
+        assert_eq!(result["usage"]["input_tokens"], 400);
+        assert_eq!(result["usage"]["cache_read_tokens"], 600);
+        assert_eq!(result["usage"]["estimated"], true);
+        assert_eq!(result["usage"]["price_table_version"], "test-price-table");
+        if status == TurnStatus::VerificationFailed {
+            assert_eq!(
+                result["verification_failure"],
+                "verification command failed"
+            );
+        }
+        if status == TurnStatus::Error {
+            assert_eq!(result["error"], "provider failed");
+        }
+    }
+
+    let broken = chat_done_payload(Err(anyhow!("trace write failed")), "session");
+    assert_eq!(broken["session_id"], "session");
+    assert_eq!(broken["status"], "error");
+    assert_eq!(broken["ok"], false);
+    assert_eq!(broken["error"], "trace write failed");
+}
+
+#[tokio::test]
+async fn general_chat_stream_skips_configured_mcp_and_reports_its_terminal_status() {
+    let temp = TestWorkspace::new();
+    let state = temp.app_state();
+    let mut config = HarnessConfig::default();
+    assert_eq!(config.execution_mode, ExecutionMode::Ask);
+    config.mcp_servers.push(McpServerConfig {
+        name: "test-server".into(),
+        command: temp
+            .0
+            .join("unavailable-server")
+            .to_string_lossy()
+            .into_owned(),
+        args: Vec::new(),
+        env: HashMap::new(),
+        enabled: true,
+    });
+    state.root_store.save_config(&config).unwrap();
+    let request: ChatStreamReq = serde_json::from_value(json!({
+        "prompt": "Hello",
+        "profile_id": "mock",
+    }))
+    .unwrap();
+    let response = chat_stream(State(state.clone()), Json(request)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        to_bytes(response.into_body(), 256 * 1024),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let body = std::str::from_utf8(&body).unwrap();
+    let done = body
+        .split("\n\n")
+        .find_map(|event| {
+            let (name, data) = event.split_once('\n')?;
+            (name == "event: done").then(|| data.strip_prefix("data: ").unwrap())
+        })
+        .unwrap();
+    let done: Value = serde_json::from_str(done).unwrap();
+    assert_eq!(done["status"], "unverified");
+    assert_eq!(done["ok"], true);
+    assert!(!state.mcp_pool.lock().await.initialized);
+}
+
+#[tokio::test]
+async fn rewind_web_endpoint_blocks_active_runs_and_appends_audited_restore() {
+    let temp = TestWorkspace::new();
+    let state = temp.app_state();
+    let session_id = new_id("session");
+    let file = temp.0.join("document.txt");
+    fs::write(&file, "before edit").unwrap();
+    let checkpoint_id = CheckpointManager::new(state.root_store.checkpoints_dir(&session_id))
+        .write_checked(&file, Some(b"before edit"), b"after edit", "test edit")
+        .unwrap();
+    let snapshot = TraceEvent::new(
+        &session_id,
+        None,
+        EventKind::CheckpointCreated {
+            checkpoint_id: checkpoint_id.clone(),
+            path: "document.txt".into(),
+            reason: "test edit".into(),
+        },
+    );
+    state.root_store.append(&snapshot).unwrap();
+
+    state
+        .active_runs
+        .lock()
+        .unwrap()
+        .insert(session_id.clone(), RunControl::new());
+    let request = || {
+        Json(RewindReq {
+            checkpoint_id: checkpoint_id.clone(),
+        })
+    };
+    let busy = rewind_checkpoint(State(state.clone()), Path(session_id.clone()), request()).await;
+    assert_eq!(busy.status(), StatusCode::CONFLICT);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "after edit");
+    assert_eq!(state.root_store.load_events(&session_id).unwrap().len(), 1);
+
+    state.active_runs.lock().unwrap().remove(&session_id);
+    let restored =
+        rewind_checkpoint(State(state.clone()), Path(session_id.clone()), request()).await;
+    assert_eq!(restored.status(), StatusCode::OK);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "before edit");
+    let events = state.root_store.load_events(&session_id).unwrap();
+    let recorded = events.last().unwrap();
+    assert_eq!(recorded.parent_id.as_ref(), Some(&snapshot.event_id));
+    assert!(matches!(&recorded.kind, EventKind::CheckpointRewound {
+        checkpoint_id: id, restored_files: 1,
+    } if id == &checkpoint_id));
+}
+
+#[tokio::test]
+async fn closing_sse_denies_pending_approval_without_aborting_the_turn() {
+    let (trace, source) = broadcast::channel(1);
+    let (client, stream) = mpsc::channel(1);
+    let control = RunControl::new();
+    let decision = control.register_approval("pending");
+    let forwarder = tokio::spawn(forward_chat_trace(source, client, control.clone()));
+
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(1), forwarder)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(trace.receiver_count(), 0);
+    assert_eq!(
+        decision.await.unwrap_or(ApprovalDecision::Deny),
+        ApprovalDecision::Deny
+    );
+    assert!(!control.is_aborted());
+}
+
+#[tokio::test]
+async fn lagged_sse_denies_lost_approval_and_keeps_forwarding_trace() {
+    let (trace, source) = broadcast::channel(1);
+    let (client, mut stream) = mpsc::channel(1);
+    let control = RunControl::new();
+    let decision = control.register_approval("lost");
+    for reason in ["missed trace", "latest trace"] {
+        trace
+            .send(TraceEvent::new(
+                "session",
+                None,
+                EventKind::Error {
+                    message: reason.into(),
+                },
+            ))
+            .unwrap();
+    }
+    let forwarder = tokio::spawn(forward_chat_trace(source, client, control.clone()));
+
+    let decision = tokio::time::timeout(Duration::from_secs(1), decision)
+        .await
+        .unwrap();
+    assert_eq!(
+        decision.unwrap_or(ApprovalDecision::Deny),
+        ApprovalDecision::Deny
+    );
+    assert!(stream.recv().await.is_some());
+    assert!(!control.is_aborted());
+    drop(trace);
+    forwarder.await.unwrap();
+}
+
+#[test]
+fn api_key_masking_and_restoration_round_trip() {
+    assert_eq!(mask_api_key(""), "");
+    assert_eq!(mask_api_key("short"), "••••••••");
+    let masked = mask_api_key("sk-live-1234567890abcd");
+    assert!(is_masked_api_key(&masked));
+    assert!(masked.starts_with("sk-l"));
+    assert!(masked.ends_with("abcd"));
+    assert!(!masked.contains("1234567890"));
+
+    let mut stored = HarnessConfig::default();
+    stored.profiles[0].api_key = "sk-real-secret-value-9999".into();
+
+    let mut incoming = redact_config(&stored);
+    assert!(is_masked_api_key(&incoming.profiles[0].api_key));
+    assert_ne!(incoming.profiles[0].api_key, "sk-real-secret-value-9999");
+
+    // Unchanged masked key must restore the real key on save
+    restore_masked_keys(&mut incoming, &stored).unwrap();
+    assert_eq!(incoming.profiles[0].api_key, "sk-real-secret-value-9999");
+
+    // Replacing with a brand-new key must keep the new key
+    let mut updated = redact_config(&stored);
+    updated.profiles[0].api_key = "sk-brand-new-key-0001".into();
+    restore_masked_keys(&mut updated, &stored).unwrap();
+    assert_eq!(updated.profiles[0].api_key, "sk-brand-new-key-0001");
+}
+
+#[test]
+fn loopback_host_and_origin_guards_reject_external_domains() {
+    assert!(is_loopback_host("127.0.0.1:7860"));
+    assert!(is_loopback_host("localhost:7860"));
+    assert!(is_loopback_host("[::1]:7860"));
+    assert!(!is_loopback_host("evil.com:7860"));
+    assert!(!is_loopback_host("127.0.0.1.evil.com"));
+
+    assert!(is_loopback_origin("http://127.0.0.1:7860"));
+    assert!(is_loopback_origin("http://localhost:7860"));
+    assert!(is_loopback_origin("http://[::1]:7860"));
+    assert!(!is_loopback_origin("https://evil.example.com"));
+    assert!(!is_loopback_origin("null"));
+}
+
+fn request(method: Method, uri: &str, body: Option<Value>) -> Request {
+    let builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "localhost:7860");
+    if let Some(body) = body {
+        builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    }
+}
+
+async fn send(router: &Router, req: Request) -> Response {
+    router.clone().oneshot(req).await.unwrap()
+}
+
+async fn read_json(response: Response) -> Value {
+    serde_json::from_slice(&to_bytes(response.into_body(), 256 * 1024).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn session_list_respects_archive_selection_and_hides_internal_sessions() {
+    let temp = TestWorkspace::new();
+    let state = temp.app_state();
+    for (id, kind, archived) in [
+        ("active", SessionKind::Chat, false),
+        ("archived", SessionKind::Chat, true),
+        ("internal", SessionKind::Internal, false),
+    ] {
+        state
+            .root_store
+            .append(&TraceEvent::new(
+                id,
+                None,
+                EventKind::SessionStarted {
+                    provider: "mock".into(),
+                    model: "mock".into(),
+                    workspace: ".".into(),
+                    forked_from: None,
+                },
+            ))
+            .unwrap();
+        state
+            .root_store
+            .save_meta(
+                id,
+                &SessionMeta {
+                    kind,
+                    archived,
+                    ..SessionMeta::default()
+                },
+            )
+            .unwrap();
+    }
+
+    let router = build_router(state);
+    for (uri, expected_id) in [
+        ("/api/sessions", "active"),
+        ("/api/sessions?archived=true", "archived"),
+    ] {
+        let response = send(&router, request(Method::GET, uri, None)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json(response).await;
+        let sessions = body["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["session_id"], expected_id);
+    }
+}
+
+#[tokio::test]
+async fn health_is_loopback_only_and_contains_the_instance_identity() {
+    let temp = TestWorkspace::new();
+    let router = build_router(temp.app_state());
+    let healthy = send(&router, request(Method::GET, "/api/health", None)).await;
+    assert_eq!(healthy.status(), StatusCode::OK);
+    let body = read_json(healthy).await;
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["service"], STUDIO_SERVICE);
+    assert_eq!(body["instance_id"], "test-instance");
+    assert!(body.get("workspace").is_none());
+
+    for (name, value) in [
+        ("host", "external.invalid"),
+        ("origin", "https://external.invalid"),
+        ("sec-fetch-site", "cross-site"),
+    ] {
+        let mut req = request(Method::GET, "/api/health", None);
+        req.headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+        assert_eq!(
+            send(&router, req).await.status(),
+            StatusCode::FORBIDDEN,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn config_round_trips_preferences_and_keeps_keys_bound_to_their_saved_endpoint() {
+    let temp = TestWorkspace::new();
+    let state = temp.app_state();
+    let router = build_router(state.clone());
+    let mut cfg = HarnessConfig::default();
+    let profile = cfg
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.id == "openai")
+        .unwrap();
+    const SYNTHETIC_KEY: &str = "sk-synthetic-for-web-route-tests-12345";
+    profile.api_key = SYNTHETIC_KEY.into();
+    state.root_store.save_config(&cfg).unwrap();
+
+    let response = send(&router, request(Method::GET, "/api/config", None)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload = read_json(response).await;
+    assert!(!payload.to_string().contains(SYNTHETIC_KEY));
+    let mut inbound: HarnessConfig = serde_json::from_value(payload["config"].clone()).unwrap();
+    let incoming = inbound
+        .profiles
+        .iter()
+        .find(|profile| profile.id == "openai")
+        .unwrap();
+    assert!(is_masked_api_key(&incoming.api_key));
+    let mut foreign = incoming.clone();
+    foreign.api_base = "http://127.0.0.1:1/v1".into();
+
+    let model_test = send(
+        &router,
+        request(
+            Method::POST,
+            "/api/config/test",
+            Some(json!({"profile": foreign})),
+        ),
+    )
+    .await;
+    assert_eq!(model_test.status(), StatusCode::BAD_REQUEST);
+    let model_discovery = send(&router, request(Method::POST, "/api/config/models", Some(json!({
+        "profile_id": foreign.id, "provider": foreign.provider, "api_base": foreign.api_base, "api_key": foreign.api_key,
+    })))).await;
+    assert_eq!(model_discovery.status(), StatusCode::BAD_REQUEST);
+
+    let mut tampered = inbound.clone();
+    tampered
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.id == "openai")
+        .unwrap()
+        .api_base = foreign.api_base;
+    let save = send(
+        &router,
+        request(
+            Method::POST,
+            "/api/config",
+            Some(serde_json::to_value(&tampered).unwrap()),
+        ),
+    )
+    .await;
+    assert_eq!(save.status(), StatusCode::BAD_REQUEST);
+    inbound.output_detail = OutputDetail::Concise;
+    inbound.repo_map_enabled = false;
+    let save = send(
+        &router,
+        request(
+            Method::POST,
+            "/api/config",
+            Some(serde_json::to_value(&inbound).unwrap()),
+        ),
+    )
+    .await;
+    assert_eq!(save.status(), StatusCode::OK);
+    let body = read_json(save).await;
+    assert_eq!(body["config"]["output_detail"], "concise");
+    assert_eq!(body["config"]["repo_map_enabled"], false);
+    assert!(!body.to_string().contains(SYNTHETIC_KEY));
+    let stored = state.root_store.load_config();
+    assert_eq!(
+        stored
+            .profiles
+            .iter()
+            .find(|profile| profile.id == "openai")
+            .unwrap()
+            .api_key,
+        SYNTHETIC_KEY
+    );
+}
+
+#[tokio::test]
+async fn project_route_switches_workspaces_and_returns_to_general_chat() {
+    let temp = TestWorkspace::new();
+    let state = temp.app_state();
+    let router = build_router(state.clone());
+    let mut project_ids = Vec::new();
+    for name in ["项目 甲", "项目 乙"] {
+        let path = temp.0.join(name);
+        fs::create_dir(&path).unwrap();
+        let added = send(
+            &router,
+            request(
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": name, "path": path })),
+            ),
+        )
+        .await;
+        assert_eq!(added.status(), StatusCode::OK);
+        let body = read_json(added).await;
+        assert_eq!(body["has_project"], true);
+        assert_eq!(body["project"]["name"], name);
+        project_ids.push(body["project"]["id"].as_str().unwrap().to_owned());
+    }
+    let switch = send(
+        &router,
+        request(
+            Method::POST,
+            "/api/projects/select",
+            Some(json!({"project_id": project_ids[0]})),
+        ),
+    )
+    .await;
+    assert_eq!(switch.status(), StatusCode::OK);
+    let selected = read_json(switch).await;
+    assert_eq!(selected["project"]["name"], "项目 甲");
+    assert!(state
+        .current_project_workspace()
+        .unwrap()
+        .ends_with("项目 甲"));
+    let exit = send(
+        &router,
+        request(
+            Method::POST,
+            "/api/projects/select",
+            Some(json!({"project_id": null})),
+        ),
+    )
+    .await;
+    assert_eq!(exit.status(), StatusCode::OK);
+    let general = read_json(exit).await;
+    assert_eq!(general["has_project"], false);
+    assert_eq!(general["projects"].as_array().unwrap().len(), 2);
+    let cfg = read_json(send(&router, request(Method::GET, "/api/config", None)).await).await;
+    assert_eq!(cfg["has_project"], false);
+    assert_eq!(cfg["workspace"], "");
+    assert!(state.current_project_workspace().is_none());
+}
+
+async fn chat_prefix(router: &Router, detail: Option<OutputDetail>) -> String {
+    let response = send(
+        router,
+        request(
+            Method::POST,
+            "/api/chat/stream",
+            Some(json!({
+                "prompt": "Hello", "profile_id": "mock", "output_detail": detail,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        to_bytes(response.into_body(), 256 * 1024),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let text = std::str::from_utf8(&body).unwrap();
+    let mut prefix = None;
+    let mut done = None;
+    for frame in text.split("\n\n") {
+        let Some((event, payload)) = frame.split_once("\ndata: ") else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(payload).unwrap();
+        if event == "event: trace" && value["kind"]["type"] == "llm_request_started" {
+            prefix = value["kind"]["prefix_hash"].as_str().map(str::to_owned);
+        } else if event == "event: done" {
+            done = Some(value);
+        }
+    }
+    assert_eq!(done.unwrap()["status"], "unverified");
+    prefix.unwrap()
+}
+
+#[tokio::test]
+async fn chat_sse_applies_request_detail_override_and_the_saved_default() {
+    let temp = TestWorkspace::new();
+    let state = temp.app_state();
+    let router = build_router(state.clone());
+    let mut config = HarnessConfig::default();
+    config.output_detail = OutputDetail::Concise;
+    state.root_store.save_config(&config).unwrap();
+
+    let concise = chat_prefix(&router, None).await;
+    let detailed = chat_prefix(&router, Some(OutputDetail::Detailed)).await;
+    assert_ne!(concise, detailed);
+    config.output_detail = OutputDetail::Detailed;
+    state.root_store.save_config(&config).unwrap();
+    assert_eq!(chat_prefix(&router, None).await, detailed);
+    assert_eq!(
+        chat_prefix(&router, Some(OutputDetail::Concise)).await,
+        concise
+    );
+}
+
+#[tokio::test]
+async fn git_diff_omits_private_store_files_and_hard_links_from_working_tree_and_index() {
+    let mut probe = std::process::Command::new("git");
+    lizi_sandbox::strip_sensitive_process_env(&mut probe);
+    if probe
+        .arg("--version")
+        .output()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return;
+    }
+    let temp = TestWorkspace::new();
+    let workspace = temp.0.join("repository");
+    fs::create_dir_all(workspace.join(".lizi")).unwrap();
+    fs::create_dir_all(workspace.join("nested/.lizi")).unwrap();
+    let git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        lizi_sandbox::strip_sensitive_process_env(&mut command);
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=.git/fixture-hooks",
+                "-c",
+                "core.autocrlf=false",
+            ])
+            .args(args)
+            .current_dir(&workspace);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "fixture git command {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    let files = [
+        "public.txt",
+        ".lizi/config.json",
+        "nested/.lizi/config.json",
+    ];
+    for file in files {
+        fs::write(workspace.join(file), "synthetic-start\n").unwrap();
+    }
+    fs::hard_link(workspace.join(files[2]), workspace.join("private-alias.json")).unwrap();
+    git(&["add", "--force", "--", "."]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    fs::write(workspace.join("public.txt"), "visible-change\n").unwrap();
+    for file in &files[1..] {
+        fs::write(workspace.join(file), "synthetic-private-marker\n").unwrap();
+    }
+    let state = temp.app_state();
+    *state.active_workspace.write().unwrap() = Some(workspace.clone());
+    let router = build_router(state);
+    for staged in [false, true] {
+        if staged {
+            git(&["add", "--", "."]);
+        }
+        let response = send(&router, request(Method::GET, "/api/git/diff", None)).await;
+        let body = read_json(response).await;
+        assert_eq!(body["is_git_repo"], true);
+        assert_eq!(body["files"].as_array().unwrap().len(), 1);
+        assert_eq!(body["files"][0]["path"], "public.txt");
+        let diff = body["diff"].as_str().unwrap();
+        assert!(diff.contains("visible-change"));
+        assert!(!diff.contains(".lizi"));
+        assert!(!diff.contains("synthetic-private-marker"));
+    }
+}

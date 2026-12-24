@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lizi-protocol",
+    "crates/lizi-store",
+    "crates/lizi-context",
+    "crates/lizi-llm",
+    "crates/lizi-sandbox",
+    "crates/lizi-tools",
+    "crates/lizi-runtime",
+    "crates/lizi-web",
+    "crates/lizi-cli",
+]
+
+[workspace.package]
+version = "1.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = "0.3"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+similar = "2.6"
+tokio = { version = "1.42", features = ["full"] }
+tokio-stream = "0.1"
+uuid = { version = "1.11", features = ["v4", "serde"] }

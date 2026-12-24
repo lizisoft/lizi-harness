@@ -1,0 +1,36 @@
+[package]
+name = "lizi-cli"
+version.workspace = true
+edition.workspace = true
+default-run = "lizi"
+
+[[bin]]
+name = "lizi"
+path = "src/main.rs"
+
+[[bin]]
+name = "lizi-studio"
+path = "src/bin/lizi-studio.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+lizi-llm = { path = "../lizi-llm" }
+lizi-protocol = { path = "../lizi-protocol" }
+lizi-runtime = { path = "../lizi-runtime" }
+lizi-sandbox = { path = "../lizi-sandbox" }
+lizi-store = { path = "../lizi-store" }
+lizi-tools = { path = "../lizi-tools" }
+lizi-web = { path = "../lizi-web" }
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

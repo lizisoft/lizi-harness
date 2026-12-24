@@ -1,0 +1,17 @@
+[package]
+name = "lizi-runtime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+lizi-context = { path = "../lizi-context" }
+lizi-llm = { path = "../lizi-llm" }
+lizi-protocol = { path = "../lizi-protocol" }
+lizi-sandbox = { path = "../lizi-sandbox" }
+lizi-store = { path = "../lizi-store" }
+lizi-tools = { path = "../lizi-tools" }
+serde_json.workspace = true
+tokio.workspace = true

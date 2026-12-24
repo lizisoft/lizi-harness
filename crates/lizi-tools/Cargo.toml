@@ -1,0 +1,18 @@
+[package]
+name = "lizi-tools"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+ignore = "0.4"
+lizi-protocol = { path = "../lizi-protocol" }
+lizi-sandbox = { path = "../lizi-sandbox" }
+lizi-store = { path = "../lizi-store" }
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tokio.workspace = true

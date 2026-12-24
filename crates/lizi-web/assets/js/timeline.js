@@ -1,0 +1,769 @@
+function createTimeline({
+  $, session, ICONS, showToast, escapeHtml, renderMarkdown, wireCopyButtons, formatDiffHtml,
+  formatUsage, getActiveProject, getOutputDetail, cleanPathDisplay = (path) => path,
+  onSubmit, onFork, onRenderWelcome,
+}) {
+  const outputDetail = () => (typeof getOutputDetail === 'function' ? getOutputDetail() : 'balanced');
+
+  const TOOL_FRIENDLY_LABELS = {
+    read_file: '查看文件',
+    apply_patch: '修改文件',
+    search_files: '搜索内容',
+    exec_cmd: '运行命令',
+    read_artifact: '查看完整输出',
+    web_fetch: '读取网页',
+    web_search: '联网搜索',
+    bg_exec: '启动后台任务',
+    bg_logs: '查看后台日志',
+    bg_input: '发送终端输入',
+    bg_stop: '停止后台任务',
+    git_status_diff: '查看代码变更',
+    spawn_subagent: '分派子任务',
+    save_memory: '记住偏好',
+    recall_memory: '检索记忆',
+  };
+
+  function friendlyToolLabel(name) {
+    if (typeof name !== 'string' || !name) return '执行操作';
+    if (name.startsWith('mcp__')) {
+      const parts = name.split('__');
+      return parts.length >= 3 ? `扩展工具 · ${parts.slice(2).join('__')}` : '扩展工具';
+    }
+    return Object.hasOwn(TOOL_FRIENDLY_LABELS, name) ? TOOL_FRIENDLY_LABELS[name] : name;
+  }
+
+  function friendlyToolSummary(call) {
+    const args = call?.arguments || {};
+    if (typeof args.path === 'string' && args.path.trim()) return cleanPathDisplay(args.path.trim());
+    if (typeof args.query === 'string' && args.query.trim()) return args.query.trim();
+    if (typeof args.url === 'string' && args.url.trim()) return args.url.trim();
+    if (typeof args.command === 'string' && args.command.trim()) {
+      const oneLine = args.command.replace(/\s+/g, ' ').trim();
+      return oneLine.length > 72 ? oneLine.slice(0, 72) + '…' : oneLine;
+    }
+    if (typeof args.task === 'string' && args.task.trim()) {
+      const t = args.task.trim();
+      return t.length > 64 ? t.slice(0, 64) + '…' : t;
+    }
+    if (typeof args.content === 'string' && args.content.trim()) {
+      const c = args.content.trim();
+      return c.length > 60 ? c.slice(0, 60) + '…' : c;
+    }
+    if (typeof args.proc_id === 'string' && args.proc_id.trim()) return args.proc_id.trim();
+    return '';
+  }
+
+  function formatDurationShort(ms) {
+    if (typeof ms !== 'number' || Number.isNaN(ms)) return '';
+    return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
+  }
+  const TURN_STATUS_META = {
+    verified: { label: '验证通过', style: 'verified' },
+    unverified: { label: '未验证', style: 'neutral' },
+    verification_failed: { label: '验证失败', style: 'error' },
+    budget_exhausted: { label: '运行预算已用完', style: 'error' },
+    aborted: { label: '任务已中断', style: 'neutral' },
+    error: { label: '运行出错', style: 'error' },
+    disconnected: { label: '未收到任务终态', style: 'error' },
+  };
+
+  // ==================== TIMELINE CARDS (Tools, Approvals, Subagents, Stats) ====================
+  function timeOfDayGreeting() {
+    const h = new Date().getHours();
+    if (h >= 5 && h < 12) return '早上好';
+    if (h >= 12 && h < 14) return '中午好';
+    if (h >= 14 && h < 18) return '下午好';
+    return '晚上好';
+  }
+
+  function ensureInner() {
+    $('mainPane')?.classList.remove('is-empty');
+    const tl = $('timeline');
+    let inner = tl.querySelector('.timeline-inner');
+    if (!inner) {
+      tl.innerHTML = '<div class="timeline-inner"></div>';
+      inner = tl.querySelector('.timeline-inner');
+    }
+    return inner;
+  }
+
+  function renderWelcome() {
+    $('mainPane')?.classList.add('is-empty');
+    const active = getActiveProject();
+    const greeting = timeOfDayGreeting();
+    if (active) {
+      $('timeline').innerHTML = `
+        <div class="welcome">
+          <h1>${greeting}，想一起完成什么？</h1>
+          <p>当前项目：<strong>${escapeHtml(active.name)}</strong> · 可阅读代码、修改文件并查看变更</p>
+          <div class="quick-prompts">
+            <button class="quick-chip" data-p="请先浏览当前项目结构，用清晰的表格总结各个模块的作用。">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              <span>总结当前项目结构</span>
+            </button>
+            <button class="quick-chip" data-p="帮我排查最近改动中可能存在的边界问题或隐患。">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span>代码审查与隐患排查</span>
+            </button>
+            <button class="quick-chip" data-p="检查当前仓库的 Git 状态与未提交变更。">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+              <span>查看 Git 变更</span>
+            </button>
+          </div>
+        </div>
+      `;
+    } else {
+      $('timeline').innerHTML = `
+        <div class="welcome">
+          <h1>${greeting}，有什么可以帮你？</h1>
+          <p>直接提问、查网页或发图片；想改代码时，点左侧「+」选择本地文件夹。</p>
+          <div class="quick-prompts">
+            <button class="quick-chip" data-p="帮我联网检索今天 AI 领域最值得关注的几条动态并简要总结。">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+              <span>联网查最新动态</span>
+            </button>
+            <button class="quick-chip" data-p="帮我把今天的待办事项按轻重缓急排个序，请先问我有哪些事。">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+              <span>安排今天的任务</span>
+            </button>
+            <button class="quick-chip" data-p="帮我润色一段文字，保留原意，让它读起来更自然。请先让我发原文。">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+              <span>润色文字</span>
+            </button>
+          </div>
+        </div>
+      `;
+    }
+    $('timeline').querySelectorAll('.quick-chip').forEach((b) => {
+      b.addEventListener('click', () => {
+        $('promptInput').value = b.dataset.p;
+        onSubmit();
+      });
+    });
+    onRenderWelcome?.();
+  }
+
+  function createThinkingBlock(text = '', expanded = false) {
+    const box = document.createElement('div');
+    box.className = 'thinking-box';
+    box.innerHTML = `
+      <div class="thinking-head">
+        <span>思考过程</span>
+        <span class="th-arrow btn-svg">${expanded ? ICONS.chevronDown : ICONS.chevronRight}</span>
+      </div>
+      <div class="thinking-body ${expanded ? '' : 'hidden'}"></div>
+    `;
+    box.querySelector('.thinking-body').textContent = text;
+    box.querySelector('.thinking-head').addEventListener('click', () => {
+      const b = box.querySelector('.thinking-body');
+      const hidden = b.classList.toggle('hidden');
+      box.querySelector('.th-arrow').innerHTML = hidden ? ICONS.chevronRight : ICONS.chevronDown;
+    });
+    return box;
+  }
+
+  function buildReplyFooter(rawText, usage, latencyMs) {
+    const foot = document.createElement('div');
+    foot.className = 'msg-footer';
+
+    const parts = [];
+    if (usage && latencyMs > 0 && usage.output_tokens > 0) {
+      const tps = (usage.output_tokens / (latencyMs / 1000)).toFixed(1);
+      parts.push(`${tps} tok/s`);
+    }
+    if (usage) parts.push(formatUsage(usage));
+
+    foot.innerHTML = `
+      <button class="mf-btn" data-act="copy" title="复制回复">复制</button>
+      <button class="mf-btn" data-act="fork" title="从此对话分叉出新分支">分叉</button>
+    `;
+
+    if (parts.length) {
+      const stats = document.createElement('span');
+      stats.className = 'mf-stat';
+      stats.textContent = parts.join(' · ');
+      foot.appendChild(stats);
+    }
+
+    foot.querySelector('[data-act="copy"]').addEventListener('click', () => {
+      navigator.clipboard?.writeText(rawText || '');
+      showToast('已复制');
+    });
+    foot.querySelector('[data-act="fork"]').addEventListener('click', onFork);
+    return foot;
+  }
+
+  function createProcessGroup(running = false) {
+    const group = document.createElement('div');
+    group.className = 'process-group';
+    group.innerHTML = `
+      <div class="process-head" role="button" tabindex="0" aria-expanded="false">
+        <div class="process-left">
+          <span class="t-dot ${running ? 'run' : 'ok'}"></span>
+          <span class="process-summary">${running ? '正在思考…' : '执行过程'}</span>
+          <span class="process-failure" hidden></span>
+        </div>
+        <span class="process-right">
+          <span class="process-meta"></span>
+          <span class="pg-arrow btn-svg">${ICONS.chevronRight}</span>
+        </span>
+      </div>
+      <div class="process-body hidden"></div>
+    `;
+    const body = group.querySelector('.process-body');
+    const arrow = group.querySelector('.pg-arrow');
+    const head = group.querySelector('.process-head');
+    const toggle = () => {
+      const hidden = body.classList.toggle('hidden');
+      arrow.innerHTML = hidden ? ICONS.chevronRight : ICONS.chevronDown;
+      head.setAttribute('aria-expanded', String(!hidden));
+    };
+    head.addEventListener('click', toggle);
+    head.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      toggle();
+    });
+    const state = {
+      steps: 0,
+      failureCount: 0,
+      lastFailure: '',
+      totalMs: 0,
+      lastLabel: '',
+      running,
+    };
+    const refresh = () => {
+      const dot = group.querySelector('.t-dot');
+      dot.className = 't-dot ' + (state.failureCount ? 'err' : (state.running ? 'run' : 'ok'));
+      group.classList.toggle('failed', state.failureCount > 0);
+      const failure = group.querySelector('.process-failure');
+      failure.hidden = state.failureCount === 0;
+      failure.textContent = state.failureCount > 1
+        ? `${state.failureCount} 项失败 · ${state.lastFailure}`
+        : state.lastFailure;
+      failure.title = failure.textContent;
+      const sumEl = group.querySelector('.process-summary');
+      const metaEl = group.querySelector('.process-meta');
+      if (state.running) {
+        if (state.lastLabel) {
+          sumEl.textContent = state.steps > 1
+            ? `正在处理：${state.lastLabel}（已执行 ${state.steps} 步）`
+            : `正在处理：${state.lastLabel}`;
+        } else {
+          sumEl.textContent = '正在思考…';
+        }
+        metaEl.textContent = state.totalMs > 0 ? formatDurationShort(state.totalMs) : '';
+      } else {
+        if (state.steps > 0) {
+          sumEl.textContent = state.failureCount
+            ? `已执行 ${state.steps} 个步骤`
+            : `已思考并执行 ${state.steps} 个步骤`;
+        } else {
+          sumEl.textContent = '已思考（点击查看）';
+        }
+        metaEl.textContent = state.totalMs > 0 ? formatDurationShort(state.totalMs) : '';
+      }
+    };
+    return {
+      el: group,
+      addThinking(el) {
+        body.appendChild(el);
+        refresh();
+      },
+      addStep(el, label) {
+        state.steps += 1;
+        state.lastLabel = label || '';
+        body.appendChild(el);
+        refresh();
+      },
+      recordResult(ok, durationMs, failureLabel, output) {
+        if (ok === false) {
+          state.failureCount += 1;
+          const firstLine = typeof output === 'string' ? output.trim().split(/\r?\n/, 1)[0] : '';
+          const friendly = /target text .* has \d+ matches/.test(firstLine) ? '找到多处相同内容，请补充上下文'
+            : firstLine.includes('target text not found') ? '未找到指定内容'
+            : firstLine.includes('file version conflict') ? '文件已被修改，请先重新读取'
+            : firstLine.includes('User denied') ? '本次操作未获批准'
+            : firstLine.replace(/^(?:Tool error|Hook blocked tool call):\s*/i, '');
+          const excerpt = friendly.length > 88 ? `${friendly.slice(0, 88)}…` : friendly;
+          state.lastFailure = excerpt ? `${failureLabel} · ${excerpt}` : failureLabel;
+        }
+        if (Number.isFinite(durationMs)) {
+          state.totalMs += durationMs;
+        }
+        refresh();
+      },
+      finish() {
+        state.running = false;
+        refresh();
+      },
+    };
+  }
+
+  function createToolCard(call, detail = outputDetail()) {
+    const label = detail === 'detailed' ? call.name : friendlyToolLabel(call.name);
+    const summary = detail === 'detailed'
+      ? JSON.stringify(call.arguments)
+      : friendlyToolSummary(call);
+    const card = document.createElement('div');
+    card.className = 'tool-card';
+    card.innerHTML = `
+      <div class="tool-head">
+        <div class="tool-left">
+          <span class="t-dot run"></span>
+          <span class="tool-name">${escapeHtml(label)}</span>
+          ${summary ? `<span class="tool-args">${escapeHtml(summary)}</span>` : ''}
+        </div>
+        <span class="tool-right">处理中…</span>
+      </div>
+      <div class="tool-body hidden"></div>
+    `;
+    card.querySelector('.tool-head').addEventListener('click', () => {
+      card.querySelector('.tool-body').classList.toggle('hidden');
+    });
+    return card;
+  }
+
+  function updateToolCard(card, result, detail = outputDetail()) {
+    const dot = card.querySelector('.t-dot');
+    dot.className = 't-dot ' + (result.ok ? 'ok' : 'err');
+    card.querySelector('.tool-right').textContent =
+      (result.ok ? '' : '失败 · ') + formatDurationShort(result.duration_ms);
+    const body = card.querySelector('.tool-body');
+    body.innerHTML =
+      result.tool_name === 'apply_patch'
+        ? formatDiffHtml(result.content)
+        : escapeHtml(result.content);
+    const shouldExpand =
+      !result.ok ||
+      detail === 'detailed' ||
+      (detail === 'balanced' && result.tool_name === 'apply_patch');
+    if (shouldExpand) body.classList.remove('hidden');
+  }
+
+  function formatApprovalPreview(call) {
+    const args = call?.arguments || {};
+    if (call?.name === 'exec_cmd' && typeof args.command === 'string') {
+      return `$ ${args.command}`;
+    }
+    if (typeof args.path === 'string') {
+      const lines = [`文件: ${cleanPathDisplay(args.path)}`];
+      if (typeof args.target === 'string' && args.target.trim()) {
+        lines.push(`替换片段: ${args.target.slice(0, 180)}${args.target.length > 180 ? '…' : ''}`);
+      } else if (typeof args.full_content === 'string') {
+        lines.push(`写入内容: ${args.full_content.length} 字符`);
+      }
+      return lines.join('\n');
+    }
+    try {
+      return JSON.stringify(args, null, 2);
+    } catch {
+      return String(args);
+    }
+  }
+
+  function createApprovalCard(requestId, call, interactive = true) {
+    const card = document.createElement('div');
+    card.className = 'approval-card';
+    card.dataset.requestId = requestId;
+    card.innerHTML = `
+      <div class="approval-head">
+        <div class="approval-head-left">
+          <span class="btn-svg">${ICONS.shield}</span>
+          <span class="approval-label">需要执行审批</span>
+          <span class="approval-tool-pill" title="${escapeHtml(call?.name || '')}">${escapeHtml(outputDetail() === 'detailed' ? call?.name || '工具' : friendlyToolLabel(call?.name || '工具'))}</span>
+        </div>
+        <span class="approval-status">${interactive ? '等待确认' : '已结束'}</span>
+      </div>
+      <div class="approval-preview">${escapeHtml(formatApprovalPreview(call))}</div>
+      ${interactive ? `
+        <div class="approval-actions">
+          <button type="button" class="btn-solid" data-decision="allow_once">允许本次</button>
+          <button type="button" class="btn-outline" data-decision="allow_session">本轮放行</button>
+          <button type="button" class="btn-danger-outline" data-decision="deny">拒绝</button>
+        </div>
+      ` : ''}
+    `;
+
+    if (interactive) {
+      card.querySelectorAll('[data-decision]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const decision = btn.dataset.decision;
+          const btns = card.querySelectorAll('[data-decision]');
+          btns.forEach((b) => (b.disabled = true));
+          try {
+            if (!session.id) throw new Error('会话尚未初始化');
+            const res = await fetch(`/api/sessions/${encodeURIComponent(session.id)}/approve`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ request_id: requestId, decision }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || '提交审批失败');
+            updateApprovalCard(card, decision);
+          } catch (e) {
+            btns.forEach((b) => (b.disabled = false));
+            showToast(e.message);
+          }
+        });
+      });
+    } else {
+      card.querySelector('.approval-status').classList.add('muted');
+    }
+
+    return card;
+  }
+
+  function updateApprovalCard(card, decision) {
+    const statusEl = card.querySelector('.approval-status');
+    const actionsEl = card.querySelector('.approval-actions');
+    if (actionsEl) actionsEl.remove();
+
+    if (decision === 'allow_once') {
+      card.classList.add('resolved');
+      statusEl.className = 'approval-status ok';
+      statusEl.textContent = '已允许本次';
+    } else if (decision === 'allow_session') {
+      card.classList.add('resolved');
+      statusEl.className = 'approval-status ok';
+      statusEl.textContent = '本轮已放行';
+    } else {
+      card.classList.add('denied');
+      statusEl.className = 'approval-status err';
+      statusEl.textContent = '已拒绝';
+    }
+  }
+
+  function createSubagentCard(subagentId, task, readOnly) {
+    const card = document.createElement('div');
+    card.className = 'subagent-card';
+    card.dataset.subagentId = subagentId;
+    card.innerHTML = `
+      <div class="subagent-head">
+        <div class="subagent-left">
+          <span class="t-dot run"></span>
+          <span class="btn-svg">${ICONS.layers}</span>
+          <span class="subagent-title">子代理执行中…</span>
+          ${readOnly ? '<span class="subagent-badge">只读</span>' : ''}
+          <span class="subagent-task-preview">${escapeHtml(task || '')}</span>
+        </div>
+        <span class="subagent-chevron">${ICONS.chevronDown}</span>
+      </div>
+      <div class="subagent-body hidden">
+        <div class="subagent-task-full"></div>
+        <div class="subagent-summary md"></div>
+      </div>
+    `;
+    card.querySelector('.subagent-task-full').textContent = `任务：${task || ''}`;
+    card.querySelector('.subagent-head').addEventListener('click', () => {
+      const body = card.querySelector('.subagent-body');
+      const hidden = body.classList.toggle('hidden');
+      card.classList.toggle('open', !hidden);
+    });
+    return card;
+  }
+
+  function updateSubagentCard(card, summary, steps) {
+    const dot = card.querySelector('.t-dot');
+    dot.className = 't-dot ok';
+    card.querySelector('.subagent-title').textContent = `子代理完成 (${steps} 步)`;
+    const summaryEl = card.querySelector('.subagent-summary');
+    summaryEl.innerHTML = renderMarkdown(summary || '');
+    wireCopyButtons(summaryEl);
+  }
+
+  function createVerifierCard(command, attempt) {
+    const card = document.createElement('div');
+    card.className = 'verifier-card';
+    card.innerHTML = `
+      <div class="verifier-head">
+        <div class="verifier-left">
+          <span class="t-dot run"></span>
+          <span class="btn-svg">${ICONS.verify}</span>
+          <span class="verifier-title">自动验证运行中…</span>
+          <span class="verifier-cmd">${escapeHtml(command || '')}</span>
+        </div>
+        <span class="verifier-right">第 ${attempt || 1} 次</span>
+      </div>
+      <div class="verifier-body hidden"></div>
+    `;
+    card.querySelector('.verifier-head').addEventListener('click', () => {
+      card.querySelector('.verifier-body').classList.toggle('hidden');
+    });
+    return card;
+  }
+
+  function updateVerifierCard(card, passed, output, attempt) {
+    const dot = card.querySelector('.t-dot');
+    const title = card.querySelector('.verifier-title');
+    const right = card.querySelector('.verifier-right');
+    const body = card.querySelector('.verifier-body');
+    const att = attempt || 1;
+    if (passed) {
+      dot.className = 't-dot ok';
+      title.textContent = '验证通过';
+      right.className = 'verifier-right ok';
+      right.textContent = `第 ${att} 次 · 通过`;
+    } else {
+      dot.className = 't-dot err';
+      title.textContent = '验证失败';
+      right.className = 'verifier-right err';
+      right.className = 'verifier-right err';
+      right.textContent = `第 ${att} 次`;
+    }
+    body.textContent = output && output.trim() ? output : '(无命令输出)';
+  }
+
+  function createMemorySavedNote(content, scope) {
+    const note = document.createElement('div');
+    note.className = 'memory-note';
+    const scopeText = scope === 'global' ? '全局' : (scope === 'project' ? '项目' : '');
+    note.innerHTML = `
+      <span class="btn-svg">${ICONS.bookmark}</span>
+      <span class="memory-note-text" title="${escapeHtml(content || '')}">已记住长期记忆：${escapeHtml(content || '')}</span>
+      ${scopeText ? `<span class="memory-scope-pill">${scopeText}</span>` : ''}
+    `;
+    return note;
+  }
+
+  function renderTurnStatus(inner, card, result, reason) {
+    const status = Object.hasOwn(TURN_STATUS_META, result.status) ? result.status : 'error';
+    const presentation = TURN_STATUS_META[status];
+    if (!card) {
+      card = document.createElement('div');
+      card.setAttribute('role', 'status');
+      inner.appendChild(card);
+    }
+    card.className = `turn-status turn-status-${presentation.style}`;
+    const label = document.createElement('strong');
+    label.textContent = presentation.label;
+    card.replaceChildren(label);
+    const details = new Set([result.error || reason, result.verification_failure]);
+    for (const text of details) {
+      if (!text) continue;
+      const output = document.createElement('pre');
+      output.textContent = text;
+      card.appendChild(output);
+    }
+    const usage = result.total_usage ?? result.usage;
+    if (usage) {
+      const stats = document.createElement('div');
+      stats.className = 'usage-summary';
+      stats.textContent = `会话累计 · ${formatUsage(usage)}`;
+      card.appendChild(stats);
+    }
+    return card;
+  }
+
+  function turnStatusSignal(kind) {
+    if (kind.type === 'run_aborted') return { status: 'aborted', reason: kind.reason };
+    if (kind.type === 'budget_guard_triggered') return { status: 'budget_exhausted', reason: kind.reason };
+    if (kind.type === 'error') return { status: 'error', reason: kind.message };
+    return null;
+  }
+
+  function createHistoricalUserMessage(message) {
+    const bubble = document.createElement('div');
+    bubble.className = 'msg-user';
+    if (Array.isArray(message.attachments)) {
+      const names = message.attachments.map((attachment) => attachment?.name)
+        .filter((name) => typeof name === 'string' && name.trim());
+      if (names.length) {
+        const list = document.createElement('ul');
+        list.className = 'msg-history-attachments';
+        list.setAttribute('aria-label', '历史附件');
+        for (const name of names) {
+          const item = document.createElement('li');
+          item.textContent = name;
+          list.appendChild(item);
+        }
+        bubble.appendChild(list);
+      }
+    }
+    const text = document.createElement('div');
+    text.textContent = message.content || '';
+    bubble.appendChild(text);
+    return bubble;
+  }
+
+  function renderTimeline(running = false) {
+    if (session.events.length === 0) {
+      renderWelcome();
+      return;
+    }
+    $('mainPane')?.classList.remove('is-empty');
+    const tl = $('timeline');
+    tl.innerHTML = '<div class="timeline-inner"></div>';
+    const inner = tl.querySelector('.timeline-inner');
+    const toolMap = new Map();
+    const approvalMap = new Map();
+    const subagentMap = new Map();
+    const verifierMap = new Map();
+    let turnPending = false;
+    let terminalSignal = null;
+
+    const detail = outputDetail();
+    const isConcise = detail === 'concise';
+    let activeGroup = null;
+    const ensureGroup = () => {
+      if (!activeGroup) {
+        activeGroup = createProcessGroup(false);
+        inner.appendChild(activeGroup.el);
+      }
+      return activeGroup;
+    };
+    const closeGroup = () => {
+      if (activeGroup) {
+        activeGroup.finish();
+        activeGroup = null;
+      }
+    };
+
+    for (const ev of session.events) {
+      const k = ev.kind;
+      if (k.type === 'user_message') {
+        closeGroup();
+        turnPending = true;
+        terminalSignal = null;
+        inner.appendChild(createHistoricalUserMessage(k));
+      } else if (k.type === 'user_steered') {
+        closeGroup();
+        const d = document.createElement('div');
+        d.className = 'msg-steer';
+        d.innerHTML = `<span class="steer-tag">插话</span>${escapeHtml(k.content)}`;
+        inner.appendChild(d);
+      } else if (k.type === 'llm_response') {
+        if (isConcise) {
+          if (k.reasoning) {
+            ensureGroup().addThinking(createThinkingBlock(k.reasoning, false));
+          }
+          if (k.content && k.content.trim()) {
+            const progressText = k.tool_calls?.length > 0;
+            if (!progressText) closeGroup();
+            const wrap = document.createElement('div');
+            wrap.className = 'msg-assistant-wrap';
+            const d = document.createElement('div');
+            d.className = 'msg-assistant md';
+            d.innerHTML = renderMarkdown(k.content);
+            wireCopyButtons(d);
+            wrap.appendChild(d);
+            wrap.appendChild(buildReplyFooter(k.content, k.usage, k.latency_ms));
+            if (progressText) ensureGroup().addThinking(wrap);
+            else inner.appendChild(wrap);
+          }
+        } else {
+          const wrap = document.createElement('div');
+          wrap.className = 'msg-assistant-wrap';
+          if (k.reasoning) wrap.appendChild(createThinkingBlock(k.reasoning, detail === 'detailed'));
+          if (k.content && k.content.trim()) {
+            const d = document.createElement('div');
+            d.className = 'msg-assistant md';
+            d.innerHTML = renderMarkdown(k.content);
+            wireCopyButtons(d);
+            wrap.appendChild(d);
+            wrap.appendChild(buildReplyFooter(k.content, k.usage, k.latency_ms));
+          }
+          if (wrap.children.length > 0) inner.appendChild(wrap);
+        }
+      } else if (k.type === 'tool_approval_requested') {
+        const c = createApprovalCard(k.request_id, k.call, false);
+        approvalMap.set(k.request_id, c);
+        inner.appendChild(c);
+      } else if (k.type === 'tool_approval_resolved') {
+        const c = approvalMap.get(k.request_id);
+        if (c) updateApprovalCard(c, k.decision);
+      } else if (k.type === 'tool_call_started') {
+        const c = createToolCard(k.call, detail);
+        const group = isConcise ? ensureGroup() : null;
+        toolMap.set(k.call.id, { card: c, group });
+        if (group) {
+          const sum = friendlyToolSummary(k.call);
+          group.addStep(c, sum ? `${friendlyToolLabel(k.call.name)} ${sum}` : friendlyToolLabel(k.call.name));
+        } else {
+          inner.appendChild(c);
+        }
+      } else if (k.type === 'tool_call_completed') {
+        const entry = toolMap.get(k.result.call_id);
+        const label = friendlyToolLabel(k.result.tool_name);
+        if (entry) {
+          updateToolCard(entry.card, k.result, detail);
+          entry.group?.recordResult(k.result.ok, k.result.duration_ms, `${label}失败`, k.result.content);
+        } else if (isConcise && k.result.ok === false) {
+          const c = createToolCard({ name: k.result.tool_name, arguments: {} }, detail);
+          updateToolCard(c, k.result, detail);
+          const group = ensureGroup();
+          group.addStep(c, label);
+          group.recordResult(false, k.result.duration_ms, `${label}失败`, k.result.content);
+        }
+      } else if (k.type === 'subagent_started') {
+        const c = createSubagentCard(k.subagent_id, k.task, k.read_only);
+        subagentMap.set(k.subagent_id, c);
+        if (isConcise) {
+          ensureGroup().addStep(c, '分派子任务');
+        } else {
+          inner.appendChild(c);
+        }
+      } else if (k.type === 'subagent_completed') {
+        const c = subagentMap.get(k.subagent_id);
+        if (c) updateSubagentCard(c, k.summary, k.steps);
+      } else if (k.type === 'verifier_started') {
+        const key = `${k.attempt}:${k.command}`;
+        const c = createVerifierCard(k.command, k.attempt);
+        const group = isConcise ? ensureGroup() : null;
+        verifierMap.set(key, { card: c, group });
+        if (group) {
+          group.addStep(c, '自动验证');
+        } else {
+          inner.appendChild(c);
+        }
+      } else if (k.type === 'verifier_completed') {
+        const key = `${k.attempt}:${k.command}`;
+        let entry = verifierMap.get(key);
+        if (!entry) {
+          const card = createVerifierCard(k.command, k.attempt);
+          const group = isConcise ? ensureGroup() : null;
+          if (group) group.addStep(card, '自动验证');
+          else inner.appendChild(card);
+          entry = { card, group };
+        }
+        updateVerifierCard(entry.card, k.passed, k.output, k.attempt);
+        entry.group?.recordResult(k.passed, 0, `第 ${k.attempt || 1} 次自动验证失败`, k.output);
+      } else if (k.type === 'memory_saved') {
+        const note = createMemorySavedNote(k.content, k.scope);
+        if (isConcise) ensureGroup().addStep(note, '记住偏好');
+        else inner.appendChild(note);
+      } else if (k.type === 'checkpoint_rewound') {
+        closeGroup();
+        const note = document.createElement('div');
+        note.className = 'turn-status turn-status-neutral';
+        note.textContent = `已从检查点恢复 ${k.restored_files} 个文件`;
+        inner.appendChild(note);
+      } else if (k.type === 'turn_completed') {
+        closeGroup();
+        const status = k.status || 'unverified';
+        // Older traces lacked a status even for budget stops and cancellations.
+        const effectiveStatus = status === 'unverified' && terminalSignal ? terminalSignal.status : status;
+        const error = effectiveStatus === 'error' && status === 'error' ? k.final_answer : undefined;
+        renderTurnStatus(inner, null, { ...k, status: effectiveStatus, error }, terminalSignal?.reason);
+        turnPending = false;
+        terminalSignal = null;
+      } else {
+        terminalSignal = turnStatusSignal(k) || terminalSignal;
+      }
+    }
+    closeGroup();
+    if (terminalSignal) {
+      renderTurnStatus(inner, null, terminalSignal, terminalSignal.reason);
+    } else if (turnPending && !running) {
+      renderTurnStatus(inner, null, { status: 'disconnected' }, '会话记录中没有本轮的结束结果。');
+    }
+    tl.scrollTop = tl.scrollHeight;
+  }
+
+  return {
+    ensureInner, renderTimeline, createThinkingBlock, createProcessGroup, buildReplyFooter,
+    createToolCard, updateToolCard, createApprovalCard, updateApprovalCard,
+    createSubagentCard, updateSubagentCard, createVerifierCard, updateVerifierCard,
+    createMemorySavedNote, renderTurnStatus, turnStatusSignal, friendlyToolLabel, friendlyToolSummary,
+  };
+}

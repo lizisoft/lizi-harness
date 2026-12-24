@@ -1,0 +1,12 @@
+[package]
+name = "lizi-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+chrono.workspace = true
+lizi-protocol = { path = "../lizi-protocol" }
+serde.workspace = true
+serde_json.workspace = true
