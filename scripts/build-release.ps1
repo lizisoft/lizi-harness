@@ -5,6 +5,13 @@ try {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
     }
+    if (-not $env:CARGO_TARGET_DIR -and ($root -match '[^\x00-\x7F]')) {
+        if (Test-Path -LiteralPath 'D:\.lizi-target') {
+            $env:CARGO_TARGET_DIR = 'D:\.lizi-target'
+        } elseif ($env:LOCALAPPDATA) {
+            $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'lizi-harness-target'
+        }
+    }
     Write-Host '[1/5] Checking workspace targets...'
     cargo check --workspace --all-targets --locked
     if ($LASTEXITCODE -ne 0) { throw 'cargo check failed' }

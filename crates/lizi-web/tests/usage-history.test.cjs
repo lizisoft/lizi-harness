@@ -126,6 +126,60 @@ const usage = {
   price_table_version: 'test-price-table',
 };
 
+test('approval shows the complete guarded file preview without interpreting file text as HTML', () => {
+  const { app } = loadApp();
+  const hostile = '<img src=x onerror=alert(1)>';
+  const before = `\r\n${hostile}\r\nunchanged\n`;
+  const after = before.replace('unchanged', 'new') + 'z'.repeat(20000) + '\r\nTAIL';
+  const call = { name: 'apply_patch', arguments: { path: `file${hostile}.txt`, merge_source: hostile } };
+  const preview = {
+    path: call.arguments.path, resolved_path: `C:\\workspace\\file${hostile}.txt`,
+    before, after, before_bom: true, after_bom: true,
+    before_bytes: 100, after_bytes: 20100, changed: true,
+    diff: `--- old\n+++ new\n-${hostile}\n+${after}`, merge_source: hostile,
+  };
+  const card = app.timeline.createApprovalCard('patch', call, true, preview);
+  assert.match(card.innerHTML, /展开修改前后完整文件内容/);
+  assert.match(card.innerHTML, /UTF-8 BOM · 2 CRLF \/ 1 LF/);
+  assert.match(card.innerHTML, /隔离子代理 &lt;img/);
+  assert.match(card.innerHTML, /实际位置/);
+  assert.doesNotMatch(card.innerHTML, /<img/);
+  assert.match(card.innerHTML, /class="diff-del"/);
+  assert.equal(card.querySelector('.approval-before').textContent, before);
+  assert.equal(card.querySelector('.approval-after').textContent, after);
+  assert.match(card.innerHTML, /data-decision="allow_once"/);
+  assert.match(card.innerHTML, /data-decision="deny"/);
+  assert.doesNotMatch(card.innerHTML, /data-decision="allow_session"/);
+
+  const history = app.timeline.createApprovalCard('patch', call, false, preview);
+  assert.equal(history.querySelector('.approval-after').textContent, after);
+  assert.doesNotMatch(history.innerHTML, /data-decision/);
+
+  const browser = app.timeline.createApprovalCard('browser', { name: 'browser_run', arguments: {} });
+  assert.doesNotMatch(browser.innerHTML, /data-decision="allow_session"/);
+});
+
+test('approval distinguishes failed previews, empty new files and unchanged content', () => {
+  const { app } = loadApp();
+  const call = { name: 'apply_patch', arguments: { path: 'sample.txt' } };
+  const create = app.timeline.createApprovalCard('new', call, true, {
+    path: 'sample.txt', before: null, after: '', before_bytes: null, after_bytes: 0, changed: true, diff: '',
+  });
+  assert.match(create.innerHTML, /新建文件/);
+  assert.equal(create.querySelector('.approval-before').textContent, '（文件不存在）');
+  assert.equal(create.querySelector('.approval-after').textContent, '（空文件）');
+  const same = app.timeline.createApprovalCard('same', call, true, {
+    path: 'sample.txt', before: 'same', after: 'same', changed: false, diff: '',
+  });
+  assert.match(same.innerHTML, /修改前后文件字节一致/);
+  assert.match(same.innerHTML, /data-decision="allow_session"/);
+  const error = app.timeline.createApprovalCard('bad', call, true, { error: '2 matches <script>oops</script>' });
+  assert.match(error.innerHTML, /无法生成修改预览/);
+  assert.match(error.innerHTML, /2 matches &lt;script&gt;/);
+  assert.doesNotMatch(error.innerHTML, /<script>/);
+  assert.match(error.innerHTML, /data-decision="deny"/);
+});
+
 test('formats independently counted input tokens and both provider cache semantics', () => {
   const { app } = loadApp();
   assert.match(app.formatUsage(usage), /输入 1,000.*缓存命中 60%/);
@@ -641,4 +695,40 @@ test('adapts reasoning effort stops and clamps values per model capability', () 
   assert.equal(app.syncEffortControl('high'), null);
   assert.equal(getElementById('effortCapsule').classList.contains('hidden'), true);
   assert.equal(getElementById('popEffortValue').textContent, '不支持');
+});
+
+test('streams reasoning and text deltas, wires copy buttons once, and skips git diff on pure chat turns', async () => {
+  const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+  const stream = Buffer.from([
+    event('meta', { session_id: 'qa' }),
+    event('trace', { kind: { type: 'llm_reasoning_delta', delta: '先思考' } }),
+    event('trace', { kind: { type: 'llm_reasoning_delta', delta: '一下' } }),
+    event('trace', { kind: { type: 'llm_text_delta', delta: '你好，' } }),
+    event('trace', { kind: { type: 'llm_text_delta', delta: '这是回复。' } }),
+    event('trace', { kind: { type: 'llm_response', content: '你好，这是回复。', usage, latency_ms: 500 } }),
+    event('trace', { kind: { type: 'turn_completed', status: 'unverified', total_usage: usage } }),
+    event('done', { status: 'unverified', usage }),
+  ].join(''));
+  let sent = false;
+  const { app, getElementById, requests } = loadApp({
+    '/api/chat/stream': () => ({ ok: true, body: { getReader: () => ({
+      read: async () => {
+        if (sent) return { done: true };
+        sent = true;
+        return { value: stream, done: false };
+      },
+      cancel: async () => {},
+    }) } }),
+    '/api/sessions?archived=false': { sessions: [] },
+  });
+  app.setDetail('balanced');
+  const drawer = getElementById('gitDrawerBackdrop');
+  drawer.classList.add('hidden');
+  getElementById('promptInput').value = '打个招呼';
+  app.conversation.handlePrimarySubmit();
+  await new Promise((resolve) => setImmediate(resolve));
+  const inner = getElementById('timeline').querySelector('.timeline-inner');
+  assert.ok(inner.children.some((el) => el.className === 'msg-assistant-wrap'));
+  assert.match(inner.children.find((el) => el.className === 'msg-assistant-wrap').children[1].innerHTML, /你好，这是回复。/);
+  assert.equal(requests.some((req) => req.url === '/api/git/diff'), false);
 });

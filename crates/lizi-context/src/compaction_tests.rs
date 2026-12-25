@@ -50,7 +50,10 @@ fn large_parallel_tool_group_remains_paired_after_both_compaction_paths() {
     let mut context = ContextCompiler::new("Lizi", 4000);
     context.pin_constraint("Keep test fixtures intact");
     for index in 0..6 {
-        context.push_message(Message::user(format!("Earlier {index}: {}", "x".repeat(1800))));
+        context.push_message(Message::user(format!(
+            "Earlier {index}: {}",
+            "x".repeat(1800)
+        )));
     }
     let assistant_text = format!("Reading eleven files. {}", "说明".repeat(80_000));
     context.push_message(Message::assistant(
@@ -80,7 +83,9 @@ fn large_parallel_tool_group_remains_paired_after_both_compaction_paths() {
             .iter()
             .find(|message| message.role == Role::Assistant)
             .unwrap();
-        assert!(assistant.content.contains("trace LlmResponse, call_id=call_0"));
+        assert!(assistant
+            .content
+            .contains("trace LlmResponse, call_id=call_0"));
         assert!(assistant.content.chars().count() < 1000);
         assert!(compiled.estimated_tokens < 4000);
         for result in compiled.messages.iter().filter(|m| m.role == Role::Tool) {
@@ -125,7 +130,10 @@ fn resumed_cancelled_tool_group_rolls_back_only_the_prompt_view() {
 fn legacy_replay_keeps_tool_group_when_old_boundary_is_inside_it() {
     let mut context = ContextCompiler::new("Lizi", 4000);
     context.push_message(Message::user("Older prompt"));
-    context.push_message(Message::assistant("Read files", vec![read_call(1), read_call(2)]));
+    context.push_message(Message::assistant(
+        "Read files",
+        vec![read_call(1), read_call(2)],
+    ));
     context.push_tool_result(&read_result(1, "first", false));
     context.push_tool_result(&read_result(2, "second", false));
     context.push_message(Message::user("Current prompt"));
@@ -140,7 +148,9 @@ fn legacy_replay_keeps_tool_group_when_old_boundary_is_inside_it() {
 fn dynamic_memory_appends_after_tool_group_and_preserves_static_prefix() {
     let mut context = ContextCompiler::new("Lizi", 4000);
     context.pin_constraint("Use the existing test framework");
-    context.push_message(Message::user("Remember the test command and read the README"));
+    context.push_message(Message::user(
+        "Remember the test command and read the README",
+    ));
     let before = context.compile(&[]);
     let mut save_memory = read_call(1);
     save_memory.name = "save_memory".into();
@@ -175,7 +185,10 @@ fn dynamic_memory_appends_after_tool_group_and_preserves_static_prefix() {
 #[test]
 fn pinned_budget_prefers_priority_then_recency() {
     let mut context = ContextCompiler::new("Lizi", 4000);
-    context.pin(PinPriority::Memory, format!("Old memory {}", "记".repeat(9000)));
+    context.pin(
+        PinPriority::Memory,
+        format!("Old memory {}", "记".repeat(9000)),
+    );
     context.pin(
         PinPriority::Project,
         format!("Project rule {}", "项".repeat(4000)),
@@ -189,4 +202,105 @@ fn pinned_budget_prefers_priority_then_recency() {
     assert!(pins.find("Older hard rule").unwrap() < pins.find("Project rule").unwrap());
     assert!(!pins.contains("Old memory"));
     assert!(ContextCompiler::estimate_tokens(pins) <= 800);
+}
+
+#[test]
+fn adaptive_compaction_preserves_current_request_correction_and_plan() {
+    let mut context = ContextCompiler::new("Lizi", 4000);
+    context.set_adaptive_compaction(true);
+    let original = Message::user("Original active request with a specific constraint");
+    context.set_active_request(original.clone());
+    context.push_message(original);
+    let steer = Message::user("User correction: keep the original interface");
+    context.set_active_steer(steer.clone());
+    context.push_message(steer);
+    context.set_task_plan(Some(
+        r#"{"goal":"Inspect code","steps":[{"task":"Read current interface"}]}"#.into(),
+    ));
+    for index in 0..8 {
+        context.push_message(Message::assistant("Reading", vec![read_call(index)]));
+        context.push_tool_result(&read_result(index, &"evidence".repeat(950), true));
+    }
+    assert!(context.needs_compaction(&[]));
+    let result = context.compact().unwrap();
+    assert!(result.dropped_messages >= 2);
+    let compiled = context.compile(&[]);
+    for expected in [
+        "Original active request with a specific constraint",
+        "User correction: keep the original interface",
+        "Current model working plan",
+        "Read current interface",
+    ] {
+        assert!(compiled
+            .messages
+            .iter()
+            .any(|m| m.content.contains(expected)));
+    }
+    let calls = compiled.messages.iter().map(|m| m.tool_calls.len()).sum();
+    assert!(calls > 0);
+    assert_tool_pairing(&compiled.messages, calls);
+}
+
+#[test]
+fn adaptive_semantic_summary_cannot_drop_a_late_correction() {
+    let mut context = ContextCompiler::new("Lizi", 4000);
+    context.set_adaptive_compaction(true);
+    let request = Message::user("Keep the user's project intact");
+    context.set_active_request(request.clone());
+    context.push_message(request);
+    let change = Message::user("Leave the manually adjusted price exactly as it is");
+    context.set_active_steer(change.clone());
+    context.push_message(change.clone());
+    for _ in 0..50 {
+        context.push_message(Message::assistant("small", Vec::new()));
+    }
+    let n = context
+        .take_messages_for_semantic_compaction()
+        .unwrap()
+        .len();
+    assert!(n > 2);
+    context.apply_semantic_compaction(n, "Summary omitted a correction".into());
+    let compiled = context.compile(&[]);
+    assert_eq!(
+        compiled
+            .messages
+            .iter()
+            .filter(|msg| msg.content == change.content)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn disabled_memory_omits_pinned_historical_and_compacted_exchanges() {
+    let mut context = ContextCompiler::new("Lizi", 4000);
+    context.set_adaptive_compaction(true);
+    context.pin(
+        PinPriority::Memory,
+        "synthetic historical preference".into(),
+    );
+    context.push_message(Message::user("Current task"));
+    let mut recall = read_call(0);
+    recall.name = "recall_memory".into();
+    context.push_message(Message::assistant("Looking up", vec![recall]));
+    let mut memory = read_result(0, "synthetic private memory", false);
+    memory.tool_name = "recall_memory".into();
+    context.push_tool_result(&memory);
+    context.clear_memory();
+    for index in 1..7 {
+        context.push_message(Message::assistant("Reading", vec![read_call(index)]));
+        context.push_tool_result(&read_result(index, &"fixture".repeat(1500), true));
+    }
+    let before = context.compile(&[]);
+    assert!(!before
+        .messages
+        .iter()
+        .any(|m| m.content.contains("synthetic historical preference")
+            || m.content.contains("synthetic private memory")));
+    let older = context.take_messages_for_semantic_compaction().unwrap();
+    assert!(!older
+        .iter()
+        .any(|m| m.content.contains("synthetic private memory")));
+    let outcome = context.compact().unwrap();
+    assert!(!outcome.summary.contains("synthetic private memory"));
 }

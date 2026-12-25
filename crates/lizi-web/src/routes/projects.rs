@@ -6,17 +6,12 @@ use axum::{
     Json,
 };
 use lizi_protocol::new_id;
-use lizi_sandbox::{strip_sensitive_process_env, SandboxPolicy, PRIVATE_GIT_PATHSPEC};
+use lizi_sandbox::SandboxPolicy;
 use lizi_store::{EventStore, HarnessConfig, ProjectEntry};
-use lizi_tools::git_private_pathspecs;
+use lizi_tools::project_git_review;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    ffi::OsString,
-    path::{Path as FsPath, PathBuf},
-    process::Output,
-};
-use tokio::process::Command;
+use std::path::PathBuf;
 
 #[derive(Deserialize)]
 pub(super) struct AddProjectReq {
@@ -62,6 +57,12 @@ fn register_project_dir(
     raw_path: &str,
     custom_name: Option<&str>,
 ) -> std::result::Result<(ProjectEntry, HarnessConfig), (StatusCode, String)> {
+    let _scope = state.project_lease.try_write().map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "请等待任务结束后再切换项目。".to_owned(),
+        )
+    })?;
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "请输入本地项目文件夹路径".into()));
@@ -114,6 +115,7 @@ fn register_project_dir(
         return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
     }
 
+    state.clear_project_trust();
     if let Ok(mut guard) = state.active_workspace.write() {
         *guard = Some(canon);
     }
@@ -191,6 +193,9 @@ pub(super) async fn select_project(
     State(state): State<AppState>,
     Json(req): Json<SelectProjectReq>,
 ) -> Response {
+    let Ok(_scope) = state.project_lease.try_write() else {
+        return api_error(StatusCode::CONFLICT, "请先完成或停止当前任务，再切换项目。");
+    };
     let mut cfg = state.root_store.load_config();
     let target_id = req
         .project_id
@@ -204,6 +209,7 @@ pub(super) async fn select_project(
         if let Err(e) = state.root_store.save_config(&cfg) {
             return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
+        state.clear_project_trust();
         if let Ok(mut guard) = state.active_workspace.write() {
             *guard = None;
         }
@@ -243,6 +249,7 @@ pub(super) async fn select_project(
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
 
+    state.clear_project_trust();
     if let Ok(mut guard) = state.active_workspace.write() {
         *guard = Some(canon);
     }
@@ -262,6 +269,9 @@ pub(super) async fn delete_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
+    let Ok(_scope) = state.project_lease.try_write() else {
+        return api_error(StatusCode::CONFLICT, "请先完成或停止当前任务，再移除项目。");
+    };
     let mut cfg = state.root_store.load_config();
     let before = cfg.projects.len();
     cfg.projects.retain(|p| p.id != id);
@@ -269,16 +279,20 @@ pub(super) async fn delete_project(
         return api_error(StatusCode::NOT_FOUND, "未找到指定项目");
     }
 
-    if cfg.active_project_id.as_deref() == Some(id.as_str()) {
-        // Removing the active project cleanly returns to General Chat (no-project) mode
+    cfg.browser_checks.remove(&id);
+    let removed_active = cfg.active_project_id.as_deref() == Some(id.as_str());
+    if removed_active {
         cfg.active_project_id = None;
-        if let Ok(mut guard) = state.active_workspace.write() {
-            *guard = None;
-        }
     }
 
     if let Err(e) = state.root_store.save_config(&cfg) {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if removed_active {
+        state.clear_project_trust();
+        if let Ok(mut guard) = state.active_workspace.write() {
+            *guard = None;
+        }
     }
 
     Json(json!({
@@ -299,20 +313,19 @@ pub(super) async fn get_git_diff(State(state): State<AppState>) -> Json<Value> {
             "diff": "",
         }));
     };
-    let status_out = async {
+    let review = async {
         let policy = SandboxPolicy::default_for_workspace(&workspace)?;
-        let private = git_private_pathspecs(&policy).await?;
-        let output = git_output(
-            &workspace,
-            &["status", "--porcelain", "--no-renames"],
-            &private,
-        )
-        .await?;
-        anyhow::Ok((output, private))
+        let (status, mut diff) = project_git_review(&policy, false).await?;
+        if diff.trim().is_empty() && !status.trim().is_empty() {
+            if let Ok((_, staged)) = project_git_review(&policy, true).await {
+                diff = staged;
+            }
+        }
+        anyhow::Ok((status, diff))
     }
     .await;
 
-    let Ok((status_out, private)) = status_out else {
+    let Ok((status_text, mut diff_text)) = review else {
         return Json(json!({
             "is_git_repo": false,
             "files": [],
@@ -320,15 +333,6 @@ pub(super) async fn get_git_diff(State(state): State<AppState>) -> Json<Value> {
         }));
     };
 
-    if !status_out.status.success() {
-        return Json(json!({
-            "is_git_repo": false,
-            "files": [],
-            "diff": "",
-        }));
-    }
-
-    let status_text = String::from_utf8_lossy(&status_out.stdout);
     let mut files = Vec::new();
     for line in status_text.lines() {
         if let (Some(st_raw), Some(path_raw)) = (line.get(..2), line.get(3..)) {
@@ -343,26 +347,12 @@ pub(super) async fn get_git_diff(State(state): State<AppState>) -> Json<Value> {
         }
     }
 
-    const DIFF: &[&str] = &[
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-renames",
-        "--submodule=short",
-    ];
-    let mut diff_text = match git_output(&workspace, DIFF, &private).await {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
-        _ => String::new(),
-    };
-
-    if diff_text.trim().is_empty() && !files.is_empty() {
-        let mut staged = DIFF.to_vec();
-        staged.push("--cached");
-        if let Ok(out) = git_output(&workspace, &staged, &private).await {
-            if out.status.success() {
-                diff_text = String::from_utf8_lossy(&out.stdout).to_string();
-            }
-        }
+    if files.is_empty() {
+        return Json(json!({
+            "is_git_repo": true,
+            "files": [],
+            "diff": "",
+        }));
     }
 
     const MAX_DIFF_BYTES: usize = 512 * 1024;
@@ -380,20 +370,4 @@ pub(super) async fn get_git_diff(State(state): State<AppState>) -> Json<Value> {
         "files": files,
         "diff": diff_text,
     }))
-}
-
-async fn git_output(
-    workspace: &FsPath,
-    args: &[&str],
-    private: &[OsString],
-) -> std::io::Result<Output> {
-    let mut git = Command::new("git");
-    strip_sensitive_process_env(git.as_std_mut());
-    git.args(["-c", "core.fsmonitor=false", "--no-pager"])
-        .args(args)
-        .args(["--", ".", PRIVATE_GIT_PATHSPEC])
-        .args(private)
-        .current_dir(workspace)
-        .output()
-        .await
 }

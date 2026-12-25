@@ -15,11 +15,13 @@ impl LiziRuntime {
         control: RunControl,
     ) -> Result<TurnOutcome> {
         if self.depth == 0 {
-            control
-                .shared_budget
-                .start(self.budget.max_cost_usd, self.total_usage.estimated_cost_usd);
+            control.shared_budget.start(
+                self.budget.max_cost_usd,
+                self.total_usage.estimated_cost_usd,
+            );
         }
         // Children are scoped to the parent's lease; explicit Plan turns can run concurrently.
+        let _session_lease = self.store.try_turn_writer(&self.session_id)?;
         let _writer = if self.depth == 0 && opts.execution_mode != ExecutionMode::Plan {
             Some(self.store.try_writer()?)
         } else {
@@ -28,9 +30,15 @@ impl LiziRuntime {
         if !control.is_aborted() {
             self.prepare_repo_map().await;
         }
+        let prompt = prompt.into();
+        if self.depth == 0 {
+            self.prepare_interrupted_calls(&opts, &control).await?;
+        }
+        self.unresolved_merges = 0;
+        self.refresh_knowledge(&prompt);
         let mut attempted = 0usize;
         let outcome = match self
-            .execute_turn(prompt.into(), opts, control, &mut attempted)
+            .execute_turn(prompt, opts, control, &mut attempted)
             .await
         {
             Ok(outcome) => outcome,
@@ -58,10 +66,20 @@ impl LiziRuntime {
             final_answer: outcome.final_answer.clone(),
             total_usage: outcome.total_usage.clone(),
         })?;
+        if !self.isolated_worker {
+            self.record_experience_draft();
+        }
+        self.replayed_session = !matches!(
+            outcome.status,
+            TurnStatus::Verified
+                | TurnStatus::Unverified
+                | TurnStatus::VerificationFailed
+                | TurnStatus::Partial
+        );
         Ok(outcome)
     }
 
-    async fn execute_turn(
+    pub(crate) async fn execute_turn(
         &mut self,
         prompt: String,
         opts: TurnOptions,
@@ -77,26 +95,82 @@ impl LiziRuntime {
             prompt.clone()
         };
 
-        if !opts.images.is_empty() {
-            self.context
-                .push_message(Message::user_with_images(&effective_prompt, opts.images.clone()));
-        } else {
-            self.context.push_message(Message::user(&effective_prompt));
+        self.step_progress
+            .start(&self.autonomy, self.budget.max_steps);
+        self.context.set_runtime_guidance(None);
+        if !self.continuing_turn {
+            self.set_task_plan(None);
+            self.context.set_verification_feedback(None);
+            let message = Message::user_with_images(&effective_prompt, opts.images.clone());
+            self.context.set_active_request(message.clone());
+            self.context.push_message(message);
+            let attachments = self
+                .store
+                .save_attachments(&self.session_id, &opts.images)?;
+            self.emit(EventKind::UserMessage {
+                content: prompt,
+                attachments,
+            })?;
+            self.emit(EventKind::TurnPolicy {
+                mode: opts.execution_mode,
+            })?;
         }
-        let attachments = self.store.save_attachments(&self.session_id, &opts.images)?;
-        self.emit(EventKind::UserMessage {
-            content: prompt,
-            attachments,
-        })?;
 
         let tool_specs = self.effective_tool_specs(opts.execution_mode);
+        let declared_tools: HashSet<&str> =
+            tool_specs.iter().map(|spec| spec.name.as_str()).collect();
+        let capabilities = self.provider.capabilities();
+        self.emit(EventKind::InferenceConfigured {
+            model: self.provider.model_name().to_string(),
+            api: format!("{:?}", capabilities.api),
+            mode: format!("{:?}", self.autonomy.mode),
+            context_tokens: self.budget.max_context_tokens,
+            step_limit: self.budget.max_steps,
+            worker_model: self
+                .worker_provider
+                .as_ref()
+                .map(|provider| provider.model_name().to_string()),
+        })?;
 
         let mut steps = 0usize;
         let final_answer: String;
         let mut budget_stopped = false;
         let mut aborted = false;
         let mut verification = Verification::begin(self, &opts).await?;
+        if self.continuing_turn && opts.execution_mode != ExecutionMode::Plan {
+            verification.require_recheck();
+        }
         let mut progress = progress::RepairProgress::default();
+
+        // An explicit work split from the UI is deterministic. It must not be
+        // mistaken for a model completion or consume an artificial model step.
+        let planned = std::mem::take(&mut self.planned_workers);
+        if !planned.is_empty() {
+            anyhow::ensure!(
+                self.depth == 0
+                    && self.delegation_allowed()
+                    && !self.continuing_turn
+                    && (2..=8).contains(&planned.len())
+                    && planned.iter().all(|c| c.name == "spawn_subagent"
+                        && c.arguments["isolation"] == "workspace"
+                        && c.arguments["read_only"] == false)
+                    && opts.execution_mode != ExecutionMode::Plan,
+                "并行开发需要项目和多个独立的写入任务。"
+            );
+            self.emit(EventKind::WorkerPlanStarted {
+                tool_calls: planned.clone(),
+            })?;
+            self.context
+                .push_message(Message::assistant("", planned.clone()));
+            self.step_progress.begin_calls(&planned);
+            if self
+                .execute_parallel_subagents(&planned, opts.execution_mode, &control)
+                .await?
+            {
+                control.abort();
+            }
+            verification.observe(self).await?;
+        }
 
         loop {
             if control.is_aborted() {
@@ -110,11 +184,15 @@ impl LiziRuntime {
 
             // Inject any mid-turn Steering messages before next LLM step
             for steer_msg in control.drain_steers() {
-                self.context.push_message(Message::user(format!(
+                let message = Message::user(format!(
                     "[Mid-turn user steering / 中途插话指示]: {}",
                     steer_msg
-                )));
+                ));
+                self.context.set_active_steer(message.clone());
+                self.context.push_message(message);
                 self.emit(EventKind::UserSteered { content: steer_msg })?;
+                self.step_progress.mark_progress();
+                self.context.set_runtime_guidance(None);
             }
 
             if steps >= self.budget.max_steps {
@@ -137,6 +215,37 @@ impl LiziRuntime {
                 final_answer = format!("[Stopped by budget guard: {}]", reason);
                 break;
             }
+            match self.step_progress.next_step(steps) {
+                autonomy::StepDecision::Proceed => {}
+                autonomy::StepDecision::Extended(new_limit) => {
+                    self.emit(EventKind::AutonomyBudgetExtended {
+                        previous_limit: steps,
+                        new_limit,
+                        reason: "已取得新的工具结果或用户指示，继续完成任务。".into(),
+                    })?;
+                }
+                autonomy::StepDecision::Reconsider => {
+                    self.context.set_runtime_guidance(Some(
+                        "The recent work window produced no new tool receipts. Reconsider the approach, choose a materially different diagnostic or summarize the concrete blocker. Avoid repeating identical calls.".into(),
+                    ));
+                    self.emit(EventKind::AutonomyBudgetExtended {
+                        previous_limit: steps,
+                        new_limit: steps.saturating_add(1),
+                        reason: "近期未获得新的工具结果，追加一次调整方案的机会。".into(),
+                    })?;
+                }
+                autonomy::StepDecision::Stalled => {
+                    budget_stopped = true;
+                    let reason = format!(
+                        "已执行 {steps} 步，近期多次操作没有取得新结果，停止继续消耗运行预算。"
+                    );
+                    self.emit(EventKind::BudgetGuardTriggered {
+                        reason: reason.clone(),
+                    })?;
+                    final_answer = reason;
+                    break;
+                }
+            }
 
             if self.maybe_compact(&tool_specs, &control).await? {
                 aborted = true;
@@ -154,6 +263,14 @@ impl LiziRuntime {
             steps += 1;
             *attempted = steps;
             let compiled = self.context.compile(&tool_specs);
+            if capabilities.vision == Some(false)
+                && compiled
+                    .messages
+                    .iter()
+                    .any(|message| !message.images.is_empty())
+            {
+                anyhow::bail!("当前模型声明不支持图片，请切换支持图像的模型或开启新的纯文字会话。");
+            }
             self.emit(EventKind::LlmRequestStarted {
                 step: steps,
                 estimated_tokens: compiled.estimated_tokens,
@@ -213,7 +330,9 @@ impl LiziRuntime {
                     return Err(error);
                 }
             };
-            control.shared_budget.charge(completion.usage.estimated_cost_usd);
+            control
+                .shared_budget
+                .charge(completion.usage.estimated_cost_usd);
             self.total_usage.add(&completion.usage);
             self.context.push_message(Message::assistant(
                 &completion.content,
@@ -242,11 +361,15 @@ impl LiziRuntime {
                 let late_steers = control.drain_steers();
                 if !late_steers.is_empty() {
                     for s in late_steers {
-                        self.context.push_message(Message::user(format!(
+                        let message = Message::user(format!(
                             "[Mid-turn user steering / 中途插话指示]: {}",
                             s
-                        )));
+                        ));
+                        self.context.set_active_steer(message.clone());
+                        self.context.push_message(message);
                         self.emit(EventKind::UserSteered { content: s })?;
+                        self.step_progress.mark_progress();
+                        self.context.set_runtime_guidance(None);
                     }
                     continue;
                 }
@@ -260,7 +383,11 @@ impl LiziRuntime {
                         final_answer = "[已由用户中断]".into();
                         break;
                     }
-                    verifier::Action::Retry => continue,
+                    verifier::Action::Retry => {
+                        self.step_progress.mark_progress();
+                        self.context.set_runtime_guidance(None);
+                        continue;
+                    }
                     verifier::Action::Finish => {}
                 }
                 if control.steer_queue.lock().is_ok_and(|q| !q.is_empty()) {
@@ -272,6 +399,7 @@ impl LiziRuntime {
                 };
                 break;
             }
+            self.step_progress.begin_calls(&completion.tool_calls);
 
             let pending_checkpoints: Arc<Mutex<Vec<(String, String, String)>>> =
                 Arc::new(Mutex::new(Vec::new()));
@@ -286,6 +414,7 @@ impl LiziRuntime {
                 sandbox: self.sandbox.clone(),
                 checkpoints: self.checkpoints.clone(),
                 max_inline_bytes: self.budget.max_inline_tool_bytes,
+                exec_review: None,
                 on_checkpoint: Some(Arc::new(move |id, path, reason| {
                     if let Ok(mut guard) = cp_collector.lock() {
                         guard.push((id, path, reason));
@@ -294,18 +423,28 @@ impl LiziRuntime {
             };
 
             let all_subagents = completion.tool_calls.len() > 1
-                && self.depth == 0
-                && completion.tool_calls.iter().all(|c| c.name == "spawn_subagent");
-
-            let all_read_only = completion.tool_calls.len() > 1
+                && self.delegation_allowed()
+                && declared_tools.contains("spawn_subagent")
                 && completion
                     .tool_calls
                     .iter()
-                    .all(|c| is_read_only_tool(&c.name));
+                    .all(|c| c.name == "spawn_subagent");
+
+            let all_read_only = completion.tool_calls.len() > 1
+                && capabilities.parallel_tools != Some(false)
+                && completion.tool_calls.iter().all(|c| {
+                    declared_tools.contains(c.name.as_str())
+                        && is_read_only_tool(&c.name)
+                        && self.isolated_tool_denial(c).is_none()
+                });
 
             if all_subagents {
                 if self
-                    .execute_parallel_subagents(&completion.tool_calls, opts.execution_mode, &control)
+                    .execute_parallel_subagents(
+                        &completion.tool_calls,
+                        opts.execution_mode,
+                        &control,
+                    )
                     .await?
                 {
                     aborted = true;
@@ -361,6 +500,52 @@ impl LiziRuntime {
                         break;
                     }
 
+                    if let Some(content) = self.isolated_tool_denial(call) {
+                        self.emit(EventKind::ToolCallStarted { call: call.clone() })?;
+                        let result = ToolResult {
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            ok: false,
+                            total_bytes: content.len(),
+                            content,
+                            truncated: false,
+                            artifact_id: None,
+                            duration_ms: 0,
+                        };
+                        self.record_tool_result(result)?;
+                        continue;
+                    }
+
+                    if !declared_tools.contains(call.name.as_str()) {
+                        self.emit(EventKind::ToolCallStarted { call: call.clone() })?;
+                        let content = if opts.execution_mode == ExecutionMode::Plan {
+                            format!(
+                                "Plan mode (read-only) blocked unavailable tool '{}'.",
+                                call.name
+                            )
+                        } else {
+                            format!("Tool '{}' is not available for the current model, session or execution mode.", call.name)
+                        };
+                        self.record_tool_result(ToolResult {
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            ok: false,
+                            total_bytes: content.len(),
+                            content,
+                            truncated: false,
+                            artifact_id: None,
+                            duration_ms: 0,
+                        })?;
+                        continue;
+                    }
+
+                    if call.name == "update_task_plan" {
+                        self.emit(EventKind::ToolCallStarted { call: call.clone() })?;
+                        let result = self.execute_task_plan(call);
+                        self.record_tool_result(result)?;
+                        continue;
+                    }
+
                     if call.name == "save_memory" && opts.execution_mode != ExecutionMode::Plan {
                         self.emit(EventKind::ToolCallStarted { call: call.clone() })?;
                         let result = self.execute_save_memory(call)?;
@@ -395,7 +580,11 @@ impl LiziRuntime {
                         continue;
                     }
 
-                    match self.authorize(call, &mut tool_ctx, &control).await? {
+                    let mut authorized = call.clone();
+                    match self
+                        .authorize(&mut authorized, &mut tool_ctx, &control)
+                        .await?
+                    {
                         permissions::Access::Granted => {}
                         permissions::Access::Denied => continue,
                         permissions::Access::Aborted => {
@@ -403,13 +592,14 @@ impl LiziRuntime {
                             break;
                         }
                     }
+                    let call = &authorized;
                     self.emit(EventKind::ToolCallStarted { call: call.clone() })?;
-                    let result = tokio::select! {
-                        _ = control.wait_abort() => {
-                            aborted = true;
-                            break;
-                        }
-                        r = self.tools.dispatch(call, &tool_ctx) => r,
+                    let Some(result) = self
+                        .dispatch_controlled(call, &mut tool_ctx, &control)
+                        .await?
+                    else {
+                        aborted = true;
+                        break;
                     };
 
                     let created_cps: Vec<(String, String, String)> = {
@@ -445,6 +635,14 @@ impl LiziRuntime {
             TurnStatus::Aborted
         } else if budget_stopped {
             TurnStatus::BudgetExhausted
+        } else if self.unresolved_merges > 0 {
+            let mut message=format!("本轮有 {} 项修改未合并。请核对各子任务的方案与冲突，检查结果只适用于实际写入的文件。",self.unresolved_merges);
+            if let Some(detail) = verification.failure.take() {
+                message.push('\n');
+                message.push_str(&detail);
+            }
+            verification.failure = Some(message);
+            TurnStatus::Partial
         } else {
             verification.status()
         };

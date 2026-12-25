@@ -12,8 +12,8 @@ use axum::{
 };
 use lizi_context::ContextCompiler;
 use lizi_llm::{
-    fetch_remote_models, AnthropicProvider, CompletionOptions, LlmProvider, MockProvider,
-    OpenAiCompatProvider,
+    fetch_remote_model_detail, fetch_remote_model_details, AnthropicProvider, CompletionOptions,
+    LlmProvider, MockProvider, OpenAiCompatProvider, OpenAiResponsesProvider,
 };
 use lizi_protocol::Message;
 use lizi_store::{HarnessConfig, ModelProfile};
@@ -34,6 +34,40 @@ pub(super) struct TestModelReq {
 }
 
 #[derive(Deserialize)]
+pub(super) struct Lookup {
+    profile_id: String,
+    model: String,
+}
+
+pub(super) async fn lookup_model(
+    State(state): State<AppState>,
+    Json(req): Json<Lookup>,
+) -> Response {
+    let cfg = state.root_store.load_config();
+    let Some(p) = cfg.profiles.iter().find(|p| p.id == req.profile_id) else {
+        return api_error(StatusCode::NOT_FOUND, "请先保存模型设置。");
+    };
+    let model = req.model.trim();
+    if model.is_empty()
+        || model.len() > 1024
+        || matches!(model, "." | "..")
+        || model.chars().any(char::is_control)
+    {
+        return api_error(StatusCode::BAD_REQUEST, "模型名称无效。");
+    }
+    match fetch_remote_model_detail(&p.provider, &p.api_base, &p.api_key, model).await {
+        Ok(entry) if entry.id == model => {
+            Json(json!({"ok":true,"model":model,"capabilities":entry.capabilities})).into_response()
+        }
+        Ok(_) => api_error(
+            StatusCode::CONFLICT,
+            "接口返回的模型编号与选择不一致，未采用元数据。",
+        ),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
 pub(super) struct FetchModelsReq {
     provider: String,
     api_base: String,
@@ -42,7 +76,10 @@ pub(super) struct FetchModelsReq {
     profile_id: Option<String>,
 }
 
-pub(super) fn provider_from_profile(
+pub(crate) use super::policy::autonomy;
+
+pub(crate) fn configured_provider(
+    cfg: &HarnessConfig,
     p: &ModelProfile,
     model_override: Option<&str>,
 ) -> Result<Arc<dyn LlmProvider>> {
@@ -51,9 +88,11 @@ pub(super) fn provider_from_profile(
         .filter(|s| !s.is_empty())
         .unwrap_or(&p.model);
 
+    let caps = super::policy::capabilities(cfg, p, model)?;
     match p.provider.to_lowercase().as_str() {
         "mock" => Ok(Arc::new(MockProvider::new(model))),
-        "openai" | "openai_compat" | "deepseek" | "gemini" | "openrouter" | "ollama" => {
+        "openai" | "openai_compat" | "openai_responses" | "responses" | "deepseek" | "gemini"
+        | "openrouter" | "ollama" => {
             let base = if p.api_base.trim().is_empty() {
                 "https://api.openai.com/v1".to_string()
             } else {
@@ -66,7 +105,21 @@ pub(super) fn provider_from_profile(
                     p.label
                 ));
             }
-            Ok(Arc::new(OpenAiCompatProvider::new(base, key, model)))
+            if caps.api == lizi_llm::ModelApi::Responses {
+                let fallback = cfg
+                    .model_policies
+                    .get(&p.id)
+                    .is_some_and(|s| s.chat_fallback);
+                Ok(Arc::new(
+                    OpenAiResponsesProvider::new(base, key, model)
+                        .with_capabilities(caps)
+                        .with_chat_fallback(fallback),
+                ))
+            } else {
+                Ok(Arc::new(
+                    OpenAiCompatProvider::new(base, key, model).with_capabilities(caps),
+                ))
+            }
         }
         "anthropic" | "claude" => {
             let base = if p.api_base.trim().is_empty() {
@@ -81,7 +134,9 @@ pub(super) fn provider_from_profile(
                     p.label
                 ));
             }
-            Ok(Arc::new(AnthropicProvider::new(base, key, model)))
+            Ok(Arc::new(
+                AnthropicProvider::new(base, key, model).with_capabilities(caps),
+            ))
         }
         other => Err(anyhow!("不支持的 provider 类型: {}", other)),
     }
@@ -98,7 +153,8 @@ fn is_local_model_endpoint(base: &str) -> bool {
 }
 
 pub(super) async fn get_config(State(state): State<AppState>) -> Json<ConfigResponse> {
-    let cfg = state.root_store.load_config();
+    let mut cfg = state.root_store.load_config();
+    cfg.autonomy = json!(autonomy(&cfg));
     let has_project = state.current_project_workspace().is_some();
     Json(ConfigResponse {
         workspace: state.current_workspace_display(),
@@ -111,11 +167,33 @@ pub(super) async fn save_config(
     State(state): State<AppState>,
     Json(mut cfg): Json<HarnessConfig>,
 ) -> Response {
+    let _scope = state.project_lease.read().await;
     let existing = state.root_store.load_config();
-    let mcp_changed = existing.mcp_servers != cfg.mcp_servers;
+    // Project membership and selection belong exclusively to /api/projects.
+    if cfg.active_project_id != existing.active_project_id {
+        return api_error(
+            StatusCode::CONFLICT,
+            "另一个窗口已切换项目，请刷新后再保存。",
+        );
+    }
+    cfg.projects.clone_from(&existing.projects);
+    if let Err(error) = super::policy::validate(&mut cfg, &existing) {
+        return api_error(StatusCode::BAD_REQUEST, error.to_string());
+    }
+    cfg.sandbox_mode = lizi_protocol::SandboxMode::OsNative;
+    for (id, value) in &cfg.browser_checks {
+        if !cfg.projects.iter().any(|p| &p.id == id) {
+            return api_error(StatusCode::BAD_REQUEST, "验收方案没有对应的项目。");
+        }
+        if let Err(e) = super::evidence::automatic_request(value) {
+            return api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+        }
+    }
     if let Err(error) = restore_masked_keys(&mut cfg, &existing) {
         return api_error(StatusCode::BAD_REQUEST, error.to_string());
     }
+    let mcp_changed =
+        existing.mcp_servers != cfg.mcp_servers || existing.sandbox_mode != cfg.sandbox_mode;
 
     match state.root_store.save_config(&cfg) {
         Ok(()) => {
@@ -138,6 +216,64 @@ pub(super) async fn get_mcp_status(State(state): State<AppState>) -> Json<Value>
     }))
 }
 
+pub(super) async fn execution_info(State(state): State<AppState>) -> Json<Value> {
+    let project = state.current_project_workspace();
+    let mode = project
+        .as_ref()
+        .map(|p| state.execution_mode_for(p))
+        .unwrap_or_default();
+    Json(
+        json!({"mode":mode,"shell":lizi_sandbox::sandbox_shell_name(mode),"workspace":state.current_workspace_display(),
+        "project_id":state.root_store.load_config().active_project_id}),
+    )
+}
+
+#[derive(Deserialize)]
+pub(super) struct ExecutionRequest {
+    project_id: String,
+    mode: lizi_protocol::SandboxMode,
+    #[serde(default)]
+    confirm: bool,
+}
+
+pub(super) async fn change_execution(
+    State(state): State<AppState>,
+    Json(req): Json<ExecutionRequest>,
+) -> Response {
+    use lizi_protocol::SandboxMode;
+    let Ok(_scope) = state.project_lease.try_write() else {
+        return api_error(StatusCode::CONFLICT, "请等待当前任务结束后再修改命令权限。");
+    };
+    let Some(project) = state.current_project_workspace() else {
+        return api_error(StatusCode::BAD_REQUEST, "请先打开项目。");
+    };
+    let cfg = state.root_store.load_config();
+    if cfg.active_project_id.as_deref() != Some(&req.project_id)
+        || !cfg.projects.iter().any(|p| {
+            p.id == req.project_id
+                && std::path::Path::new(&p.path).canonicalize().ok().as_ref() == Some(&project)
+        })
+    {
+        return api_error(StatusCode::CONFLICT, "当前项目已变化。");
+    }
+    if req.mode == SandboxMode::TrustedLocal && !req.confirm {
+        return api_error(StatusCode::BAD_REQUEST, "需要明确确认兼容模式。");
+    }
+    if state
+        .active_runs
+        .lock()
+        .map_or(true, |runs| !runs.is_empty())
+        || state.processes.running_in(&project).await
+    {
+        return api_error(StatusCode::CONFLICT, "请先停止正在运行的任务和后台进程。");
+    }
+    if let Ok(mut scope) = state.trusted_workspace.write() {
+        *scope = (req.mode == SandboxMode::TrustedLocal).then_some(project);
+    }
+    state.mcp_pool.lock().await.invalidate();
+    execution_info(State(state.clone())).await.into_response()
+}
+
 pub(super) async fn test_model_connection(
     State(state): State<AppState>,
     Json(mut req): Json<TestModelReq>,
@@ -155,7 +291,7 @@ pub(super) async fn test_model_connection(
         };
     }
 
-    let provider = match provider_from_profile(&req.profile, None) {
+    let provider = match configured_provider(&state.root_store.load_config(), &req.profile, None) {
         Ok(p) => p,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
@@ -204,8 +340,20 @@ pub(super) async fn fetch_models_endpoint(
         };
     }
 
-    match fetch_remote_models(&req.provider, &req.api_base, &req.api_key).await {
-        Ok(models) => Json(json!({ "ok": true, "models": models })).into_response(),
+    match fetch_remote_model_details(&req.provider, &req.api_base, &req.api_key).await {
+        Ok(entries) => {
+            let models: Vec<_> = entries.iter().map(|m| &m.id).collect();
+            let capabilities: std::collections::BTreeMap<_, _> = entries
+                .iter()
+                .filter(|m| {
+                    m.capabilities.provenance == lizi_llm::CapabilitySource::ProviderMetadata
+                })
+                .take(5000)
+                .map(|m| (&m.id, &m.capabilities))
+                .collect();
+            Json(json!({ "ok": true, "models": models, "capabilities":capabilities }))
+                .into_response()
+        }
         Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }

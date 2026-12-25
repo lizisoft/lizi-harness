@@ -2,7 +2,8 @@ use super::{normalize_legacy_usage, EventStore};
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
 use lizi_protocol::{
-    new_id, EventId, EventKind, SessionKind, SessionMeta, SessionSummary, TraceEvent, TurnStatus, Usage,
+    new_id, EventId, EventKind, SessionKind, SessionMeta, SessionSummary, TraceEvent, TurnStatus,
+    Usage,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -21,7 +22,8 @@ struct TraceStamp {
 
 impl TraceStamp {
     fn read(path: &Path) -> Result<Self> {
-        let metadata = fs::metadata(path).with_context(|| format!("could not stat trace {path:?}"))?;
+        let metadata =
+            fs::metadata(path).with_context(|| format!("could not stat trace {path:?}"))?;
         Ok(Self {
             bytes: metadata.len(),
             modified_at: metadata.modified()?.into(),
@@ -90,7 +92,9 @@ impl TraceStats {
                 self.status = Some(TurnStatus::Error);
             }
             EventKind::RunAborted { .. } => self.status = Some(TurnStatus::Aborted),
-            EventKind::BudgetGuardTriggered { .. } => self.status = Some(TurnStatus::BudgetExhausted),
+            EventKind::BudgetGuardTriggered { .. } => {
+                self.status = Some(TurnStatus::BudgetExhausted)
+            }
             EventKind::TurnCompleted { status, .. } => {
                 // Old traces deserialize as Unverified, even after a recorded budget stop or abort.
                 if *status != TurnStatus::Unverified || self.status.is_none() {
@@ -103,7 +107,10 @@ impl TraceStats {
 
     fn default_meta(&self, session_id: &str) -> SessionMeta {
         SessionMeta {
-            title: self.first_user_title.clone().unwrap_or_else(|| session_id.into()),
+            title: self
+                .first_user_title
+                .clone()
+                .unwrap_or_else(|| session_id.into()),
             // Preserve the visibility of legacy traces that have no metadata file.
             kind: if self.workspace.contains("lizi_eval_") {
                 SessionKind::Internal
@@ -173,7 +180,9 @@ impl StoredMeta {
         let raw = match fs::read(path) {
             Ok(raw) => raw,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(error).with_context(|| format!("read session metadata {path:?}")),
+            Err(error) => {
+                return Err(error).with_context(|| format!("read session metadata {path:?}"))
+            }
         };
         let Ok(mut data) = serde_json::from_slice::<Map<String, Value>>(&raw) else {
             return Ok(Self {
@@ -317,7 +326,11 @@ impl EventStore {
                 .map(|index| index.stats.default_meta(session_id))
                 .unwrap_or_default()
         });
-        if let Some(title) = title.as_deref().map(str::trim).filter(|title| !title.is_empty()) {
+        if let Some(title) = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+        {
             meta.title = title.into();
             record.title_is_manual = true;
         }
@@ -371,7 +384,7 @@ impl EventStore {
             match record.as_mut() {
                 Some(record) if record.valid_index(&stamp).is_some() => record.index.take(),
                 Some(_) => Some(self.read_trace_index(session_id)?),
-                None => None,
+                None => Some(self.read_trace_index(session_id)?),
             }
         } else {
             None
@@ -388,8 +401,32 @@ impl EventStore {
         }
         serde_json::to_writer(&mut line, event)?;
         line.push(b'\n');
-        let mut file = OpenOptions::new().create(true).append(true).open(&trace_path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&trace_path)?;
         file.write_all(&line)?;
+        // An action or completion is only a durable receipt once the operating
+        // system has flushed the JSONL append. In particular never dispatch an
+        // external write using a ToolCallStarted that may vanish on power loss.
+        if matches!(
+            event.kind,
+            EventKind::UserMessage { .. }
+                | EventKind::TurnPolicy { .. }
+                | EventKind::RecoveryGuard { .. }
+                | EventKind::ToolCallStarted { .. }
+                | EventKind::ToolCallCompleted { .. }
+                | EventKind::ToolApprovalResolved { .. }
+                | EventKind::WorkerPlanStarted { .. }
+                | EventKind::WorkerMergeCompleted { .. }
+                | EventKind::VerifierStarted { .. }
+                | EventKind::VerifierCompleted { .. }
+                | EventKind::CheckpointCreated { .. }
+                | EventKind::CheckpointRewound { .. }
+                | EventKind::TurnCompleted { .. }
+        ) {
+            file.sync_data()?;
+        }
         drop(file);
 
         // The event is committed. A failed cache write is repaired on the next read; never retry the event.
@@ -446,7 +483,10 @@ impl EventStore {
         user: SessionMeta,
     ) -> Result<()> {
         let trace = self.trace_path(session_id);
-        let file = OpenOptions::new().write(true).create_new(true).open(&trace)?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&trace)?;
         let mut writer = BufWriter::new(file);
         let mut stats = TraceStats::default();
         for event in events {
@@ -455,6 +495,7 @@ impl EventStore {
             stats.record(event);
         }
         writer.flush()?;
+        writer.get_ref().sync_data()?;
         drop(writer);
         let stamp = TraceStamp::read(&trace)?;
         let index = TraceIndex {
@@ -482,6 +523,12 @@ impl EventStore {
             }
         }
 
+        // Cold summaries can also expose a torn final append. Repair it before
+        // acquiring the index lock, otherwise the recovery path would reenter it.
+        if stamp.bytes != 0 && !trace_ends_with_newline(&self.trace_path(session_id))? {
+            self.load_events(session_id)?;
+        }
+
         // A read-only store can be summarized without publishing its cache.
         let lease = self.lock_session_index().ok();
         let stored = StoredMeta::read(&path);
@@ -506,7 +553,7 @@ impl EventStore {
     fn read_trace_index(&self, session_id: &str) -> Result<TraceIndex> {
         let path = self.trace_path(session_id);
         let before = TraceStamp::read(&path)?;
-        let events = self.load_events(session_id)?;
+        let events = self.load_events_strict(session_id)?;
         let mut stats = TraceStats::default();
         for event in &events {
             stats.record(event);
@@ -703,7 +750,9 @@ mod tests {
         writeln!(trace, "{}", serde_json::to_string(&next).unwrap()).unwrap();
         drop(trace);
         let trace = OpenOptions::new().write(true).open(&trace_path).unwrap();
-        trace.set_times(FileTimes::new().set_modified(old_mtime)).unwrap();
+        trace
+            .set_times(FileTimes::new().set_modified(old_mtime))
+            .unwrap();
         drop(trace);
         let by_length = store.summarize_session(sid).unwrap();
         assert_eq!(by_length.event_count, 2);
@@ -760,7 +809,12 @@ mod tests {
         let backup = fs::read_dir(store.session_dir(sid))
             .unwrap()
             .filter_map(|entry| entry.ok())
-            .find(|entry| entry.file_name().to_string_lossy().starts_with("meta.corrupt."))
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("meta.corrupt.")
+            })
             .unwrap();
         assert_eq!(fs::read(backup.path()).unwrap(), corrupt);
         assert_eq!(read_document(&store, sid)["trace_index"]["event_count"], 1);

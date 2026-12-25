@@ -1,14 +1,54 @@
 use crate::{api_error, state::AppState};
 use axum::{
+    extract::{FromRequestParts, Request},
+    middleware::Next,
+};
+use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
-use lizi_protocol::ApprovalDecision;
-use lizi_runtime::rewind_session;
-use serde::Deserialize;
+use lizi_protocol::{ApprovalDecision, EventKind, TraceEvent};
+use lizi_runtime::{recovery_actions, rewind_session};
+use lizi_sandbox::{CheckpointManager, RecoveryAction, RecoverySelection, SandboxPolicy};
+use lizi_store::EventStore;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashSet;
+use std::path::{Path as FsPath, PathBuf};
+
+/// Keep background and worker traces behind their task-specific API.
+pub(super) async fn public_session_only(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !request.uri().path().starts_with("/api/sessions/") {
+        return next.run(request).await;
+    }
+    let _lease = state.project_lease.read().await;
+    let (mut parts, body) = request.into_parts();
+    let Ok(Path(params)) =
+        Path::<std::collections::HashMap<String, String>>::from_request_parts(&mut parts, &state)
+            .await
+    else {
+        return api_error(StatusCode::BAD_REQUEST, "无效会话地址。");
+    };
+    let Some(id) = params.get("id") else {
+        return api_error(StatusCode::BAD_REQUEST, "缺少会话编号。");
+    };
+    let Ok(store) = state.current_store() else {
+        return api_error(StatusCode::NOT_FOUND, "无法定位会话。");
+    };
+    if store
+        .load_meta(id)
+        .is_some_and(|meta| meta.kind == lizi_protocol::SessionKind::Internal)
+    {
+        return api_error(StatusCode::FORBIDDEN, "内部运行记录请从任务面板查看。");
+    }
+    next.run(Request::from_parts(parts, body)).await
+}
 
 #[derive(Deserialize)]
 pub(super) struct ApproveToolReq {
@@ -42,6 +82,290 @@ pub(super) struct ForkReq {
 #[derive(Deserialize)]
 pub(super) struct RewindReq {
     pub(super) checkpoint_id: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RecoveryPreviewReq {
+    turn_event_id: Option<String>,
+    #[serde(default)]
+    checkpoint_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RecoveryApplyReq {
+    head_event_id: String,
+    turn_event_id: Option<String>,
+    mode: String,
+    #[serde(default)]
+    selections: Vec<RecoverySelection>,
+}
+
+#[derive(Serialize)]
+struct RecoveryTurn {
+    event_id: String,
+    anchor_event_id: Option<String>,
+    time: String,
+    label: String,
+    actions: Vec<RecoveryAction>,
+    can_fork: bool,
+}
+
+fn recovery_history(events: &[TraceEvent]) -> (Vec<RecoveryTurn>, Vec<RecoveryAction>) {
+    let mut turns = Vec::<RecoveryTurn>::new();
+    let history = recovery_actions(events);
+    let mut created = history.iter().filter(|action| !action.reverse);
+    for event in events {
+        let time = event.timestamp.to_rfc3339();
+        match &event.kind {
+            EventKind::UserMessage { content, .. } => turns.push(RecoveryTurn {
+                event_id: event.event_id.clone(),
+                anchor_event_id: event.parent_id.clone(),
+                time: time.clone(),
+                label: content.chars().take(120).collect(),
+                actions: Vec::new(),
+                can_fork: event.parent_id.is_some(),
+            }),
+            EventKind::CheckpointCreated { .. } => {
+                let action = created
+                    .next()
+                    .expect("every created checkpoint has a recovery action");
+                if turns.is_empty() {
+                    turns.push(RecoveryTurn {
+                        event_id: event.event_id.clone(),
+                        anchor_event_id: event.parent_id.clone(),
+                        time,
+                        label: "历史文件操作".into(),
+                        actions: Vec::new(),
+                        can_fork: false,
+                    });
+                }
+                turns
+                    .last_mut()
+                    .expect("turn exists")
+                    .actions
+                    .push(action.clone());
+            }
+            _ => {}
+        }
+    }
+    (turns, history)
+}
+
+fn recovery_store(state: &AppState, workspace: Option<&PathBuf>) -> anyhow::Result<EventStore> {
+    match workspace {
+        Some(workspace) => EventStore::default_in_workspace(workspace),
+        None => Ok(state.root_store.clone()),
+    }
+}
+
+pub(super) async fn recovery_catalog(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let workspace = match state.active_workspace.read() {
+        Ok(workspace) => workspace,
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let store = match recovery_store(&state, workspace.as_ref()) {
+        Ok(store) => store,
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let events = match store.load_events(&id) {
+        Ok(events) => events,
+        Err(error) => return api_error(StatusCode::NOT_FOUND, error.to_string()),
+    };
+    let (turns, _) = recovery_history(&events);
+    Json(json!({
+        "turns": turns,
+        "head_event_id": events.last().map(|event| &event.event_id),
+        "file_recovery_available": workspace.is_some(),
+    }))
+    .into_response()
+}
+
+fn select_turn_targets(
+    workspace: &FsPath,
+    turns: &[RecoveryTurn],
+    turn_event_id: &str,
+) -> anyhow::Result<Vec<String>> {
+    let index = turns
+        .iter()
+        .position(|turn| turn.event_id == turn_event_id)
+        .ok_or_else(|| anyhow::anyhow!("找不到所选历史回合"))?;
+    let policy = SandboxPolicy::default_for_workspace(workspace)?.workspace_search_policy()?;
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for action in turns[index..].iter().flat_map(|turn| &turn.actions) {
+        let path = policy
+            .resolve_path(FsPath::new(&action.path))
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| action.path.clone());
+        #[cfg(windows)]
+        let path = path.replace('/', "\\").to_lowercase();
+        if seen.insert(path) {
+            targets.push(action.checkpoint_id.clone());
+        }
+    }
+    Ok(targets)
+}
+
+pub(super) async fn preview_recovery(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RecoveryPreviewReq>,
+) -> Response {
+    let workspace = match state.active_workspace.read() {
+        Ok(workspace) => workspace,
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let Some(workspace) = workspace.as_ref() else {
+        return api_error(StatusCode::BAD_REQUEST, "当前为通用对话，无法恢复项目文件");
+    };
+    let store = match recovery_store(&state, Some(workspace)) {
+        Ok(store) => store,
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let events = match store.load_events(&id) {
+        Ok(events) => events,
+        Err(error) => return api_error(StatusCode::NOT_FOUND, error.to_string()),
+    };
+    let (turns, history) = recovery_history(&events);
+    let targets = if let Some(turn_id) = req.turn_event_id.as_deref() {
+        match select_turn_targets(workspace, &turns, turn_id) {
+            Ok(targets) => targets,
+            Err(error) => return api_error(StatusCode::BAD_REQUEST, error.to_string()),
+        }
+    } else {
+        req.checkpoint_ids
+    };
+    let manager = CheckpointManager::new(store.checkpoints_dir(&id));
+    match manager.preview_recovery(workspace, &history, &targets) {
+        Ok(files) => Json(json!({
+            "files": files,
+            "head_event_id": events.last().map(|event| &event.event_id),
+        }))
+        .into_response(),
+        Err(error) => api_error(StatusCode::BAD_REQUEST, error.to_string()),
+    }
+}
+
+pub(super) async fn apply_recovery(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RecoveryApplyReq>,
+) -> Response {
+    let restore_files = matches!(req.mode.as_str(), "files" | "both");
+    let restore_conversation = matches!(req.mode.as_str(), "conversation" | "both");
+    if !restore_files && !restore_conversation {
+        return api_error(StatusCode::BAD_REQUEST, "无效恢复方式");
+    }
+    let workspace = match state.active_workspace.read() {
+        Ok(workspace) => workspace,
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    if restore_files && workspace.is_none() {
+        return api_error(StatusCode::BAD_REQUEST, "当前为通用对话，无法恢复项目文件");
+    }
+    let store = match recovery_store(&state, workspace.as_ref()) {
+        Ok(store) => store,
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let active_runs = match state.active_runs.lock() {
+        Ok(runs) => runs,
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    if active_runs.contains_key(&id) {
+        return api_error(StatusCode::CONFLICT, "请先停止当前任务，再恢复历史版本");
+    }
+    let _turn = match store.try_turn_writer(&id) {
+        Ok(guard) => guard,
+        Err(error) => return api_error(StatusCode::CONFLICT, error.to_string()),
+    };
+    let _writer = match store.try_writer() {
+        Ok(writer) => writer,
+        Err(error) => return api_error(StatusCode::CONFLICT, error.to_string()),
+    };
+    let events = match store.load_events(&id) {
+        Ok(events) => events,
+        Err(error) => return api_error(StatusCode::NOT_FOUND, error.to_string()),
+    };
+    if events.last().map(|event| event.event_id.as_str()) != Some(req.head_event_id.as_str()) {
+        return api_error(StatusCode::CONFLICT, "对话有新记录，请重新打开恢复预览");
+    }
+    let (turns, history) = recovery_history(&events);
+    // Creating a branch first makes a conversation restore independent of a
+    // partial filesystem failure; a branch from a failed operation is removed.
+    let fork = if restore_conversation {
+        let Some(turn) = turns.iter().find(|turn| {
+            Some(turn.event_id.as_str()) == req.turn_event_id.as_deref() && turn.can_fork
+        }) else {
+            return api_error(StatusCode::BAD_REQUEST, "请选择可恢复的历史回合");
+        };
+        match store.fork_session(&id, turn.anchor_event_id.as_deref()) {
+            Ok((sid, _)) => Some(sid),
+            Err(error) => return api_error(StatusCode::BAD_REQUEST, error.to_string()),
+        }
+    } else {
+        None
+    };
+    let committed = if restore_files {
+        let manager = CheckpointManager::new(store.checkpoints_dir(&id));
+        match manager.apply_recovery(
+            workspace.as_ref().expect("workspace checked"),
+            &history,
+            &req.selections,
+        ) {
+            Ok(committed) => committed,
+            Err(error) => {
+                let cleanup = fork
+                    .as_ref()
+                    .and_then(|fork| store.delete_session(fork).err());
+                let message = format!(
+                    "{error:#}{}",
+                    cleanup
+                        .map(|e| format!("；已创建分支但清理失败：{e}"))
+                        .unwrap_or_default()
+                );
+                return api_error(StatusCode::CONFLICT, message);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let mut parent = events.last().map(|event| event.event_id.clone());
+    let mut warning = None;
+    for file in &committed {
+        let kinds = [
+            EventKind::CheckpointCreated {
+                checkpoint_id: file.recovery_checkpoint_id.clone(),
+                path: file.path.clone(),
+                reason: format!("recovery: {}", file.checkpoint_id),
+            },
+            EventKind::CheckpointRewound {
+                checkpoint_id: file.checkpoint_id.clone(),
+                restored_files: 1,
+            },
+        ];
+        for kind in kinds {
+            let event = TraceEvent::new(&id, parent.clone(), kind);
+            if let Err(error) = store.append(&event) {
+                warning = Some(format!("文件已恢复，记录保存失败，请勿重复执行：{error}"));
+                break;
+            }
+            parent = Some(event.event_id);
+        }
+        if warning.is_some() {
+            break;
+        }
+    }
+    Json(json!({
+        "ok": true,
+        "restored_files": committed.len(),
+        "committed": committed,
+        "session_id": fork.unwrap_or(id),
+        "warning": warning,
+    }))
+    .into_response()
 }
 
 pub(super) async fn list_sessions(
@@ -83,10 +407,11 @@ pub(super) async fn delete_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    if let Ok(mut guard) = state.active_runs.lock() {
-        if let Some(ctrl) = guard.remove(&id) {
-            ctrl.abort();
-        }
+    let Ok(guard) = state.active_runs.lock() else {
+        return api_error(StatusCode::CONFLICT, "会话正在使用中。");
+    };
+    if guard.contains_key(&id) {
+        return api_error(StatusCode::CONFLICT, "请先停止当前任务，再删除对话。");
     }
     let store = match state.current_store() {
         Ok(s) => s,
@@ -171,7 +496,12 @@ pub(super) async fn get_session_events(
         .is_ok_and(|runs| runs.contains_key(&id));
     match store.load_events(&id) {
         Ok(events) => {
-            Json(json!({ "session_id": id, "events": events, "running": running })).into_response()
+            let interruption = if running {
+                None
+            } else {
+                lizi_runtime::inspect_interruption(&events)
+            };
+            Json(json!({ "session_id": id, "events": events, "running": running, "interruption": interruption })).into_response()
         }
         Err(e) => api_error(StatusCode::NOT_FOUND, e.to_string()),
     }

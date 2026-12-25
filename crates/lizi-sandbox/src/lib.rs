@@ -1,14 +1,26 @@
 mod checkpoint;
 mod environment;
-mod path_policy;
 pub mod os_sandbox;
+mod path_policy;
 pub mod pty_manager;
+mod review;
+mod stdio;
+#[cfg(unix)]
+mod unix_native;
+#[cfg(windows)]
+mod windows_native;
+mod workspace_copy;
 
-pub use checkpoint::{file_digest, with_path_lock, CheckpointManager};
+pub use checkpoint::{
+    file_digest, with_path_lock, CheckpointManager, RecoveryAction, RecoveryCommit, RecoveryFile,
+    RecoverySelection,
+};
 pub use environment::strip_sensitive_process_env;
 pub use os_sandbox::OsNativeSandbox;
-pub use path_policy::{WorkspaceSearchPolicy, PRIVATE_GIT_PATHSPEC};
+pub use path_policy::{has_multiple_links, WorkspaceSearchPolicy, PRIVATE_GIT_PATHSPEC};
 pub use pty_manager::{ProcessInfo, ProcessLogSnapshot, ProcessManager};
+pub use review::{ChangeKind, ExecReview, PendingChange, PublishedChange};
+pub use stdio::{launch_stdio, IsolatedStdio};
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -18,6 +30,23 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
+
+/// Report the actual shell syntax for command construction and UI.
+pub fn sandbox_shell_name(mode: lizi_protocol::SandboxMode) -> &'static str {
+    #[cfg(windows)]
+    {
+        if mode == lizi_protocol::SandboxMode::TrustedLocal {
+            "Windows PowerShell"
+        } else {
+            windows_native::shell_name()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = mode;
+        "POSIX sh"
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecOutput {
@@ -77,10 +106,31 @@ impl SandboxPolicy {
 #[async_trait]
 pub trait SandboxBackend: Send + Sync {
     fn policy(&self) -> &SandboxPolicy;
+    fn mode(&self) -> lizi_protocol::SandboxMode {
+        lizi_protocol::SandboxMode::OsNative
+    }
     fn supports_host_processes(&self) -> bool {
         false
     }
     async fn exec(&self, command: &str, timeout_secs: Option<u64>) -> Result<ExecOutput>;
+
+    /// Front-end command execution with review and recoverable publication.
+    /// Default backends (including explicit trusted-local and test mocks) do
+    /// not have a private project copy to reconcile.
+    async fn exec_reviewed(
+        &self,
+        command: &str,
+        timeout_secs: Option<u64>,
+        _review: ExecReview,
+    ) -> Result<ExecOutput> {
+        self.exec(command, timeout_secs).await
+    }
+
+    /// Configured automatic verification. The OS-native implementation
+    /// executes in its isolated copy and discards all resulting filesystem changes.
+    async fn exec_check(&self, command: &str, timeout_secs: Option<u64>) -> Result<ExecOutput> {
+        self.exec(command, timeout_secs).await
+    }
 }
 
 /// Construct the configured sandbox backend for the requested `SandboxMode`.
@@ -89,8 +139,10 @@ pub fn build_sandbox(
     policy: SandboxPolicy,
 ) -> Arc<dyn SandboxBackend> {
     match mode {
-        lizi_protocol::SandboxMode::LocalGuarded => Arc::new(LocalGuardedSandbox::new(policy)),
-        lizi_protocol::SandboxMode::OsNative => Arc::new(OsNativeSandbox::new(policy)),
+        lizi_protocol::SandboxMode::TrustedLocal => Arc::new(LocalGuardedSandbox::new(policy)),
+        lizi_protocol::SandboxMode::LocalGuarded | lizi_protocol::SandboxMode::OsNative => {
+            Arc::new(OsNativeSandbox::new(policy))
+        }
     }
 }
 
@@ -109,6 +161,9 @@ impl LocalGuardedSandbox {
 
 #[async_trait]
 impl SandboxBackend for LocalGuardedSandbox {
+    fn mode(&self) -> lizi_protocol::SandboxMode {
+        lizi_protocol::SandboxMode::TrustedLocal
+    }
     fn supports_host_processes(&self) -> bool {
         true
     }
@@ -177,7 +232,9 @@ mod tests {
         let ok = policy.resolve_workspace_path("sub/new_file.txt").unwrap();
         assert!(ok.ends_with(Path::new("sub").join("new_file.txt")));
 
-        let err = policy.resolve_workspace_path("../../outside.txt").unwrap_err();
+        let err = policy
+            .resolve_workspace_path("../../outside.txt")
+            .unwrap_err();
         assert!(err.to_string().contains("sandbox violation"));
 
         let _ = fs::remove_dir_all(&tmp);

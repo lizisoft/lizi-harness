@@ -1,4 +1,4 @@
-use super::config::provider_from_profile;
+use super::config::{autonomy, configured_provider};
 use crate::{api_error, state::AppState};
 use anyhow::{anyhow, Result};
 use axum::{
@@ -26,9 +26,9 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 #[derive(Deserialize)]
-struct AttachmentInput {
+pub(super) struct AttachmentInput {
     name: String,
-    content: Option<String>,
+    pub(super) content: Option<String>,
     saved_path: Option<String>,
 }
 
@@ -40,19 +40,40 @@ pub(super) struct UploadReq {
 
 #[derive(Deserialize)]
 pub(super) struct ChatStreamReq {
-    session_id: Option<String>,
-    prompt: String,
+    pub(super) session_id: Option<String>,
+    #[serde(default)]
+    pub(super) continue_from: Option<String>,
+    #[serde(default)]
+    pub(super) parallel_tasks: Vec<WorkerInput>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    pub(super) prompt: String,
     profile_id: Option<String>,
-    model_override: Option<String>,
+    pub(super) model_override: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
     execution_mode: Option<ExecutionMode>,
     output_detail: Option<OutputDetail>,
     #[serde(default)]
     pinned_constraints: Vec<String>,
     #[serde(default)]
-    attachments: Vec<AttachmentInput>,
+    pub(super) attachments: Vec<AttachmentInput>,
     #[serde(default)]
-    images: Vec<ImageAttachment>,
+    pub(super) images: Vec<ImageAttachment>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WorkerInput {
+    task: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    writable_paths: Vec<String>,
+    #[serde(default)]
+    reasoning_effort: ReasoningEffort,
+    #[serde(default)]
+    max_steps: Option<usize>,
 }
 
 const GENERAL_CHAT_SYSTEM_PROMPT: &str = "\
@@ -202,23 +223,35 @@ pub(super) async fn chat_stream(
     State(state): State<AppState>,
     Json(req): Json<ChatStreamReq>,
 ) -> Response {
+    let scope = state.project_lease.clone().read_owned().await;
     let cfg = state.root_store.load_config();
     let profile = match &req.profile_id {
-        Some(pid) => cfg
-            .profiles
-            .iter()
-            .find(|p| &p.id == pid)
-            .cloned()
-            .unwrap_or_else(|| cfg.active_profile()),
+        Some(pid) => match cfg.profiles.iter().find(|p| &p.id == pid) {
+            Some(p) => p.clone(),
+            None => return api_error(StatusCode::CONFLICT, "模型配置已移除，请重新选择。"),
+        },
         None => cfg.active_profile(),
     };
 
-    let provider = match provider_from_profile(&profile, req.model_override.as_deref()) {
-        Ok(p) => p,
-        Err(e) => return api_error(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-
     let project_workspace = state.current_project_workspace();
+    let bound = match (cfg.active_project_id.as_ref(), project_workspace.as_ref()) {
+        (Some(id), Some(root)) => cfg.projects.iter().any(|p| {
+            &p.id == id && std::path::Path::new(&p.path).canonicalize().ok().as_ref() == Some(root)
+        }),
+        (None, None) => true,
+        _ => false,
+    };
+    if !bound
+        || req
+            .project_id
+            .as_deref()
+            .is_some_and(|id| cfg.active_project_id.as_deref().unwrap_or("") != id)
+    {
+        return api_error(
+            StatusCode::CONFLICT,
+            "项目已切换或路径已变化，请刷新工作台。",
+        );
+    }
     let has_project = project_workspace.is_some();
     let (workspace, store) = match project_workspace {
         Some(workspace) => match EventStore::default_in_workspace(&workspace) {
@@ -228,17 +261,175 @@ pub(super) async fn chat_stream(
         None => (state.general_workspace.clone(), state.root_store.clone()),
     };
 
+    let continuing = req.continue_from.is_some();
+    let mut mode = req.execution_mode.unwrap_or(cfg.execution_mode);
+    let preset = if has_project {
+        match lizi_tools::extensions::selected_preset(&workspace) {
+            Ok(preset) => preset,
+            Err(e) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("无法确认当前项目的角色限制。{e}"),
+                )
+            }
+        }
+    } else {
+        None
+    };
+    if preset.as_ref().is_some_and(|p| p.read_only) {
+        mode = ExecutionMode::Plan;
+    }
+    let mut history_has_images = false;
+    let mut previous_model = None;
+    if let Some(sid) = req.session_id.as_deref().filter(|s| !s.is_empty()) {
+        let Ok(history) = store.load_events(sid) else {
+            return api_error(StatusCode::NOT_FOUND, "找不到当前项目中的会话。");
+        };
+        if store
+            .load_meta(sid)
+            .is_some_and(|m| m.kind != lizi_protocol::SessionKind::Chat)
+        {
+            return api_error(StatusCode::FORBIDDEN, "内部运行记录请从任务面板查看。");
+        }
+        history_has_images=history.iter().any(|event|matches!(&event.kind, lizi_protocol::EventKind::UserMessage{attachments,..} if !attachments.is_empty()));
+        previous_model = history.iter().rev().find_map(|e| match &e.kind {
+            lizi_protocol::EventKind::InferenceConfigured { model, .. }
+            | lizi_protocol::EventKind::SessionStarted { model, .. } => Some(model.clone()),
+            _ => None,
+        });
+        if let Some(token) = req.continue_from.as_ref() {
+            let Some(info) = lizi_runtime::inspect_interruption(&history) else {
+                return api_error(StatusCode::CONFLICT, "这个任务已结束。");
+            };
+            if token != &info.last_event_id
+                || !req.pinned_constraints.is_empty()
+                || !req.prompt.is_empty()
+                || !req.attachments.is_empty()
+                || !req.images.is_empty()
+            {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "断点已变化或包含新消息，请重新打开会话。",
+                );
+            }
+            mode = if info.read_only || mode == ExecutionMode::Plan {
+                ExecutionMode::Plan
+            } else {
+                ExecutionMode::Ask
+            };
+        }
+    } else if continuing
+        || (req.prompt.trim().is_empty() && req.images.is_empty() && req.attachments.is_empty())
+    {
+        return api_error(StatusCode::BAD_REQUEST, "请提供会话断点或任务内容。");
+    }
+    let selected = match super::policy::choose(
+        &cfg,
+        &profile,
+        &req,
+        has_project,
+        previous_model.as_deref(),
+        history_has_images,
+    ) {
+        Ok(value) => value,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let provider = match configured_provider(&cfg, &profile, Some(&selected.model)) {
+        Ok(p) => p,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let worker_provider = match selected
+        .worker
+        .as_deref()
+        .map(|m| configured_provider(&cfg, &profile, Some(m)))
+        .transpose()
+    {
+        Ok(p) => p,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let caps = provider.capabilities();
+    let tuning = autonomy(&cfg);
+    let max_parallel = if tuning.mode == lizi_runtime::AutonomyMode::Adaptive {
+        tuning.max_parallel_workers.clamp(1, 8)
+    } else {
+        8
+    };
+    let mut plan = Vec::new();
+    if !req.parallel_tasks.is_empty() {
+        if continuing
+            || !has_project
+            || mode == ExecutionMode::Plan
+            || !(2..=max_parallel).contains(&req.parallel_tasks.len())
+        {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!("请打开可写项目，检查任务数量和并行上限（当前上限 {max_parallel}）。"),
+            );
+        }
+        for input in req.parallel_tasks {
+            let steps = input.max_steps.unwrap_or(8.min(cfg.max_steps));
+            if !(1..=cfg.max_steps).contains(&steps)
+                || input.task.trim().is_empty()
+                || input.task.len() > 24_000
+                || input.role.chars().count() > 300
+                || input.writable_paths.len() > 96
+                || input
+                    .writable_paths
+                    .iter()
+                    .any(|p| p.trim().is_empty() || p.len() > 1024)
+            {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "请检查每个子任务的内容、步数和可写范围。",
+                );
+            }
+            plan.push(lizi_protocol::ToolCall{id:new_id("worker"),name:"spawn_subagent".into(),arguments:json!({
+                "task":input.task.trim(), "role":input.role.trim(),"max_steps":steps,"reasoning_effort":input.reasoning_effort,
+                "writable_paths":input.writable_paths,"read_only":false,"isolation":"workspace"
+            })});
+        }
+    }
+    let sandbox_mode = state.execution_mode_for(&workspace);
+    let browser_check = if has_project && mode != ExecutionMode::Plan {
+        let effective_id = cfg
+            .projects
+            .iter()
+            .find(|p| {
+                std::path::Path::new(&p.path).canonicalize().as_ref().ok() == Some(&workspace)
+            })
+            .map(|p| &p.id);
+        match effective_id
+            .and_then(|id| cfg.browser_checks.get(id))
+            .map(super::evidence::automatic_request)
+            .transpose()
+        {
+            Ok(value) => value,
+            Err(e) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("请先修正页面验收方案。{e:#}"),
+                )
+            }
+        }
+    } else {
+        None
+    };
     let policy = match SandboxPolicy::default_for_workspace(&workspace) {
         Ok(p) => p,
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let sandbox: Arc<dyn SandboxBackend> = build_sandbox(cfg.sandbox_mode, policy);
+    let sandbox: Arc<dyn SandboxBackend> = build_sandbox(sandbox_mode, policy);
 
     let tools = if has_project {
         let mut tools = ToolRegistry::with_core_tools_and_processes(state.processes.clone());
-        let mut pool = state.mcp_pool.lock().await;
-        for remote in pool.resolve_tools(&cfg.mcp_servers).await {
-            tools.register(remote);
+        if mode != ExecutionMode::Plan && caps.tools != Some(false) {
+            let mut pool = state.mcp_pool.lock().await;
+            for remote in pool
+                .resolve_tools(&cfg.mcp_servers, &workspace, sandbox_mode)
+                .await
+            {
+                tools.register(remote);
+            }
         }
         tools
     } else {
@@ -248,7 +439,13 @@ pub(super) async fn chat_stream(
 
     let budget = BudgetConfig {
         max_steps: cfg.max_steps.max(1),
-        ..BudgetConfig::default()
+        max_cost_usd: cfg.max_cost_usd,
+        max_context_tokens: caps.prompt_budget(BudgetConfig::default().max_context_tokens),
+        max_inline_tool_bytes: if tuning.mode == lizi_runtime::AutonomyMode::Basic {
+            4096
+        } else {
+            (caps.prompt_budget(64_000) / 8).clamp(4_096, 64_000)
+        },
     };
     let detail = req.output_detail.unwrap_or(cfg.output_detail);
     let base_prompt = if has_project {
@@ -256,9 +453,14 @@ pub(super) async fn chat_stream(
     } else {
         GENERAL_CHAT_SYSTEM_PROMPT
     };
+    let shell_hint = if has_project {
+        format!("\nShell: {}. Use its syntax and relative paths. Mode: {sandbox_mode:?}. In isolated mode shell commands run on a filtered copy with no network. Use apply_patch for tracked edits.",lizi_sandbox::sandbox_shell_name(sandbox_mode))
+    } else {
+        String::new()
+    };
+    let preset_hint = preset.as_ref().map(|p| p.prompt()).unwrap_or_default();
     let system_prompt = Some(format!(
-        "{}{}",
-        base_prompt,
+        "{base_prompt}{shell_hint}{preset_hint}{}",
         output_detail_instruction(detail)
     ));
 
@@ -298,12 +500,25 @@ pub(super) async fn chat_stream(
                 Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             },
         }
-        .with_repo_map(has_project && cfg.repo_map_enabled);
+        .with_autonomy(tuning)
+        .with_repo_map(has_project && cfg.repo_map_enabled)
+        .with_browser_check(browser_check)
+        .with_worker_plan(plan);
+        let runtime = if let Some(worker) = worker_provider {
+            runtime.with_worker_provider(worker)
+        } else {
+            runtime
+        };
         let control = RunControl::new();
         active_runs.insert(runtime.session_id.clone(), control.clone());
         (runtime, control)
     };
 
+    if has_project {
+        runtime.set_personal_store(state.root_store.clone());
+    } else {
+        runtime.set_general_memory_mode();
+    }
     for c in req.pinned_constraints {
         let trimmed = c.trim();
         if !trimmed.is_empty() {
@@ -320,6 +535,9 @@ pub(super) async fn chat_stream(
             "session_id": session_id,
             "profile": profile.label,
             "model": provider.model_name(),
+            "route": selected.reason,
+            "mode": mode,
+            "worker_model":selected.worker,
         })
         .to_string(),
     )));
@@ -335,8 +553,11 @@ pub(super) async fn chat_stream(
     let verify_command = (has_project && !cfg.auto_verify_command.trim().is_empty())
         .then(|| cfg.auto_verify_command.trim().to_string());
     let turn_opts = TurnOptions {
-        reasoning_effort: req.reasoning_effort.unwrap_or(cfg.reasoning_effort),
-        execution_mode: req.execution_mode.unwrap_or(cfg.execution_mode),
+        reasoning_effort: super::policy::effort(
+            &caps,
+            req.reasoning_effort.unwrap_or(cfg.reasoning_effort),
+        ),
+        execution_mode: mode,
         images: req.images,
         verify_command,
     };
@@ -361,13 +582,19 @@ pub(super) async fn chat_stream(
     }
 
     tokio::spawn(async move {
-        let run_res = runtime
-            .run_turn_with_control(full_prompt, turn_opts, control)
-            .await;
+        let _scope = scope;
+        let run_res = if continuing {
+            runtime.continue_turn_with_control(turn_opts, control).await
+        } else {
+            runtime
+                .run_turn_with_control(full_prompt, turn_opts, control)
+                .await
+        };
         if let Ok(mut guard) = active_runs.lock() {
             guard.remove(&sid_cleanup);
         }
         drop(runtime);
+        drop(_scope);
         let _ = forwarder.await;
 
         let done_payload = chat_done_payload(run_res, &sid_cleanup);

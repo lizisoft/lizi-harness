@@ -6,6 +6,10 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+base64 = "0.22"
+chrono.workspace = true
+ring = "0.17.14"
+uuid.workspace = true
 lizi-context = { path = "../lizi-context" }
 lizi-llm = { path = "../lizi-llm" }
 lizi-protocol = { path = "../lizi-protocol" }
@@ -18,6 +22,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

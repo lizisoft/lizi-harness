@@ -3,15 +3,19 @@ use std::process::Command;
 
 /// Preserve ordinary host tooling variables while withholding inherited credentials.
 /// Call before adding any explicit environment supplied by a trusted user.
-/// On Windows the command also runs without opening a console window. Call
-/// before setting any custom creation flags, which must then include CREATE_NO_WINDOW.
+/// On Windows the command also runs without opening a console window and at
+/// below-normal priority so background tooling does not starve foreground apps.
+/// Call before setting any custom creation flags, which must then include
+/// CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS.
 pub fn strip_sensitive_process_env(command: &mut Command) {
     command.env_clear().envs(host_environment());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        command.creation_flags(CREATE_NO_WINDOW);
+        use windows_sys::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
+        };
+        command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
 }
 
@@ -78,7 +82,9 @@ fn is_sensitive_name(name: &OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LocalGuardedSandbox, OsNativeSandbox, ProcessManager, SandboxBackend, SandboxPolicy};
+    use crate::{
+        LocalGuardedSandbox, OsNativeSandbox, ProcessManager, SandboxBackend, SandboxPolicy,
+    };
     use std::time::Duration;
 
     const FIXTURE: &str = "LIZI_PROCESS_ENV_FIXTURE";
@@ -124,7 +130,11 @@ mod tests {
             .envs(CREDENTIALS.map(|name| (name, "synthetic-credential")))
             .output()
             .unwrap();
-        assert!(result.status.success(), "offline fixture failed: {}", String::from_utf8_lossy(&result.stdout));
+        assert!(
+            result.status.success(),
+            "offline fixture failed: {}",
+            String::from_utf8_lossy(&result.stdout)
+        );
         assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
     }
 
@@ -134,36 +144,84 @@ mod tests {
             return;
         }
         for name in CREDENTIALS {
-            assert_eq!(std::env::var_os(name).as_deref(), Some(OsStr::new("synthetic-credential")));
+            assert_eq!(
+                std::env::var_os(name).as_deref(),
+                Some(OsStr::new("synthetic-credential"))
+            );
         }
         let command = if cfg!(windows) {
-            let checks = CREDENTIALS.map(|name| format!("(Test-Path Env:{name})")).join(" -or ");
+            let checks = CREDENTIALS
+                .map(|name| format!("(Test-Path Env:{name})"))
+                .join(" -or ");
             format!("if ({checks}) {{ exit 55 }}; Write-Output ('filtered=' + $env:{FIXTURE})")
         } else {
             let checks = CREDENTIALS.map(|name| format!("${{{name}+x}}")).join("");
-            format!("if [ -n \"{checks}\" ]; then exit 55; fi; printf 'filtered=%s\\n' \"${FIXTURE}\"")
+            format!(
+                "if [ -n \"{checks}\" ]; then exit 55; fi; printf 'filtered=%s\\n' \"${FIXTURE}\""
+            )
         };
         let workspace = std::env::temp_dir().join(lizi_protocol::new_id("lizi_env_fixture"));
         std::fs::create_dir(&workspace).unwrap();
         let policy = SandboxPolicy::default_for_workspace(&workspace).unwrap();
         let local = LocalGuardedSandbox::new(policy.clone());
         let native = OsNativeSandbox::new(policy);
-        for sandbox in [&local as &dyn SandboxBackend, &native] {
+        for sandbox in [&local as &dyn SandboxBackend] {
             let result = sandbox.exec(&command, Some(10)).await.unwrap();
             assert_eq!(result.exit_code, 0);
             assert!(result.stdout.contains("filtered=kept"));
         }
+        #[cfg(windows)]
+        {
+            // SET is a built-in cmd command and reports the child's actual
+            // environment even on systems that prohibit external programs.
+            let result = native.exec("set", Some(10)).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{result:?}");
+            let names: Vec<_> = result
+                .stdout
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(name, _)| name.to_ascii_uppercase())
+                .collect();
+            assert!(names.iter().any(|name| name == "SYSTEMROOT"));
+            for name in CREDENTIALS.into_iter().chain([FIXTURE]) {
+                assert!(
+                    !names.iter().any(|entry| entry.eq_ignore_ascii_case(name)),
+                    "{name}"
+                );
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = native;
         let manager = ProcessManager::new();
         for use_pty in [false, true] {
             let process = if use_pty {
-                manager.start_pty(&command, &workspace).await.unwrap()
+                manager
+                    .start_pty_with_mode(
+                        lizi_protocol::SandboxMode::TrustedLocal,
+                        &command,
+                        &workspace,
+                    )
+                    .await
+                    .unwrap()
             } else {
-                manager.start(&command, &workspace).await.unwrap()
+                manager
+                    .start_with_mode(
+                        lizi_protocol::SandboxMode::TrustedLocal,
+                        &command,
+                        &workspace,
+                    )
+                    .await
+                    .unwrap()
             };
             let snapshot = tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
                     let snapshot = manager.logs(&process.id, 100).await.unwrap();
-                    if !snapshot.running && snapshot.lines.iter().any(|line| line.contains("filtered=kept")) {
+                    if !snapshot.running
+                        && snapshot
+                            .lines
+                            .iter()
+                            .any(|line| line.contains("filtered=kept"))
+                    {
                         return snapshot;
                     }
                     if !snapshot.running && snapshot.exit_code.is_some_and(|code| code != 0) {
@@ -171,7 +229,9 @@ mod tests {
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-            }).await.expect("background command must report the filtered environment");
+            })
+            .await
+            .expect("background command must report the filtered environment");
             assert_eq!(snapshot.exit_code, Some(0));
         }
         std::fs::remove_dir(workspace).unwrap();

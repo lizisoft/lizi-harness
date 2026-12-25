@@ -1,6 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
 use lizi_protocol::new_id;
+use lizi_protocol::SandboxMode;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -53,6 +54,7 @@ impl ProcessState {
 
 struct ManagedProcess {
     workspace: PathBuf,
+    mode: SandboxMode,
     id: String,
     command: String,
     started_at: DateTime<Utc>,
@@ -69,11 +71,13 @@ impl ManagedProcess {
         command: &str,
         workspace: PathBuf,
         input: Option<terminal::InputSender>,
+        mode: SandboxMode,
     ) -> (Arc<Self>, StopReceiver) {
         let (kill_tx, kill_rx) = oneshot::channel();
         (
             Arc::new(Self {
                 workspace,
+                mode,
                 id: new_id("proc"),
                 command: command.into(),
                 started_at: Utc::now(),
@@ -109,6 +113,17 @@ impl ManagedProcess {
             .is_some_and(|sender| sender.send(()).is_ok())
     }
 
+    async fn wait_for_exit(&self) {
+        // Subscribe before inspecting the flag so a concurrent finish cannot
+        // be missed, even when another caller already sent the stop request.
+        let exited = self.exited.notified();
+        tokio::pin!(exited);
+        exited.as_mut().enable();
+        if self.state.lock().unwrap().running {
+            exited.await;
+        }
+    }
+
     fn info(&self) -> ProcessInfo {
         let st = self.state.lock().unwrap();
         ProcessInfo {
@@ -122,7 +137,10 @@ impl ManagedProcess {
 
     fn check_workspace(&self, cwd: &Path) -> Result<()> {
         if !same_workspace(&self.workspace, &workspace(cwd)?) {
-            bail!("background process '{}' belongs to another workspace", self.id);
+            bail!(
+                "background process '{}' belongs to another workspace",
+                self.id
+            );
         }
         Ok(())
     }
@@ -142,12 +160,18 @@ fn same_workspace(left: &Path, right: &Path) -> bool {
 /// Thread-safe background process manager with bounded ring-buffer log capture and clean termination.
 #[derive(Default)]
 pub struct ProcessManager {
-    procs: RwLock<HashMap<String, Arc<ManagedProcess>>>,
+    registry: RwLock<Registry>,
+}
+
+#[derive(Default)]
+struct Registry {
+    closing: bool,
+    procs: HashMap<String, Arc<ManagedProcess>>,
 }
 
 impl Drop for ProcessManager {
     fn drop(&mut self) {
-        for managed in self.procs.get_mut().values() {
+        for managed in self.registry.get_mut().procs.values() {
             managed.request_stop();
         }
     }
@@ -158,10 +182,67 @@ impl ProcessManager {
         Self::default()
     }
 
+    async fn begin_start(&self) -> Result<tokio::sync::RwLockWriteGuard<'_, Registry>> {
+        let registry = self.registry.write().await;
+        if registry.closing {
+            bail!("background process manager is shutting down");
+        }
+        Ok(registry)
+    }
+
+    /// Close admission, signal every child first, then wait for monitors to
+    /// finish (including terminal I/O) within one shared deadline.
+    pub async fn shutdown(&self) -> Result<()> {
+        let active: Vec<_> = {
+            let mut registry = self.registry.write().await;
+            registry.closing = true;
+            registry
+                .procs
+                .values()
+                .filter(|p| p.state.lock().unwrap().running)
+                .cloned()
+                .collect()
+        };
+        for process in &active {
+            process.request_stop();
+        }
+        tokio::time::timeout(STOP_TIMEOUT, async {
+            for process in &active {
+                process.wait_for_exit().await;
+            }
+        })
+        .await
+        .context("background processes did not finish shutting down in time")
+    }
+
     /// Start the existing non-interactive stdout/stderr pipe mode.
     pub async fn start(&self, command: &str, cwd: &Path) -> Result<ProcessInfo> {
-        crate::SandboxPolicy::default_for_workspace(cwd)?.validate_command_paths(command)?;
-        let (managed, kill_rx) = ManagedProcess::new(command, workspace(cwd)?, None);
+        self.start_with_mode(SandboxMode::OsNative, command, cwd)
+            .await
+    }
+
+    pub async fn start_with_mode(
+        &self,
+        mode: SandboxMode,
+        command: &str,
+        cwd: &Path,
+    ) -> Result<ProcessInfo> {
+        crate::SandboxPolicy::default_for_workspace(cwd)?.validate_command(command)?;
+        let (managed, kill_rx) = ManagedProcess::new(command, workspace(cwd)?, None, mode);
+        if mode != SandboxMode::TrustedLocal {
+            self.begin_start()
+                .await?
+                .procs
+                .insert(managed.id.clone(), Arc::clone(&managed));
+            let mut cleanup = PendingStart(Some(Arc::clone(&managed)));
+            if let Err(err) = start_isolated_background(Arc::clone(&managed), kill_rx).await {
+                managed.finish(None);
+                self.registry.write().await.procs.remove(&managed.id);
+                return Err(err);
+            }
+            cleanup.0.take();
+            return Ok(managed.info());
+        }
         let mut proc = if cfg!(windows) {
             let mut c = Command::new("powershell");
             c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
@@ -179,20 +260,26 @@ impl ProcessManager {
             .kill_on_drop(true);
 
         #[cfg(windows)]
-        let job_guard = crate::os_sandbox::WindowsJobGuard::create(64).ok();
+        let job_guard = crate::os_sandbox::WindowsJobGuard::create(64)?;
 
+        // No await between spawning the child and publishing its monitor.
+        let mut registry = self.begin_start().await?;
         let mut child = proc
             .spawn()
             .with_context(|| format!("failed to spawn background process: {command}"))?;
 
         #[cfg(windows)]
-        if let (Some(ref job), Some(raw_handle)) = (&job_guard, child.raw_handle()) {
-            let _ = job.assign_raw_handle(raw_handle);
+        if let Some(raw_handle) = child.raw_handle() {
+            if let Err(error) = job_guard.assign_raw_handle(raw_handle) {
+                if child.try_wait()?.is_none() {
+                    child.start_kill()?;
+                    return Err(error);
+                }
+            }
         }
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let cleanup = PendingStart(Some(Arc::clone(&managed)));
 
         if let Some(out) = stdout {
             let proc_ref = Arc::clone(&managed);
@@ -232,17 +319,41 @@ impl ProcessManager {
             proc_monitor.finish(exit_code);
         });
 
-        self.register(managed, cleanup).await
+        registry
+            .procs
+            .insert(managed.id.clone(), Arc::clone(&managed));
+        Ok(managed.info())
     }
 
     /// Start an interactive child attached to a native terminal.
     pub async fn start_pty(&self, command: &str, cwd: &Path) -> Result<ProcessInfo> {
-        crate::SandboxPolicy::default_for_workspace(cwd)?.validate_command_paths(command)?;
+        self.start_pty_with_mode(SandboxMode::OsNative, command, cwd)
+            .await
+    }
+
+    pub async fn start_pty_with_mode(
+        &self,
+        mode: SandboxMode,
+        command: &str,
+        cwd: &Path,
+    ) -> Result<ProcessInfo> {
+        crate::SandboxPolicy::default_for_workspace(cwd)?.validate_command(command)?;
         let (input, input_rx) = terminal::input_channel();
-        let (managed, kill_rx) = ManagedProcess::new(command, workspace(cwd)?, Some(input));
-        let cleanup = PendingStart(Some(Arc::clone(&managed)));
-        terminal::start(Arc::clone(&managed), kill_rx, input_rx).await?;
-        self.register(managed, cleanup).await
+        let (managed, kill_rx) = ManagedProcess::new(command, workspace(cwd)?, Some(input), mode);
+        // The monitor starts on a native thread. Publish it before the first
+        // startup await so shutdown also covers a cancelled or pending start.
+        self.begin_start()
+            .await?
+            .procs
+            .insert(managed.id.clone(), Arc::clone(&managed));
+        let mut cleanup = PendingStart(Some(Arc::clone(&managed)));
+        if let Err(err) = terminal::start(Arc::clone(&managed), kill_rx, input_rx).await {
+            managed.finish(None);
+            self.registry.write().await.procs.remove(&managed.id);
+            return Err(err);
+        }
+        cleanup.0.take();
+        Ok(managed.info())
     }
 
     /// Send validated UTF-8 terminal input. A caller can append CR for Enter.
@@ -266,19 +377,11 @@ impl ProcessManager {
         Ok(())
     }
 
-    async fn register(&self, managed: Arc<ManagedProcess>, mut cleanup: PendingStart) -> Result<ProcessInfo> {
-        self.procs
-            .write()
-            .await
-            .insert(managed.id.clone(), Arc::clone(&managed));
-        cleanup.0.take();
-        Ok(managed.info())
-    }
-
     async fn find(&self, proc_id: &str) -> Result<Arc<ManagedProcess>> {
-        self.procs
+        self.registry
             .read()
             .await
+            .procs
             .get(proc_id)
             .cloned()
             .ok_or_else(|| anyhow!("background process '{proc_id}' not found"))
@@ -330,45 +433,164 @@ impl ProcessManager {
     }
 
     async fn stop_managed(managed: &ManagedProcess) -> Result<bool> {
-        let notified = managed.exited.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-
-        if !managed.state.lock().unwrap().running || !managed.request_stop() {
+        if !managed.state.lock().unwrap().running {
             return Ok(false);
         }
-        tokio::time::timeout(STOP_TIMEOUT, notified)
+        let requested = managed.request_stop();
+        tokio::time::timeout(STOP_TIMEOUT, managed.wait_for_exit())
             .await
             .context("background process stop requested but exit was not confirmed")?;
         if managed.input.is_some() && managed.state.lock().unwrap().exit_code.is_none() {
             bail!("the terminal monitor could not verify the process exit status");
         }
-        Ok(true)
+        Ok(requested)
     }
 
     pub async fn running_in(&self, cwd: &Path) -> bool {
         let Ok(cwd) = workspace(cwd) else {
             return false;
         };
-        self.procs
-            .read()
-            .await
-            .values()
-            .any(|process| same_workspace(&process.workspace, &cwd) && process.state.lock().unwrap().running)
+        self.registry.read().await.procs.values().any(|process| {
+            same_workspace(&process.workspace, &cwd) && process.state.lock().unwrap().running
+        })
     }
 
     /// List all managed background processes, ordered by start time.
     pub async fn list(&self) -> Vec<ProcessInfo> {
         let mut infos: Vec<_> = self
-            .procs
+            .registry
             .read()
             .await
+            .procs
             .values()
             .map(|process| process.info())
             .collect();
         infos.sort_by_key(|p| p.started_at);
         infos
     }
+}
+
+#[cfg(windows)]
+async fn start_isolated_background(
+    managed: Arc<ManagedProcess>,
+    mut stop: StopReceiver,
+) -> Result<()> {
+    use crate::windows_native::{Launch, PipeChild};
+    use std::io::{BufRead, BufReader};
+    use std::thread;
+    let (ready, started) = oneshot::channel();
+    thread::Builder::new()
+        .name("lizi-isolated-background".into())
+        .spawn(move || {
+            let startup = (|| -> Result<PipeChild> {
+                let launch = Launch::new(&managed.workspace)?;
+                if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                    bail!("strict background startup cancelled");
+                }
+                launch.shell(&managed.command, false)
+            })();
+            let PipeChild {
+                mut child,
+                stdin,
+                stdout,
+                stderr,
+            } = match startup {
+                Ok(child) => child,
+                Err(error) => {
+                    managed.finish(None);
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            drop(stdin);
+            let _ = ready.send(Ok(()));
+            let reader = |file: std::fs::File, is_error| {
+                let managed = Arc::clone(&managed);
+                thread::spawn(move || {
+                    let mut bytes = Vec::new();
+                    let mut reader = BufReader::new(file);
+                    while reader.read_until(b'\n', &mut bytes).is_ok_and(|n| n != 0) {
+                        let line = crate::windows_native::decode_output(&bytes)
+                            .trim_end_matches(['\r', '\n'])
+                            .to_string();
+                        managed.state.lock().unwrap().push_line(if is_error {
+                            format!("[stderr] {line}")
+                        } else {
+                            line
+                        });
+                        bytes.clear();
+                    }
+                })
+            };
+            let output = reader(stdout, false);
+            let errors = reader(stderr, true);
+            let mut code = loop {
+                match child.try_wait() {
+                    Ok(Some(code)) => break code,
+                    Ok(None) => {}
+                    Err(error) => {
+                        managed
+                            .state
+                            .lock()
+                            .unwrap()
+                            .push_line(format!("[stderr] {error:#}"));
+                        break -1;
+                    }
+                }
+                if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                    break -1;
+                }
+                thread::sleep(Duration::from_millis(20));
+            };
+            if let Err(error) = child.finish(code == 0) {
+                managed.state.lock().unwrap().push_line(format!(
+                    "[stderr] isolated project changes could not be published: {error:#}"
+                ));
+                code = -1;
+            }
+            let _ = output.join();
+            let _ = errors.join();
+            managed.finish(Some(code));
+        })?;
+    started
+        .await
+        .context("isolated background startup worker exited early")?
+}
+
+#[cfg(unix)]
+async fn start_isolated_background(managed: Arc<ManagedProcess>, stop: StopReceiver) -> Result<()> {
+    let (ready, started) = oneshot::channel();
+    tokio::spawn(async move {
+        let result = crate::unix_native::background(
+            &managed.workspace,
+            &managed.command,
+            stop,
+            ready,
+            |line| {
+                managed.state.lock().unwrap().push_line(line);
+            },
+        )
+        .await;
+        match result {
+            Ok(code) => managed.finish(Some(code)),
+            Err(error) => {
+                managed
+                    .state
+                    .lock()
+                    .unwrap()
+                    .push_line(format!("[stderr] {error:#}"));
+                managed.finish(Some(-1));
+            }
+        }
+    });
+    started
+        .await
+        .context("isolated background startup worker exited early")?
+}
+
+#[cfg(not(any(windows, unix)))]
+async fn start_isolated_background(_: Arc<ManagedProcess>, _: StopReceiver) -> Result<()> {
+    bail!("strict process isolation is unavailable on this operating system")
 }
 
 struct PendingStart(Option<Arc<ManagedProcess>>);
@@ -387,6 +609,53 @@ mod tests {
     use std::env;
 
     #[tokio::test]
+    async fn shutdown_includes_cancelled_start_and_refuses_new_work() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+
+        let manager = ProcessManager::new();
+        let cwd = env::temp_dir();
+        let hold = if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+        let process = manager
+            .start_with_mode(SandboxMode::TrustedLocal, hold, &cwd)
+            .await
+            .unwrap();
+        let mut start =
+            Box::pin(manager.start_pty_with_mode(SandboxMode::TrustedLocal, hold, &cwd));
+        // Run exactly one poll. Dropping the request cannot detach its worker.
+        let initial = poll_fn(|cx| Poll::Ready(start.as_mut().poll(cx))).await;
+        drop(start);
+        if let Poll::Ready(result) = initial {
+            result.unwrap();
+        }
+        assert_eq!(manager.list().await.len(), 2);
+        manager.shutdown().await.unwrap();
+        assert!(!manager.logs(&process.id, 1).await.unwrap().running);
+        assert!(manager.list().await.iter().all(|p| !p.running));
+        assert!(manager.start(hold, &cwd).await.is_err());
+        assert!(manager.start_pty(hold, &cwd).await.is_err());
+        manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn repeated_stop_waits_for_an_already_requested_exit() {
+        let (managed, _receiver) =
+            ManagedProcess::new("fixture", env::temp_dir(), None, SandboxMode::TrustedLocal);
+        assert!(managed.request_stop());
+        let stop = ProcessManager::stop_managed(&managed);
+        tokio::pin!(stop);
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut stop)
+            .await
+            .is_err());
+        managed.finish(Some(1));
+        assert!(!stop.await.unwrap());
+    }
+
+    #[tokio::test]
     async fn process_manager_start_logs_and_stop_lifecycle() {
         let mgr = ProcessManager::new();
         let cwd = env::temp_dir();
@@ -396,11 +665,17 @@ mod tests {
             "echo lizi-bg-ready; sleep 30"
         };
 
-        let info = mgr.start(cmd, &cwd).await.unwrap();
+        let info = mgr
+            .start_with_mode(SandboxMode::TrustedLocal, cmd, &cwd)
+            .await
+            .unwrap();
         assert!(info.running);
         assert!(info.id.starts_with("proc_"));
         wait_for(&mgr, &info.id, |snapshot| {
-            snapshot.lines.iter().any(|line| line.contains("lizi-bg-ready"))
+            snapshot
+                .lines
+                .iter()
+                .any(|line| line.contains("lizi-bg-ready"))
         })
         .await;
 
@@ -423,7 +698,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("expected process state, got {:?}", manager.logs(id, 500).await);
+        panic!(
+            "expected process state, got {:?}",
+            manager.logs(id, 500).await
+        );
     }
 
     #[tokio::test]
@@ -435,16 +713,35 @@ mod tests {
         } else {
             "printf 'lizi-pty-prompt: '; IFS= read -r line; printf 'lizi-pty-result=%s\\n' \"$line\"; exit 7"
         };
-        let process = manager.start_pty(command, &cwd).await.unwrap();
+        let process = manager
+            .start_pty_with_mode(SandboxMode::TrustedLocal, command, &cwd)
+            .await
+            .unwrap();
         wait_for(&manager, &process.id, |snapshot| {
-            snapshot.running && snapshot.lines.iter().any(|line| line.contains("lizi-pty-prompt"))
+            snapshot.running
+                && snapshot
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("lizi-pty-prompt"))
         })
         .await;
         let other = std::env::current_dir().unwrap();
-        assert!(manager.write_input(&process.id, "wrong\r", &other).await.is_err());
-        assert!(manager.logs_in_workspace(&process.id, 10, &other).await.is_err());
-        assert!(manager.stop_in_workspace(&process.id, &other).await.is_err());
-        manager.write_input(&process.id, "交互-42\r", &cwd).await.unwrap();
+        assert!(manager
+            .write_input(&process.id, "wrong\r", &other)
+            .await
+            .is_err());
+        assert!(manager
+            .logs_in_workspace(&process.id, 10, &other)
+            .await
+            .is_err());
+        assert!(manager
+            .stop_in_workspace(&process.id, &other)
+            .await
+            .is_err());
+        manager
+            .write_input(&process.id, "交互-42\r", &cwd)
+            .await
+            .unwrap();
         let snapshot = wait_for(&manager, &process.id, |snapshot| !snapshot.running).await;
         assert_eq!(snapshot.exit_code, Some(7));
         assert!(
@@ -467,12 +764,21 @@ mod tests {
         } else {
             "printf 'lizi-pty-stop'; read line"
         };
-        let process = manager.start_pty(command, &cwd).await.unwrap();
+        let process = manager
+            .start_pty_with_mode(SandboxMode::TrustedLocal, command, &cwd)
+            .await
+            .unwrap();
         assert!(manager.stop_in_workspace(&process.id, &cwd).await.unwrap());
-        let snapshot = manager.logs_in_workspace(&process.id, 10, &cwd).await.unwrap();
+        let snapshot = manager
+            .logs_in_workspace(&process.id, 10, &cwd)
+            .await
+            .unwrap();
         assert!(!snapshot.running);
         assert!(snapshot.exit_code.is_some_and(|code| code != 0));
-        assert!(manager.write_input(&process.id, "late\r", &cwd).await.is_err());
+        assert!(manager
+            .write_input(&process.id, "late\r", &cwd)
+            .await
+            .is_err());
         assert!(!manager.running_in(&cwd).await);
     }
 
@@ -481,12 +787,17 @@ mod tests {
     async fn windows_terminal_stop_reaps_a_spawned_descendant() {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-        use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
 
         let manager = ProcessManager::new();
         let cwd = env::temp_dir();
         let command = "$child = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 30' -NoNewWindow -PassThru; [Console]::WriteLine('lizi-child=' + $child.Id); $null = Read-Host 'lizi-hold'";
-        let process = manager.start_pty(command, &cwd).await.unwrap();
+        let process = manager
+            .start_pty_with_mode(SandboxMode::TrustedLocal, command, &cwd)
+            .await
+            .unwrap();
         let pid = |snapshot: &ProcessLogSnapshot| -> Option<u32> {
             snapshot.lines.iter().find_map(|line| {
                 let (_, suffix) = line.split_once("lizi-child=")?;

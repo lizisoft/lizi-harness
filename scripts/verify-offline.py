@@ -173,6 +173,9 @@ class OfflineChecks:
 
     def cli(self, workspace, *args, expected_exit=0):
         cmd = [str(self.binary), "--workspace", str(workspace), *map(str, args)]
+        # v1 compatibility cases intentionally verify the two-attempt baseline.
+        if args and args[0] == "run" and "--autonomy" not in args:
+            cmd.extend(["--autonomy", "basic"])
         try:
             outcome = subprocess.run(
                 cmd, cwd=workspace, env=self.env, stdin=subprocess.DEVNULL,
@@ -238,7 +241,7 @@ class OfflineChecks:
 
     def check_verification(self):
         path = self.workspace("verify-command-write", "exit 0")
-        command = ("Set-Content -Encoding ascii -LiteralPath exec.txt -Value changed" if os.name == "nt"
+        command = (">exec.txt echo changed" if os.name == "nt"
                    else "printf '%s\\n' changed > exec.txt")
         outcome = self.with_mock(path, [tool_reply("exec", "exec_cmd", command=command), DONE],
                                  "run", "Write the verification fixture via the command tool.", "--mode", "auto")
@@ -250,7 +253,7 @@ class OfflineChecks:
                 "an exec_cmd modification did not trigger a successful verifier")
 
         marker = "offline-verification-failure"
-        path = self.workspace("verify-fails-twice", f"echo {marker}; exit 1")
+        path = self.workspace("verify-fails-twice", f"echo {marker} & exit /b 1" if os.name == "nt" else f"echo {marker}; exit 1")
         replies = [tool_reply("edit-1", "apply_patch", path="bad.txt", full_content="first failure"), DONE,
                    tool_reply("edit-2", "apply_patch", path="bad.txt", full_content="second failure"), DONE]
         outcome = self.with_mock(path, replies, "run", "Try two edits against a failing verifier.",
@@ -493,8 +496,7 @@ class OfflineChecks:
         import time
         path = self.workspace("interactive-pty")
         if os.name == "nt":
-            command = ("$value=Read-Host 'LIZI-PROMPT'; "
-                       "[Console]::WriteLine('LIZI-ANSWER=' + $value); exit 0")
+            command = "set /p LIZI-ANSWER=LIZI-PROMPT: & set LIZI-ANSWER & exit /b 0"
         else:
             command = "printf 'LIZI-PROMPT: '; IFS= read -r value; printf 'LIZI-ANSWER=%s\\n' \"$value\""
         state = {"id": "", "sent": False, "found": False}

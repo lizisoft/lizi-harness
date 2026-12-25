@@ -7,6 +7,7 @@ const OPENAI_LONG_INPUT: u64 = 272_000;
 #[derive(Clone, Copy)]
 pub(super) enum UsageFormat {
     OpenAiCompatible,
+    OpenAiResponses,
     Anthropic,
 }
 
@@ -28,7 +29,13 @@ struct Rates {
 }
 
 impl Rates {
-    const fn new(input: f64, cache_read: f64, cache_write: f64, long_cache_write: f64, output: f64) -> Self {
+    const fn new(
+        input: f64,
+        cache_read: f64,
+        cache_write: f64,
+        long_cache_write: f64,
+        output: f64,
+    ) -> Self {
         Self {
             input,
             cache_read,
@@ -59,7 +66,11 @@ fn matches_model(id: &str, family: &str) -> bool {
 }
 
 fn model_rates(model: &str, total_input: u64) -> (Rates, Option<&'static str>, bool) {
-    let id = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    let id = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
     let is_long = total_input > OPENAI_LONG_INPUT;
 
     // USD/MTok, standard on-demand rates. DeepSeek uses the published peak tariff.
@@ -146,8 +157,24 @@ impl ProviderUsage {
                     .as_u64()
                     .or_else(|| value["prompt_cache_hit_tokens"].as_u64())
                     .unwrap_or(self.cache_read);
-                self.cache_write = details["cache_write_tokens"].as_u64().unwrap_or(self.cache_write);
+                self.cache_write = details["cache_write_tokens"]
+                    .as_u64()
+                    .unwrap_or(self.cache_write);
                 self.long_cache_write = details["cache_write_tokens_details"]["ttl_12h_tokens"]
+                    .as_u64()
+                    .unwrap_or(self.long_cache_write);
+            }
+            UsageFormat::OpenAiResponses => {
+                self.reported_input = value["input_tokens"].as_u64().or(self.reported_input);
+                self.reported_output = value["output_tokens"].as_u64().or(self.reported_output);
+                self.cache_read = value["input_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap_or(self.cache_read);
+                self.cache_write = value["input_tokens_details"]["cache_write_tokens"]
+                    .as_u64()
+                    .unwrap_or(self.cache_write);
+                self.long_cache_write = value["input_tokens_details"]["cache_write_tokens_details"]
+                    ["ttl_12h_tokens"]
                     .as_u64()
                     .unwrap_or(self.long_cache_write);
             }
@@ -178,11 +205,18 @@ impl ProviderUsage {
         let cached = self.cache_read.saturating_add(self.cache_write);
         let input_tokens = match (format, self.reported_input) {
             (UsageFormat::Anthropic, Some(uncached)) => uncached,
-            (_, total) => total.unwrap_or(approximate_input as u64).saturating_sub(cached),
+            (_, total) => total
+                .unwrap_or(approximate_input as u64)
+                .saturating_sub(cached),
         };
         let total_input = self
             .reported_input
-            .filter(|_| matches!(format, UsageFormat::OpenAiCompatible))
+            .filter(|_| {
+                matches!(
+                    format,
+                    UsageFormat::OpenAiCompatible | UsageFormat::OpenAiResponses
+                )
+            })
             .unwrap_or_else(|| input_tokens.saturating_add(cached));
         let output_tokens = self.reported_output.unwrap_or(approximate_output);
         let (rates, listed_host, approximate_tariff) = model_rates(model, total_input);
@@ -243,7 +277,10 @@ mod tests {
         ] {
             let format = UsageFormat::OpenAiCompatible;
             let mut usage = ProviderUsage::default();
-            usage.update(format, &json!({"prompt_tokens":1000,"completion_tokens":100}));
+            usage.update(
+                format,
+                &json!({"prompt_tokens":1000,"completion_tokens":100}),
+            );
             usage.update(format, &detail);
             let usage = usage.finish(format, model, base, 0, 0);
             assert_eq!(usage.raw_input_tokens, 1000);
@@ -305,10 +342,17 @@ mod tests {
             50,
         );
         assert_eq!(
-            (usage.raw_input_tokens, usage.input_tokens, usage.output_tokens),
+            (
+                usage.raw_input_tokens,
+                usage.input_tokens,
+                usage.output_tokens
+            ),
             (0, 300, 50)
         );
-        assert_eq!(usage.price_table_version.as_deref(), Some(PRICE_TABLE_VERSION));
+        assert_eq!(
+            usage.price_table_version.as_deref(),
+            Some(PRICE_TABLE_VERSION)
+        );
         assert!(usage.estimated);
         assert_cost(&usage, 0.00075);
     }

@@ -16,6 +16,7 @@ use tokio::sync::Mutex as AsyncMutex;
 #[derive(Default)]
 pub(crate) struct McpPool {
     cached_configs: Vec<McpServerConfig>,
+    cached_scope: Option<(PathBuf, lizi_protocol::SandboxMode)>,
     pub(crate) cached_tools: Vec<Arc<dyn Tool>>,
     pub(crate) status_notes: Vec<String>,
     pub(crate) initialized: bool,
@@ -25,9 +26,15 @@ impl McpPool {
     pub(crate) async fn resolve_tools(
         &mut self,
         configs: &[McpServerConfig],
+        workspace: &std::path::Path,
+        mode: lizi_protocol::SandboxMode,
     ) -> Vec<Arc<dyn Tool>> {
         let enabled: Vec<McpServerConfig> = configs.iter().filter(|c| c.enabled).cloned().collect();
-        if self.initialized && self.cached_configs == enabled {
+        let scope = (workspace.to_path_buf(), mode);
+        if self.initialized
+            && self.cached_configs == enabled
+            && self.cached_scope.as_ref() == Some(&scope)
+        {
             return self.cached_tools.clone();
         }
 
@@ -35,9 +42,10 @@ impl McpPool {
         self.cached_tools.clear();
         self.status_notes.clear();
         self.cached_configs = enabled.clone();
+        self.cached_scope = Some(scope);
 
         for cfg in &enabled {
-            match McpClient::connect(cfg).await {
+            match McpClient::connect_in(cfg, workspace, mode).await {
                 Ok(client) => {
                     let client = Arc::new(client);
                     match client.list_tools().await {
@@ -69,6 +77,7 @@ impl McpPool {
 
     pub(crate) fn invalidate(&mut self) {
         self.initialized = false;
+        self.cached_scope = None;
         self.cached_configs.clear();
         self.cached_tools.clear();
         self.status_notes.clear();
@@ -86,9 +95,15 @@ pub(crate) struct AppState {
     pub(crate) root_store: EventStore,
     pub(crate) general_workspace: PathBuf,
     pub(crate) active_workspace: Arc<RwLock<Option<PathBuf>>>,
+    /// Held until an interactive run finishes, including approval waits.
+    pub(crate) project_lease: Arc<tokio::sync::RwLock<()>>,
+    /// A local compatibility exception never survives a restart or a project change.
+    pub(crate) trusted_workspace: Arc<RwLock<Option<PathBuf>>>,
     pub(crate) active_runs: Arc<Mutex<HashMap<String, RunControl>>>,
     pub(crate) processes: Arc<ProcessManager>,
     pub(crate) mcp_pool: Arc<AsyncMutex<McpPool>>,
+    pub(crate) jobs: Arc<crate::jobs::JobStore>,
+    pub(crate) channels: crate::channels::ChannelStore,
 }
 
 impl AppState {
@@ -122,9 +137,17 @@ impl AppState {
 
         Self {
             instance_id,
+            jobs: Arc::new(crate::jobs::JobStore::open(
+                root_store.config_path().with_file_name("jobs.json"),
+            )),
+            channels: crate::channels::ChannelStore::new(
+                root_store.config_path().with_file_name("channels.json"),
+            ),
             root_store,
             general_workspace,
             active_workspace: Arc::new(RwLock::new(initial_project_ws)),
+            project_lease: Arc::new(tokio::sync::RwLock::new(())),
+            trusted_workspace: Arc::new(RwLock::new(None)),
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             processes: Arc::new(ProcessManager::new()),
             mcp_pool: Arc::new(AsyncMutex::new(McpPool::default())),
@@ -137,6 +160,26 @@ impl AppState {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    pub(crate) fn execution_mode_for(&self, root: &std::path::Path) -> lizi_protocol::SandboxMode {
+        if self
+            .trusted_workspace
+            .read()
+            .is_ok_and(|p| p.as_deref() == Some(root))
+        {
+            lizi_protocol::SandboxMode::TrustedLocal
+        } else {
+            lizi_protocol::SandboxMode::OsNative
+        }
+    }
+    pub(crate) fn clear_project_trust(&self) {
+        if let Ok(mut scope) = self.trusted_workspace.write() {
+            *scope = None;
+        }
+        if let Ok(mut pool) = self.mcp_pool.try_lock() {
+            pool.invalidate();
+        }
     }
 
     /// Returns the active project workspace, or the isolated scratch directory in General Chat mode.

@@ -28,7 +28,7 @@ async function test(){
     try{info=await (await fetch(host+'/api/health')).json(); if(info.ok)break;}catch(_){}
     await delay(90);
   }
-  assert.equal(info.service,'lizi-studio');assert.equal(info.version,'1.1.0');
+  assert.equal(info.service,'lizi-studio');assert.equal(info.version,'2.0.0');
   browser=await chromium.launch({headless:true,executablePath:process.env.LIZI_TEST_BROWSER||undefined});
   page=await browser.newPage({viewport:{width:1280,height:825}});
   page.setDefaultTimeout(6500);
@@ -66,7 +66,7 @@ async function test(){
     await shot('welcome-'+w+'-'+theme);
     if(!await page.locator('#btnOpenSettings').isVisible()) await page.locator('#btnExpandSidebar').click();
     await page.locator('#btnOpenSettings').click();
-    for(const t of ['models','appearance','general','memories','mcp']){
+    for(const t of ['models','policy','appearance','general','memories','library','mcp','extensions','project','engineering','office','jobs','channels','remote','evals']){
       await page.locator('[data-stab="'+t+'"]').click();
       const panel=page.locator('#stab-'+t);
       await panel.waitFor();
@@ -77,7 +77,7 @@ async function test(){
     await page.locator('#btnCloseSettings').click();
     if(w<600)await page.locator('#btnCollapseSidebar').click();
   }
-  console.log('PASS welcome provider choices + 20 light/dark narrow/desktop settings views');
+  console.log('PASS welcome provider choices + 60 light/dark narrow/desktop settings views');
   await page.locator('.model-onboarding-offline').click();
   await select.waitFor({state:'hidden'});
   await page.reload();await page.locator('.model-onboarding-reopen').waitFor();

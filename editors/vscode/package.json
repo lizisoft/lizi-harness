@@ -1,0 +1,42 @@
+{
+  "name": "lizi-engineering",
+  "displayName": "栗子工程助手",
+  "description": "在 VS Code 中连接本机栗子工作台，查询项目符号、语言服务、选区草稿和差异。",
+  "version": "2.0.0",
+  "publisher": "lizi-harness",
+  "license": "MIT",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Other", "Programming Languages"],
+  "extensionKind": ["ui"],
+  "main": "./extension.js",
+  "capabilities": { "untrustedWorkspaces": { "supported": false }, "virtualWorkspaces": { "supported": false } },
+  "activationEvents": [],
+  "contributes": {
+    "configuration": {
+      "title": "栗子工程助手",
+      "properties": {
+        "lizi.studioUrl": { "type": "string", "default": "http://127.0.0.1:7860", "scope": "application", "description": "已启动的本机栗子工作台 URL，仅允许 HTTP 回环地址。" }
+      }
+    },
+    "commands": [
+      {"command":"lizi.connect","title":"栗子：核对本机工作台连接"},
+      {"command":"lizi.symbolSearch","title":"栗子：搜索项目索引"},
+      {"command":"lizi.definition","title":"栗子：语言服务定义跳转"},
+      {"command":"lizi.references","title":"栗子：语言服务引用查询"},
+      {"command":"lizi.symbols","title":"栗子：语言服务文档符号"},
+      {"command":"lizi.diagnostics","title":"栗子：语言服务诊断"},
+      {"command":"lizi.completion","title":"栗子：语言服务补全"},
+      {"command":"lizi.renamePreview","title":"栗子：语言服务重命名预览"},
+      {"command":"lizi.selectionDraft","title":"栗子：选区转工作台任务草稿"},
+      {"command":"lizi.gitReview","title":"栗子：核对项目 Git 差异"},
+      {"command":"lizi.terminal","title":"栗子：打开项目终端"}
+    ],
+    "menus": {
+      "editor/context": [
+        {"command":"lizi.selectionDraft","when":"editorHasSelection && resourceScheme == file && isWorkspaceTrusted","group":"navigation@60"},
+        {"command":"lizi.renamePreview","when":"editorHasRenameProvider && resourceScheme == file && isWorkspaceTrusted","group":"navigation@61"},
+        {"command":"lizi.definition","when":"editorHasDefinitionProvider && resourceScheme == file && isWorkspaceTrusted","group":"navigation@62"}
+      ]
+    }
+  }
+}

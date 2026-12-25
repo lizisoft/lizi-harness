@@ -20,6 +20,9 @@ const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 const CONTEXT_LINES: usize = 8;
 const CONTEXT_WIDTH: usize = 120;
 
+mod approval;
+pub use approval::prepare_patch_preview;
+
 /// Last file versions observed by a session, shared by its tool calls.
 #[derive(Clone, Default)]
 pub struct FileVersionTracker(Arc<VersionState>);
@@ -82,7 +85,7 @@ impl FileVersionTracker {
         Ok(Self(state))
     }
 
-    fn with_file<T>(&self, path: &Path, f: impl FnOnce(&str) -> Result<T>) -> Result<T> {
+    pub(crate) fn with_file<T>(&self, path: &Path, f: impl FnOnce(&str) -> Result<T>) -> Result<T> {
         let key = path_key(path);
         let lock = {
             let mut locks = self
@@ -105,7 +108,7 @@ impl FileVersionTracker {
         f(&key)
     }
 
-    fn check(&self, key: &str, label: &str, current: Option<&Snapshot>) -> Result<()> {
+    pub(crate) fn check(&self, key: &str, label: &str, current: Option<&Snapshot>) -> Result<()> {
         let versions = self
             .0
             .files
@@ -142,7 +145,7 @@ impl FileVersionTracker {
         bail!("{message}");
     }
 
-    fn record(
+    pub(crate) fn record(
         &self,
         key: &str,
         bytes: &[u8],
@@ -174,7 +177,10 @@ impl FileVersionTracker {
 
 fn persist_versions(path: &Path, versions: &BTreeMap<String, FileVersion>) -> Result<()> {
     let temp = path.with_file_name(new_id("file_versions_tmp"));
-    let mut out = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
     let contents = serde_json::to_vec(versions).map_err(std::io::Error::other);
     let written = contents.and_then(|bytes| out.write_all(&bytes));
     drop(out);
@@ -213,9 +219,9 @@ fn edit_path(ctx: &ToolContext, label: &str) -> Result<PathBuf> {
     ctx.sandbox.policy().resolve_workspace_path(label)
 }
 
-struct Snapshot {
-    bytes: Vec<u8>,
-    modified: Option<SystemTime>,
+pub(crate) struct Snapshot {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) modified: Option<SystemTime>,
 }
 
 fn load_snapshot(path: &Path) -> Result<Option<Snapshot>> {
@@ -244,7 +250,11 @@ fn load_snapshot(path: &Path) -> Result<Option<Snapshot>> {
 
 fn preview(content: &str, start: usize) -> String {
     let mut result = String::new();
-    for line in content.lines().skip(start.saturating_sub(1)).take(CONTEXT_LINES) {
+    for line in content
+        .lines()
+        .skip(start.saturating_sub(1))
+        .take(CONTEXT_LINES)
+    {
         let mut chars = line.chars();
         result.extend(chars.by_ref().take(CONTEXT_WIDTH));
         if chars.next().is_some() {
@@ -279,7 +289,7 @@ impl Tool for ReadFileTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<String> {
         let label = args["path"].as_str().context("missing 'path'")?;
-        let path = edit_path(ctx, label)?;
+        let path = ctx.sandbox.policy().resolve_workspace_read_path(label)?;
         ctx.versions.with_file(&path, |key| {
             let snapshot = load_snapshot(&path)
                 .with_context(|| format!("failed to read {label:?}"))?
@@ -358,13 +368,14 @@ impl Tool for ApplyPatchTool {
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<String> {
         let label = args["path"].as_str().context("missing 'path'")?;
         let path = edit_path(ctx, label)?;
-        let patch = PatchRequest::parse(&args)?;
         let (checkpoint, output) = ctx.versions.with_file(&path, |key| {
-            let snapshot = load_snapshot(&path)?;
-            ctx.versions.check(key, label, snapshot.as_ref())?;
+            let PreparedPatch {
+                snapshot,
+                new_bytes,
+                first_line,
+            } = prepare_patch(&args, ctx, &path, key, label)?;
             let old_bytes = snapshot.as_ref().map(|file| file.bytes.as_slice());
             let before = TextFile::decode(old_bytes.unwrap_or_default())?;
-            let (new_bytes, first_line) = patch.apply(label, &before, old_bytes.is_some())?;
             let after = TextFile::decode(&new_bytes)?;
             let checkpoint = ctx.checkpoints.write_checked(
                 &path,
@@ -376,7 +387,8 @@ impl Tool for ApplyPatchTool {
                 .unified_diff()
                 .header(&format!("a/{label}"), &format!("b/{label}"))
                 .to_string();
-            let mut output = format!("Patched '{label}' successfully (checkpoint: {checkpoint}).\n{diff}");
+            let mut output =
+                format!("Patched '{label}' successfully (checkpoint: {checkpoint}).\n{diff}");
             let modified = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
             add_version_warning(
                 &mut output,
@@ -392,6 +404,61 @@ impl Tool for ApplyPatchTool {
     }
 }
 
+struct PreparedPatch {
+    snapshot: Option<Snapshot>,
+    new_bytes: Vec<u8>,
+    first_line: usize,
+}
+
+/// Used by both the read-only approval preview and the actual write. No
+/// checkpoints or tracker entries are created until write_checked succeeds.
+fn prepare_patch(
+    args: &Value,
+    ctx: &ToolContext,
+    path: &Path,
+    key: &str,
+    label: &str,
+) -> Result<PreparedPatch> {
+    let patch = PatchRequest::parse(args)?;
+    if let Some(expected) = args.get("expected_resolved_path") {
+        let expected = expected
+            .as_str()
+            .context("'expected_resolved_path' must be a string")?;
+        ensure!(
+            key == path_key(Path::new(expected)),
+            "file path conflict for {label:?}; its resolved location has changed since approval"
+        );
+    }
+    let snapshot = load_snapshot(path)?;
+    if let Some(expected) = args.get("expected_sha256") {
+        let expected = match expected {
+            Value::Null => None,
+            Value::String(digest)
+                if digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+            {
+                Some(digest.to_ascii_lowercase())
+            }
+            _ => bail!("'expected_sha256' must be a SHA-256 hex string or null for a new file"),
+        };
+        let current = snapshot.as_ref().map(|file| file_digest(&file.bytes));
+        ensure!(
+            expected == current,
+            "file version conflict for {label:?}; it changed since preview or merge. Expected digest: {}. Current digest: {}. Re-read the file before editing.",
+            expected.as_deref().unwrap_or("missing"),
+            current.as_deref().unwrap_or("missing")
+        );
+    }
+    ctx.versions.check(key, label, snapshot.as_ref())?;
+    let old_bytes = snapshot.as_ref().map(|file| file.bytes.as_slice());
+    let before = TextFile::decode(old_bytes.unwrap_or_default())?;
+    let (new_bytes, first_line) = patch.apply(label, &before, old_bytes.is_some())?;
+    Ok(PreparedPatch {
+        snapshot,
+        new_bytes,
+        first_line,
+    })
+}
+
 fn add_version_warning(output: &mut String, result: Result<()>) {
     if let Err(error) = result {
         output.push_str(&format!(
@@ -403,6 +470,7 @@ fn add_version_warning(output: &mut String, result: Result<()>) {
 enum PatchRequest<'a> {
     Full(&'a str),
     Edits(Vec<Edit<'a>>),
+    Exact(&'a str),
 }
 
 struct Edit<'a> {
@@ -414,13 +482,33 @@ impl<'a> Edit<'a> {
     fn parse(value: &'a Value) -> Result<Self> {
         Ok(Self {
             target: value["target"].as_str().context("missing 'target'")?,
-            replacement: value["replacement"].as_str().context("missing 'replacement'")?,
+            replacement: value["replacement"]
+                .as_str()
+                .context("missing 'replacement'")?,
         })
     }
 }
 
 impl<'a> PatchRequest<'a> {
     fn parse(args: &'a Value) -> Result<Self> {
+        if let Some(raw) = args.get("raw_content") {
+            ensure!(
+                args.get("expected_sha256").is_some()
+                    && args["merge_source"]
+                        .as_str()
+                        .is_some_and(|source| !source.trim().is_empty()),
+                "raw_content requires merge_source and expected_sha256"
+            );
+            ensure!(
+                ["target", "replacement", "full_content", "edits"]
+                    .iter()
+                    .all(|key| args[*key].is_null()),
+                "provide 'raw_content' without 'target', 'replacement', 'full_content' or 'edits'"
+            );
+            return Ok(Self::Exact(
+                raw.as_str().context("'raw_content' must be a string")?,
+            ));
+        }
         if !args["edits"].is_null() {
             ensure!(
                 ["target", "replacement", "full_content"]
@@ -428,12 +516,16 @@ impl<'a> PatchRequest<'a> {
                     .all(|key| args[*key].is_null()),
                 "provide 'edits' without 'target', 'replacement' or 'full_content'"
             );
-            let edits = args["edits"].as_array().context("'edits' must be an array")?;
+            let edits = args["edits"]
+                .as_array()
+                .context("'edits' must be an array")?;
             ensure!(!edits.is_empty(), "'edits' must contain at least one edit");
             let edits = edits
                 .iter()
                 .enumerate()
-                .map(|(index, edit)| Edit::parse(edit).with_context(|| format!("invalid edit {}", index + 1)))
+                .map(|(index, edit)| {
+                    Edit::parse(edit).with_context(|| format!("invalid edit {}", index + 1))
+                })
                 .collect::<Result<Vec<_>>>()?;
             return Ok(Self::Edits(edits));
         }
@@ -447,6 +539,7 @@ impl<'a> PatchRequest<'a> {
         let normalized = NormalizedText::new(before.content);
         let endings = normalized.endings();
         let edits = match self {
+            Self::Exact(content) => return Ok((content.as_bytes().to_vec(), 1)),
             Self::Full(content) => {
                 let supplied = TextFile::decode(content.as_bytes())?;
                 let converted = endings.convert(supplied.content);
@@ -465,13 +558,14 @@ impl<'a> PatchRequest<'a> {
             };
             let target = normalize(target);
             let range = find_unique(&normalized.text, &target, &line_starts, label, index + 1)?;
-            let replacement = if range.start == 0 && before.bom && edit.target.starts_with('\u{feff}') {
-                edit.replacement
-                    .strip_prefix('\u{feff}')
-                    .unwrap_or(edit.replacement)
-            } else {
-                edit.replacement
-            };
+            let replacement =
+                if range.start == 0 && before.bom && edit.target.starts_with('\u{feff}') {
+                    edit.replacement
+                        .strip_prefix('\u{feff}')
+                        .unwrap_or(edit.replacement)
+                } else {
+                    edit.replacement
+                };
             replacements.push((range, endings.convert(replacement)));
         }
         replacements.sort_by_key(|(range, _)| range.start);
@@ -483,7 +577,10 @@ impl<'a> PatchRequest<'a> {
             );
         }
 
-        let first_line = line_starts.line(replacements[0].0.start).saturating_sub(2).max(1);
+        let first_line = line_starts
+            .line(replacements[0].0.start)
+            .saturating_sub(2)
+            .max(1);
         let mut bytes = encode("", before.bom);
         let mut offset = 0;
         for (range, replacement) in replacements {
@@ -507,7 +604,8 @@ impl<'a> TextFile<'a> {
     fn decode(bytes: &'a [u8]) -> Result<Self> {
         let body = bytes.strip_prefix(UTF8_BOM);
         Ok(Self {
-            content: std::str::from_utf8(body.unwrap_or(bytes)).context("file is not valid UTF-8")?,
+            content: std::str::from_utf8(body.unwrap_or(bytes))
+                .context("file is not valid UTF-8")?,
             bom: body.is_some(),
         })
     }
@@ -600,7 +698,11 @@ impl LineStarts {
 
     fn excerpt(&self, text: &str, offset: usize) -> String {
         let line = self.line(offset);
-        let prefix: Vec<_> = text[self.0[line - 1]..offset].chars().rev().take(32).collect();
+        let prefix: Vec<_> = text[self.0[line - 1]..offset]
+            .chars()
+            .rev()
+            .take(32)
+            .collect();
         let mut snippet: String = prefix.into_iter().rev().collect();
         let end = self.0.get(line).copied().unwrap_or(text.len());
         snippet.extend(text[offset..end].trim_end_matches('\n').chars().take(64));
@@ -615,7 +717,10 @@ fn find_unique(
     label: &str,
     edit: usize,
 ) -> Result<Range<usize>> {
-    ensure!(!target.is_empty(), "edit {edit} in {label:?} has an empty target");
+    ensure!(
+        !target.is_empty(),
+        "edit {edit} in {label:?} has an empty target"
+    );
     let step = target.chars().next().context("empty target")?.len_utf8();
     let mut matches = Vec::new();
     let mut offset = 0;

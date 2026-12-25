@@ -46,6 +46,8 @@
   const $ = (id) => document.getElementById(id);
 
   function resolveModelEffortSpec(profile, modelOverride) {
+    const meta = globalThis.LiziPolicy?.effort(profile,modelOverride ?? profile?.model);
+    if(meta)return meta;
     const prov = String(profile?.provider || '').trim().toLowerCase();
     const base = String(profile?.api_base || '').trim().toLowerCase();
     const m = String(modelOverride ?? profile?.model ?? '').trim().toLowerCase();
@@ -437,7 +439,7 @@
     const submit = card.querySelector('.model-onboarding-submit');
     const offline = card.querySelector('.model-onboarding-offline');
     const settings = card.querySelector('.model-onboarding-settings');
-    let available = [];
+    let available = [], discovered = null;
 
     function setStatus(message = '', error = false) {
       status.textContent = message;
@@ -452,7 +454,7 @@
     }
 
     function resetModels() {
-      available = [];
+      available = []; discovered=null;
       model.replaceChildren();
       modelField.classList.add('hidden');
       setStatus();
@@ -521,6 +523,7 @@
           const discovery = await onboardingRequest('/api/config/models', {
             profile_id: id, provider: preset.provider, api_base: apiBase, api_key: apiKey,
           }, failureNote);
+          discovered=discovery.capabilities||null;
           available = Array.isArray(discovery.models)
             ? [...new Set(discovery.models
               .filter((value) => typeof value === 'string')
@@ -558,6 +561,7 @@
           ? config.profiles.map((item) => item.id === id ? profile : item)
           : [...config.profiles, profile];
         try {
+          if(discovered)globalThis.LiziPolicy?.remember(profile,discovered);
           await saveConfigToServer({ ...config, profiles, active_profile_id: id });
         } catch {
           throw new Error(failureNote);
@@ -619,7 +623,7 @@
     if (!config) return;
     const ap = activeProfile();
     const modelName = isMockProfile(ap) ? '离线体验' : (ap?.model || ap?.label || '未配置模型');
-    $('composerModelText').textContent = modelName;
+    $('composerModelText').textContent = config.model_policies?.[ap?.id]?.routing?.enabled ? '自动 · '+modelName : modelName;
     const eff = config.reasoning_effort || 'off';
     syncEffortControl(eff);
     applyOutputDetail(config.output_detail || 'balanced');
@@ -670,6 +674,8 @@
       `;
       btn.addEventListener('click', async () => {
         ap.model = m;
+        const route=config.model_policies?.[ap.id]?.routing;
+        if(route)route.enabled=false;
         await saveConfigToServer();
         $('modelPopover').classList.add('hidden');
         showToast(`已切换模型：${m}`);
@@ -701,6 +707,8 @@
     const modeAnchor = document.querySelector('.mode-anchor');
     const generalBtn = $('btnGeneralMode');
     const promptInput = $('promptInput');
+    $('btnProjectTools')?.classList.toggle('hidden', !active);
+    $('btnProjectTools')?.classList.remove('is-trusted');
 
     if (generalBtn) generalBtn.classList.toggle('active', !active);
 
@@ -923,6 +931,7 @@
   }
 
   async function removeProject(p) {
+    if(isStreaming()) return showToast('请先完成或停止当前任务，再移除项目。');
     const res = await fetch(`/api/projects/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
     const data = await res.json();
     if (!res.ok) {
@@ -930,6 +939,7 @@
       return;
     }
     const switched = activeProjectId === p.id;
+    if(config?.browser_checks) delete config.browser_checks[p.id];
     workspace = data.active_workspace;
     activeProjectId = data.active_project_id;
     projects = data.projects || [];
@@ -957,6 +967,13 @@
   }
 
   async function loadGitDiff(showErrorToast = false) {
+    if (!activeProjectId && !showErrorToast) {
+      lastGitDiffData = { is_git_repo: false, files: [], diff: '' };
+      $('gitChangeCount').textContent = '0';
+      $('gitDrawerCount').textContent = '0';
+      $('btnGitDiff').classList.remove('has-changes');
+      return;
+    }
     try {
       const res = await fetch('/api/git/diff');
       if (!res.ok) throw new Error('获取 Git 变更失败');
@@ -1044,8 +1061,16 @@
       memories: '偏好与记忆',
       appearance: '外观与显示',
       general: '通用设置',
+      project: '项目工具',
+      channels: '消息渠道',
+      jobs: '定时任务',
+      policy:'模型策略', library:'知识库', extensions:'插件与角色', engineering:'工程分析', office:'办公文档', remote:'远程任务', evals:'对照评测',
     };
     $('settingsHeading').textContent = titles[tab] || '设置';
+    const activePanel=$('stab-'+tab);
+    if(activePanel)activePanel.scrollTop=0;
+    if(tab!=='jobs')$('jobRoot')?._liziJobsCleanup?.();
+    if(tab!=='remote')$('remoteRoot')?._liziRemoteCleanup?.();
     document.querySelectorAll('.mnav-btn').forEach((b) => {
       b.classList.toggle('active', b.dataset.stab === tab);
     });
@@ -1054,7 +1079,30 @@
     });
     if (tab === 'mcp') renderMcpList();
     if (tab === 'memories') loadMemories();
-    if (tab === 'general') syncGeneralFields();
+    if (tab === 'general') {
+      syncGeneralFields();
+      window.LiziWorkbench?.guard();
+    }
+    if (tab === 'jobs') window.LiziJobs.mount($('jobRoot'), showToast);
+    if (tab === 'channels') window.LiziChannels.mount($('channelRoot'), showToast);
+    if (tab === 'project') window.LiziWorkbench.mount($('projectToolsRoot'));
+    if (tab==='policy') globalThis.LiziPolicy.mount($('policyRoot'));
+    if (tab==='library') globalThis.LiziLibrary.mount($('libraryRoot'));
+    if (tab==='extensions') globalThis.LiziExtensions.mount($('extensionsRoot'),{projectId:activeProjectId});
+    if (tab==='engineering') globalThis.LiziEngineering.mount($('engineeringRoot'),{projectId:activeProjectId,onDraft:insertDraft});
+    if (tab==='remote') globalThis.LiziRemote.mount($('remoteRoot'));
+    if (tab==='evals') globalThis.LiziEvals.mount($('evalsRoot'));
+    if (tab==='office') globalThis.LiziOffice.mount($('officeRoot'),{projectId:activeProjectId,onDraft:insertDraft});
+  }
+
+  function insertDraft(prompt) {
+    if(conversation.isStreaming()){showToast('当前任务还在执行，请先等本轮结束。');return;}
+    const input=$('promptInput');
+    input.value=(input.value.trim()?input.value.trimEnd()+'\n\n':'')+prompt;
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+    $('settingsModal').classList.add('hidden');
+    input.focus(); input.setSelectionRange(input.value.length,input.value.length);
+    showToast('已填入草稿，核对后再发送。');
   }
 
   function openSettingsModal(tab = 'models', preferredProfileId = null) {
@@ -1239,7 +1287,9 @@
       const res = await fetch('/api/memories');
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || '加载记忆失败');
-      renderMemoryList(data.memories || []);
+      window.LiziKnowledge.updateScope(data.project_available);
+      window.LiziKnowledge.render(listEl, data.memories || [], loadMemories, showToast);
+      window.LiziKnowledge.mount($('knowledgeDerive'), loadMemories, showToast);
     } catch (e) {
       listEl.innerHTML = `<div class="mcp-empty">${escapeHtml(e.message)}</div>`;
     }
@@ -1301,7 +1351,7 @@
     const res = await fetch('/api/memories', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scope, category, content, tags }),
+      body: JSON.stringify({ scope, category, content, tags,expected_project_id:activeProjectId||'' }),
     });
     const data = await res.json();
     if (!res.ok) {
@@ -1326,6 +1376,7 @@
     });
 
     $('btnNewChat').addEventListener('click', () => {
+      if(isStreaming())return showToast('请先完成或停止当前任务，再开始新对话。');
       session.showArchived = false;
       $('btnShowArchived').classList.remove('active');
       resetToNewChat();
@@ -1410,13 +1461,21 @@
     });
 
     $('btnOpenSettings').addEventListener('click', () => openSettingsModal('models'));
-    $('btnCloseSettings').addEventListener('click', () => $('settingsModal').classList.add('hidden'));
+    $('btnOpenJobs')?.addEventListener('click', () => openSettingsModal('jobs'));
+    $('btnProjectTools')?.addEventListener('click', () => openSettingsModal('project'));
+    $('openBrowserChecks')?.addEventListener('click', () => switchSettingsTab('project'));
+    const closeSettings = () => {
+      $('settingsModal').classList.add('hidden');
+      $('remoteRoot')?._liziRemoteCleanup?.();
+      $('jobRoot')?._liziJobsCleanup?.();
+    };
+    $('btnCloseSettings').addEventListener('click', closeSettings);
     $('settingsModal').addEventListener('click', (e) => {
-      if (e.target === $('settingsModal')) $('settingsModal').classList.add('hidden');
+      if (e.target === $('settingsModal')) closeSettings();
     });
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !$('settingsModal').classList.contains('hidden')) {
-        $('settingsModal').classList.add('hidden');
+        closeSettings();
       }
     });
     $('btnPopOpenSettings').addEventListener('click', () => {
@@ -1606,6 +1665,7 @@
         const list = data.models || [];
         if (list.length === 0) throw new Error('接口未返回可用模型');
         p.available_models = list;
+        if(data.capabilities)globalThis.LiziPolicy?.remember(p,data.capabilities);
         if (!p.model) p.model = list[0];
         $('editModel').value = p.model;
         const picker = $('fetchedModelPicker');
@@ -1714,12 +1774,15 @@
   const { renderTimeline } = timeline;
   const sessions = createSessions({
     $, session, ICONS, escapeHtml, showToast, renderTimeline, loadGitDiff,
+    isStreaming:()=>conversation.isStreaming(),
   });
   const { loadSessions, renderSessionList, resetToNewChat, syncCheckpointsHeader } = sessions;
   const conversation = createConversation({
     $, session, ICONS, timeline, showToast, escapeHtml, renderMarkdown, wireCopyButtons,
     activeProfile, profileReady, openSettingsModal, loadSessions, loadGitDiff, syncCheckpointsHeader,
     runSettings: () => ({
+      project_id: activeProjectId || '',
+      use_routing: Boolean(config.model_policies?.[config.active_profile_id]?.routing?.enabled),
       profile_id: config.active_profile_id,
       reasoning_effort: clampEffortForSpec(config.reasoning_effort || 'off', resolveModelEffortSpec(activeProfile())) || 'off',
       execution_mode: Object.hasOwn(MODE_META, config.execution_mode) ? config.execution_mode : 'ask',
@@ -1749,4 +1812,7 @@
     if (activeProjectId) loadGitDiff();
     renderTimeline();
     syncCheckpointsHeader();
+    if(typeof location!=='undefined'&&location.search?.includes('liziDraft=')){
+      await globalThis.LiziEngineering?.takeDraft({projectId:activeProjectId,onDraft:insertDraft,onError:showToast});
+    }
   })();

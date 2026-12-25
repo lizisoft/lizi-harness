@@ -11,18 +11,28 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+mod capabilities;
 mod pricing;
+mod responses;
 mod retry;
+pub use capabilities::{
+    fetch_remote_model_detail, fetch_remote_model_details, model_capabilities, CapabilitySource,
+    ModelApi, ModelCapabilities, RemoteModel,
+};
+pub use responses::OpenAiResponsesProvider;
 #[cfg(test)]
 mod retry_tests;
 
 fn shared_http_client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     // A URL supplied by a provider is never a second authorization to send a credential.
-    CLIENT.get_or_init(|| Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .build().expect("could not build model HTTP client"))
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("could not build model HTTP client")
+    })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -43,6 +53,9 @@ pub struct LlmCompletion {
 pub trait LlmProvider: Send + Sync {
     fn provider_name(&self) -> &str;
     fn model_name(&self) -> &str;
+    fn capabilities(&self) -> ModelCapabilities {
+        model_capabilities(self.provider_name(), "", self.model_name())
+    }
     async fn complete(
         &self,
         ctx: &CompiledContext,
@@ -54,58 +67,16 @@ pub trait LlmProvider: Send + Sync {
 }
 
 /// Live model discovery: calls GET {api_base}/models using the user's API key.
-pub async fn fetch_remote_models(provider: &str, api_base: &str, api_key: &str) -> Result<Vec<String>> {
-    if provider == "mock" {
-        return Ok(vec!["lizi-mock-v1".into()]);
-    }
-    let client = shared_http_client();
-    let base = api_base.trim_end_matches('/');
-
-    let resp = if provider == "anthropic" {
-        let url = format!("{}/v1/models", base);
-        client
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(20))
-            .header("x-api-key", api_key)
-            .header("anthropic-version", "2023-06-01")
-            .send()
-            .await
-            .with_context(|| format!("failed to fetch models from {}", url))?
-    } else {
-        let url = format!("{}/models", base);
-        client
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(20))
-            .bearer_auth(api_key)
-            .send()
-            .await
-            .with_context(|| format!("failed to fetch models from {}", url))?
-    };
-
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(anyhow!("拉取模型列表失败 (HTTP {})，请检查服务地址、密钥与访问权限。", status));
-    }
-    let text = resp.text().await?;
-
-    let parsed: Value = serde_json::from_str(&text)?;
-    let mut ids = Vec::new();
-    if let Some(arr) = parsed["data"].as_array() {
-        for item in arr {
-            if let Some(id) = item["id"].as_str() {
-                ids.push(id.to_string());
-            }
-        }
-    } else if let Some(arr) = parsed["models"].as_array() {
-        for item in arr {
-            if let Some(id) = item["name"].as_str().or_else(|| item["id"].as_str()) {
-                ids.push(id.to_string());
-            }
-        }
-    }
-    ids.sort();
-    ids.dedup();
-    Ok(ids)
+pub async fn fetch_remote_models(
+    provider: &str,
+    api_base: &str,
+    api_key: &str,
+) -> Result<Vec<String>> {
+    Ok(fetch_remote_model_details(provider, api_base, api_key)
+        .await?
+        .into_iter()
+        .map(|model| model.id)
+        .collect())
 }
 
 /// OpenAI-compatible Chat Completions provider:
@@ -116,20 +87,44 @@ pub struct OpenAiCompatProvider {
     api_base: String,
     api_key: String,
     model: String,
+    capabilities: ModelCapabilities,
+    history: responses::NativeOutputCache,
 }
 
 impl OpenAiCompatProvider {
-    pub fn new(api_base: impl Into<String>, api_key: impl Into<String>, model: impl Into<String>) -> Self {
+    pub fn new(
+        api_base: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        let api_base = api_base.into().trim_end_matches('/').to_string();
+        let model = model.into();
+        let capabilities = model_capabilities("openai", &api_base, &model);
         Self {
             client: shared_http_client().clone(),
-            api_base: api_base.into().trim_end_matches('/').to_string(),
+            api_base,
             api_key: api_key.into(),
-            model: model.into(),
+            model,
+            capabilities,
+            history: responses::NativeOutputCache::default(),
         }
+    }
+
+    pub fn with_capabilities(mut self, mut capabilities: ModelCapabilities) -> Self {
+        capabilities.api = ModelApi::ChatCompletions;
+        self.capabilities = capabilities;
+        self
     }
 
     fn effective_model(&self, _effort: ReasoningEffort) -> String {
         self.model.clone()
+    }
+
+    fn replays_reasoning_content(&self) -> bool {
+        let model = self.model.to_ascii_lowercase();
+        model.contains("deepseek-flash")
+            || model.contains("deepseek-v4")
+            || model.contains("deepseek-v3.2")
     }
 
     fn build_messages(ctx: &CompiledContext) -> Vec<Value> {
@@ -388,9 +383,7 @@ pub fn resolve_reasoning_spec(provider: &str, api_base: &str, model: &str) -> Re
                 fixed_on: true,
             };
         }
-        if tail.contains("gemini-2.0")
-            || tail.contains("gemini-1.5")
-            || tail.contains("gemini-1.0")
+        if tail.contains("gemini-2.0") || tail.contains("gemini-1.5") || tail.contains("gemini-1.0")
         {
             return ReasoningSpec {
                 levels: LEVELS_EMPTY,
@@ -468,15 +461,41 @@ pub fn clamp_reasoning_effort(
     best
 }
 
-fn apply_openai_reasoning_params(body: &mut Value, api_base: &str, model: &str, effort: ReasoningEffort) {
+#[cfg(test)]
+fn apply_openai_reasoning_params(
+    body: &mut Value,
+    api_base: &str,
+    model: &str,
+    effort: ReasoningEffort,
+) {
+    apply_openai_reasoning_params_with_caps(
+        body,
+        api_base,
+        model,
+        effort,
+        &model_capabilities("openai", api_base, model),
+    );
+}
+
+fn apply_openai_reasoning_params_with_caps(
+    body: &mut Value,
+    api_base: &str,
+    model: &str,
+    effort: ReasoningEffort,
+    caps: &ModelCapabilities,
+) {
     let spec = resolve_reasoning_spec("openai", api_base, model);
-    let clamped = clamp_reasoning_effort(effort, spec.levels);
+    let fixed_on = caps.reasoning_fixed_on.unwrap_or(spec.fixed_on);
+    let clamped = clamp_reasoning_effort(
+        effort,
+        caps.reasoning_levels.as_deref().unwrap_or(spec.levels),
+    );
     let base_lower = api_base.to_lowercase();
     let lower = model.to_lowercase();
     let tail = lower.rsplit('/').next().unwrap_or(lower.as_str());
 
     if base_lower.contains("api.deepseek.com") || tail.starts_with("deepseek") {
-        if spec.fixed_on {
+        if fixed_on {
             return;
         }
         match clamped {
@@ -493,7 +512,7 @@ fn apply_openai_reasoning_params(body: &mut Value, api_base: &str, model: &str, 
     }
 
     if base_lower.contains("dashscope") || tail.starts_with("qwen") {
-        if spec.fixed_on {
+        if fixed_on {
             return;
         }
         match clamped {
@@ -510,7 +529,13 @@ fn apply_openai_reasoning_params(body: &mut Value, api_base: &str, model: &str, 
     }
 
     if let Some(eff) = clamped {
-        if eff != ReasoningEffort::Off {
+        if eff != ReasoningEffort::Off
+            || (caps.provenance == CapabilitySource::ProviderMetadata
+                && caps
+                    .reasoning_levels
+                    .as_deref()
+                    .is_some_and(|levels| levels.contains(&ReasoningEffort::Off)))
+        {
             body["reasoning_effort"] = json!(reasoning_wire_str(eff));
         }
     }
@@ -526,6 +551,10 @@ impl LlmProvider for OpenAiCompatProvider {
         &self.model
     }
 
+    fn capabilities(&self) -> ModelCapabilities {
+        self.capabilities.clone()
+    }
+
     async fn complete(
         &self,
         ctx: &CompiledContext,
@@ -534,6 +563,7 @@ impl LlmProvider for OpenAiCompatProvider {
         on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
         on_reasoning_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> Result<LlmCompletion> {
+        self.capabilities.validate_input(ctx, tools)?;
         let start = Instant::now();
         let url = format!("{}/chat/completions", self.api_base);
         let eff_model = self.effective_model(opts.reasoning_effort);
@@ -552,22 +582,72 @@ impl LlmProvider for OpenAiCompatProvider {
             })
             .collect();
 
+        let mut messages = Self::build_messages(ctx);
+        if self.replays_reasoning_content() && !tools.is_empty() {
+            for (index, message) in ctx.messages.iter().enumerate() {
+                if message.role == Role::Assistant {
+                    if let Some(items) = self.history.get_any(ctx, index, message) {
+                        if let Some(reasoning) = items.first().and_then(Value::as_str) {
+                            messages[index + 1]["reasoning_content"] = json!(reasoning);
+                        }
+                    }
+                }
+            }
+        }
         let mut body = json!({
             "model": eff_model,
-            "messages": Self::build_messages(ctx),
+            "messages": messages,
             "stream": true,
             "stream_options": { "include_usage": true },
         });
         if !tool_defs.is_empty() {
             body["tools"] = json!(tool_defs);
+            if let Some(parallel) = self.capabilities.parallel_tools {
+                body["parallel_tool_calls"] = json!(parallel);
+            }
+        }
+
+        if let Some(limit) = self.capabilities.output_limit(ctx.estimated_tokens) {
+            let model = eff_model
+                .rsplit('/')
+                .next()
+                .unwrap_or(&eff_model)
+                .to_ascii_lowercase();
+            let preferred = if model.starts_with("gpt-5")
+                || model.starts_with("gpt-6")
+                || model.starts_with("o1")
+                || model.starts_with("o3")
+                || model.starts_with("o4")
+            {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            let field = self
+                .capabilities
+                .output_token_parameter
+                .as_deref()
+                .filter(|param| matches!(*param, "max_tokens" | "max_completion_tokens"))
+                .unwrap_or(preferred);
+            body[field] = json!(limit);
         }
 
         // Attach model-aware reasoning parameters (DeepSeek thinking + effort, Qwen enable_thinking, OpenAI/Gemini/OpenRouter effort)
-        apply_openai_reasoning_params(&mut body, &self.api_base, &eff_model, opts.reasoning_effort);
+        apply_openai_reasoning_params_with_caps(
+            &mut body,
+            &self.api_base,
+            &eff_model,
+            opts.reasoning_effort,
+            &self.capabilities,
+        );
 
         let mut retry = Retry::new();
         loop {
-            let request = self.client.post(&url).bearer_auth(&self.api_key).json(&body);
+            let request = self
+                .client
+                .post(&url)
+                .bearer_auth(&self.api_key)
+                .json(&body);
             let attempt = async {
                 let response = send_request(request).await?;
                 read_openai_response(
@@ -584,6 +664,12 @@ impl LlmProvider for OpenAiCompatProvider {
             if let Some(mut completion) = retry.attempt(attempt).await? {
                 // Failed requests have no reliable usage receipt.
                 completion.usage.estimated |= retry.retried();
+                if self.replays_reasoning_content() {
+                    if let Some(reasoning) = &completion.reasoning {
+                        self.history
+                            .record_all(ctx, &completion, vec![json!(reasoning)]);
+                    }
+                }
                 return Ok(completion);
             }
         }
@@ -618,7 +704,8 @@ async fn read_openai_response(
             .text()
             .await
             .map_err(|err| AttemptError::transport(err, false))?;
-        let parsed: Value = serde_json::from_str(&text).context("invalid OpenAI-compatible JSON response")?;
+        let parsed: Value =
+            serde_json::from_str(&text).context("invalid OpenAI-compatible JSON response")?;
         if let Some(error) = parsed.get("error").filter(|error| !error.is_null()) {
             return Err(AttemptError::provider_error(error, false));
         }
@@ -626,7 +713,10 @@ async fn read_openai_response(
         if !msg.is_object() {
             return Err(anyhow!("OpenAI-compatible response has no completion message").into());
         }
-        if let Some(value) = msg["reasoning_content"].as_str().filter(|text| !text.is_empty()) {
+        if let Some(value) = msg["reasoning_content"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+        {
             reasoning.push_str(value);
             on_reasoning_delta(value);
         }
@@ -641,7 +731,10 @@ async fn read_openai_response(
                     (
                         call["id"].as_str().unwrap_or_default().into(),
                         call["function"]["name"].as_str().unwrap_or_default().into(),
-                        call["function"]["arguments"].as_str().unwrap_or("{}").into(),
+                        call["function"]["arguments"]
+                            .as_str()
+                            .unwrap_or("{}")
+                            .into(),
                     ),
                 );
             }
@@ -656,7 +749,8 @@ async fn read_openai_response(
         'stream: loop {
             let ended = match stream.next().await {
                 Some(chunk) => {
-                    let bytes = chunk.map_err(|err| AttemptError::transport(err, received_output))?;
+                    let bytes =
+                        chunk.map_err(|err| AttemptError::transport(err, received_output))?;
                     buffer.push(&bytes);
                     false
                 }
@@ -743,16 +837,33 @@ pub struct AnthropicProvider {
     api_base: String,
     api_key: String,
     model: String,
+    capabilities: ModelCapabilities,
+    history: responses::NativeOutputCache,
 }
 
 impl AnthropicProvider {
-    pub fn new(api_base: impl Into<String>, api_key: impl Into<String>, model: impl Into<String>) -> Self {
+    pub fn new(
+        api_base: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        let api_base = api_base.into().trim_end_matches('/').to_string();
+        let model = model.into();
+        let capabilities = model_capabilities("anthropic", &api_base, &model);
         Self {
             client: shared_http_client().clone(),
-            api_base: api_base.into().trim_end_matches('/').to_string(),
+            api_base,
             api_key: api_key.into(),
-            model: model.into(),
+            model,
+            capabilities,
+            history: responses::NativeOutputCache::default(),
         }
+    }
+
+    pub fn with_capabilities(mut self, mut capabilities: ModelCapabilities) -> Self {
+        capabilities.api = ModelApi::AnthropicMessages;
+        self.capabilities = capabilities;
+        self
     }
 
     fn push_merged_blocks(messages: &mut Vec<Value>, role: &str, mut new_blocks: Vec<Value>) {
@@ -778,9 +889,17 @@ impl AnthropicProvider {
         messages.push(json!({"role": role, "content": new_blocks}));
     }
 
+    #[cfg(test)]
     fn build_messages(ctx: &CompiledContext) -> Vec<Value> {
+        Self::build_messages_with_history(ctx, None)
+    }
+
+    fn build_messages_with_history(
+        ctx: &CompiledContext,
+        history: Option<&responses::NativeOutputCache>,
+    ) -> Vec<Value> {
         let mut messages: Vec<Value> = Vec::new();
-        for m in &ctx.messages {
+        for (index, m) in ctx.messages.iter().enumerate() {
             match m.role {
                 Role::User => {
                     if m.images.is_empty() {
@@ -814,6 +933,10 @@ impl AnthropicProvider {
                     }
                 }
                 Role::Assistant => {
+                    if let Some(blocks) = history.and_then(|cache| cache.get(ctx, index, m)) {
+                        Self::push_merged_blocks(&mut messages, "assistant", blocks);
+                        continue;
+                    }
                     let mut blocks = Vec::new();
                     if !m.content.is_empty() {
                         blocks.push(json!({"type": "text", "text": m.content}));
@@ -855,6 +978,7 @@ struct AnthropicStreamState {
     usage: ProviderUsage,
     completed: bool,
     has_redacted_thinking: bool,
+    native_blocks: BTreeMap<usize, Value>,
 }
 
 impl AnthropicStreamState {
@@ -872,6 +996,7 @@ impl AnthropicStreamState {
         on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
         on_reasoning_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
     ) {
+        self.native_blocks.insert(index, block.clone());
         match block["type"].as_str() {
             Some("text") => {
                 if let Some(text) = block["text"].as_str().filter(|text| !text.is_empty()) {
@@ -890,7 +1015,8 @@ impl AnthropicStreamState {
                 let id = block["id"].as_str().unwrap_or_default().into();
                 let name = block["name"].as_str().unwrap_or_default().into();
                 let input = block.get("input").cloned();
-                self.tool_blocks.insert(index, (id, name, String::new(), input));
+                self.tool_blocks
+                    .insert(index, (id, name, String::new(), input));
             }
             _ => {}
         }
@@ -919,18 +1045,28 @@ impl AnthropicStreamState {
                         if let Some(text) = delta["text"].as_str().filter(|text| !text.is_empty()) {
                             self.content.push_str(text);
                             on_delta(text);
+                            self.append_native_delta(idx, "text", text);
                         }
                     }
                     Some("thinking_delta") => {
-                        if let Some(text) = delta["thinking"].as_str().filter(|text| !text.is_empty()) {
+                        if let Some(text) =
+                            delta["thinking"].as_str().filter(|text| !text.is_empty())
+                        {
                             self.reasoning.push_str(text);
                             on_reasoning_delta(text);
+                            self.append_native_delta(idx, "thinking", text);
+                        }
+                    }
+                    Some("signature_delta") => {
+                        if let Some(signature) = delta["signature"].as_str() {
+                            self.append_native_delta(idx, "signature", signature);
                         }
                     }
                     Some("input_json_delta") => {
-                        if let (Some(value), Some(entry)) =
-                            (delta["partial_json"].as_str(), self.tool_blocks.get_mut(&idx))
-                        {
+                        if let (Some(value), Some(entry)) = (
+                            delta["partial_json"].as_str(),
+                            self.tool_blocks.get_mut(&idx),
+                        ) {
                             entry.2.push_str(value);
                         }
                     }
@@ -953,7 +1089,51 @@ impl AnthropicStreamState {
         Ok(())
     }
 
-    fn finish(self, model: &str, api_base: &str, estimated_input: usize, latency_ms: u64) -> LlmCompletion {
+    fn append_native_delta(&mut self, index: usize, field: &str, value: &str) {
+        if let Some(block) = self.native_blocks.get_mut(&index) {
+            let mut text = block[field].as_str().unwrap_or_default().to_string();
+            text.push_str(value);
+            block[field] = json!(text);
+        }
+    }
+
+    fn native_items(&self) -> Vec<Value> {
+        let mut blocks = self.native_blocks.clone();
+        for (index, (_, _, partial_json, _)) in &self.tool_blocks {
+            if !partial_json.trim().is_empty() {
+                let Ok(input) = serde_json::from_str::<Value>(partial_json) else {
+                    return Vec::new();
+                };
+                if let Some(block) = blocks.get_mut(index) {
+                    block["input"] = input;
+                }
+            }
+        }
+        // A thinking block without its signature cannot be replayed as a native block.
+        if blocks
+            .values()
+            .any(|b| b["type"] == "thinking" && b["signature"].as_str().is_none_or(str::is_empty))
+        {
+            return Vec::new();
+        }
+        if blocks.values().any(|b| {
+            !matches!(
+                b["type"].as_str(),
+                Some("text" | "thinking" | "redacted_thinking" | "tool_use")
+            )
+        }) {
+            return Vec::new();
+        }
+        blocks.into_values().collect()
+    }
+
+    fn finish(
+        self,
+        model: &str,
+        api_base: &str,
+        estimated_input: usize,
+        latency_ms: u64,
+    ) -> LlmCompletion {
         let tool_calls: Vec<_> = self
             .tool_blocks
             .into_values()
@@ -971,7 +1151,8 @@ impl AnthropicStreamState {
                 }
             })
             .collect();
-        let approximate_output = estimated_output_tokens(&self.content, &self.reasoning, &tool_calls);
+        let approximate_output =
+            estimated_output_tokens(&self.content, &self.reasoning, &tool_calls);
 
         LlmCompletion {
             content: self.content,
@@ -999,6 +1180,10 @@ impl LlmProvider for AnthropicProvider {
         &self.model
     }
 
+    fn capabilities(&self) -> ModelCapabilities {
+        self.capabilities.clone()
+    }
+
     async fn complete(
         &self,
         ctx: &CompiledContext,
@@ -1007,10 +1192,15 @@ impl LlmProvider for AnthropicProvider {
         on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
         on_reasoning_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> Result<LlmCompletion> {
+        self.capabilities.validate_input(ctx, tools)?;
         let start = Instant::now();
-        let url = format!("{}/v1/messages", self.api_base);
+        let url = if self.api_base.ends_with("/v1") {
+            format!("{}/messages", self.api_base)
+        } else {
+            format!("{}/v1/messages", self.api_base)
+        };
 
-        let messages = Self::build_messages(ctx);
+        let messages = Self::build_messages_with_history(ctx, Some(&self.history));
 
         let tool_defs: Vec<Value> = tools
             .iter()
@@ -1024,14 +1214,50 @@ impl LlmProvider for AnthropicProvider {
             .collect();
 
         let spec = resolve_reasoning_spec("anthropic", &self.api_base, &self.model);
-        let (max_tokens, thinking_cfg) = match clamp_reasoning_effort(opts.reasoning_effort, spec.levels) {
+        let effort = clamp_reasoning_effort(
+            opts.reasoning_effort,
+            self.capabilities
+                .reasoning_levels
+                .as_deref()
+                .unwrap_or(spec.levels),
+        );
+        let (mut max_tokens, mut thinking_cfg) = match effort {
             None | Some(ReasoningEffort::Off) => (4096u64, None),
-            Some(ReasoningEffort::Low) => (6144u64, Some(json!({"type": "enabled", "budget_tokens": 2048}))),
-            Some(ReasoningEffort::Medium) => (12288u64, Some(json!({"type": "enabled", "budget_tokens": 6144}))),
-            Some(ReasoningEffort::High) => (20480u64, Some(json!({"type": "enabled", "budget_tokens": 14336}))),
-            Some(ReasoningEffort::XHigh) => (32768u64, Some(json!({"type": "enabled", "budget_tokens": 24576}))),
-            Some(ReasoningEffort::Max) => (40960u64, Some(json!({"type": "enabled", "budget_tokens": 32768}))),
+            Some(ReasoningEffort::Low) => (
+                6144u64,
+                Some(json!({"type": "enabled", "budget_tokens": 2048})),
+            ),
+            Some(ReasoningEffort::Medium) => (
+                12288u64,
+                Some(json!({"type": "enabled", "budget_tokens": 6144})),
+            ),
+            Some(ReasoningEffort::High) => (
+                20480u64,
+                Some(json!({"type": "enabled", "budget_tokens": 14336})),
+            ),
+            Some(ReasoningEffort::XHigh) => (
+                32768u64,
+                Some(json!({"type": "enabled", "budget_tokens": 24576})),
+            ),
+            Some(ReasoningEffort::Max) => (
+                40960u64,
+                Some(json!({"type": "enabled", "budget_tokens": 32768})),
+            ),
         };
+        if let Some(limit) = self.capabilities.output_limit(ctx.estimated_tokens) {
+            max_tokens = limit.max(1);
+            if let Some(thinking) = &mut thinking_cfg {
+                let budget = thinking["budget_tokens"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .min(max_tokens.saturating_sub(1));
+                if budget < 1024 {
+                    thinking_cfg = None;
+                } else {
+                    thinking["budget_tokens"] = json!(budget);
+                }
+            }
+        }
 
         let mut body = json!({
             "model": self.model,
@@ -1046,8 +1272,22 @@ impl LlmProvider for AnthropicProvider {
         });
         if !tool_defs.is_empty() {
             body["tools"] = json!(tool_defs);
+            if self.capabilities.parallel_tools == Some(false) {
+                body["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
+            }
         }
-        if let Some(t) = thinking_cfg {
+        if self.capabilities.adaptive_thinking == Some(true) {
+            if let Some(effort) = effort.filter(|level| *level != ReasoningEffort::Off) {
+                body["thinking"] = json!({"type":"adaptive"});
+                body["output_config"] = json!({"effort":reasoning_wire_str(effort)});
+            } else if self.capabilities.reasoning_fixed_on == Some(true) {
+                body["thinking"] = json!({"type":"adaptive"});
+            } else if effort == Some(ReasoningEffort::Off)
+                && self.capabilities.reasoning_fixed_on == Some(false)
+            {
+                body["thinking"] = json!({"type":"disabled"});
+            }
+        } else if let Some(t) = thinking_cfg {
             body["thinking"] = t;
         }
 
@@ -1072,9 +1312,10 @@ impl LlmProvider for AnthropicProvider {
                 )
                 .await
             };
-            if let Some(mut completion) = retry.attempt(attempt).await? {
+            if let Some((mut completion, items)) = retry.attempt(attempt).await? {
                 // Failed requests have no reliable usage receipt.
                 completion.usage.estimated |= retry.retried();
+                self.history.record(ctx, &completion, items);
                 return Ok(completion);
             }
         }
@@ -1089,14 +1330,15 @@ async fn read_anthropic_response(
     start: Instant,
     on_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
     on_reasoning_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
-) -> Result<LlmCompletion, AttemptError> {
+) -> Result<(LlmCompletion, Vec<Value>), AttemptError> {
     let mut state = AnthropicStreamState::default();
     if !is_event_stream(&response) {
         let text = response
             .text()
             .await
             .map_err(|err| AttemptError::transport(err, false))?;
-        let parsed: Value = serde_json::from_str(&text).context("invalid Anthropic JSON response")?;
+        let parsed: Value =
+            serde_json::from_str(&text).context("invalid Anthropic JSON response")?;
         if let Some(error) = parsed.get("error").filter(|error| !error.is_null()) {
             return Err(AttemptError::provider_error(error, false));
         }
@@ -1113,7 +1355,8 @@ async fn read_anthropic_response(
         'stream: loop {
             let ended = match stream.next().await {
                 Some(chunk) => {
-                    let bytes = chunk.map_err(|err| AttemptError::transport(err, state.received_output()))?;
+                    let bytes = chunk
+                        .map_err(|err| AttemptError::transport(err, state.received_output()))?;
                     buffer.push(&bytes);
                     false
                 }
@@ -1141,11 +1384,15 @@ async fn read_anthropic_response(
         }
     }
 
-    Ok(state.finish(
-        model,
-        api_base,
-        estimated_input,
-        start.elapsed().as_millis() as u64,
+    let native_items = state.native_items();
+    Ok((
+        state.finish(
+            model,
+            api_base,
+            estimated_input,
+            start.elapsed().as_millis() as u64,
+        ),
+        native_items,
     ))
 }
 
@@ -1156,7 +1403,9 @@ pub struct MockProvider {
 
 impl MockProvider {
     pub fn new(model: impl Into<String>) -> Self {
-        Self { model: model.into() }
+        Self {
+            model: model.into(),
+        }
     }
 
     fn last_user_prompt(messages: &[Message]) -> String {
@@ -1190,11 +1439,15 @@ impl LlmProvider for MockProvider {
         let start = Instant::now();
         let prompt = Self::last_user_prompt(&ctx.messages);
         let lower = prompt.to_lowercase();
-        let recent = ctx.messages.iter().rev().take_while(|m| m.role != Role::User);
+        let recent = ctx
+            .messages
+            .iter()
+            .rev()
+            .take_while(|m| m.role != Role::User);
         let tool_turns = recent.clone().filter(|m| m.role == Role::Tool).count();
-        let patch_applied = recent
-            .filter(|m| m.role == Role::Tool)
-            .any(|m| m.tool_name.as_deref() == Some("apply_patch") && m.content.starts_with("Patched '"));
+        let patch_applied = recent.filter(|m| m.role == Role::Tool).any(|m| {
+            m.tool_name.as_deref() == Some("apply_patch") && m.content.starts_with("Patched '")
+        });
 
         let reasoning = if opts.reasoning_effort != ReasoningEffort::Off {
             let r = format!(
@@ -1282,7 +1535,10 @@ impl LlmProvider for MockProvider {
                     .map(|m| m.content.clone())
                     .unwrap_or_default();
                 (
-                    format!("Search completed. Observed results:\n```\n{}\n```", last_tool),
+                    format!(
+                        "Search completed. Observed results:\n```\n{}\n```",
+                        last_tool
+                    ),
                     vec![],
                 )
             }
@@ -1358,6 +1614,41 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_signed_thinking_is_preserved_with_native_tool_arguments() {
+        let mut state = AnthropicStreamState::default();
+        for event in [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Inspect fixture"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"synthetic-signature"}}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_fixture","name":"read_file","input":{}}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"fixture.txt\"}"}}),
+        ] {
+            state.feed_event(&event, &mut |_| {}, &mut |_| {}).unwrap();
+        }
+        let items = state.native_items();
+        assert_eq!(
+            items[0],
+            json!({"type":"thinking","thinking":"Inspect fixture","signature":"synthetic-signature"})
+        );
+        assert_eq!(items[1]["input"], json!({"path":"fixture.txt"}));
+        let completion = state.finish("fixture", "", 10, 0);
+        let mut ctx = sample_multimodal_ctx();
+        let history = responses::NativeOutputCache::default();
+        history.record(&ctx, &completion, items.clone());
+        ctx.messages.push(Message::assistant(
+            &completion.content,
+            completion.tool_calls,
+        ));
+        ctx.messages.push(Message::tool(
+            "toolu_fixture",
+            "read_file",
+            "synthetic content",
+        ));
+        let messages = AnthropicProvider::build_messages_with_history(&ctx, Some(&history));
+        assert_eq!(messages[1]["content"], Value::Array(items));
+    }
+
+    #[test]
     fn openai_build_messages_formats_multimodal_user_turn() {
         let ctx = sample_multimodal_ctx();
         let msgs = OpenAiCompatProvider::build_messages(&ctx);
@@ -1373,7 +1664,10 @@ mod tests {
             .as_array()
             .expect("multimodal content should be an array");
         assert_eq!(parts.len(), 3);
-        assert_eq!(parts[0], json!({"type": "text", "text": "describe these images"}));
+        assert_eq!(
+            parts[0],
+            json!({"type": "text", "text": "describe these images"})
+        );
         assert_eq!(
             parts[1],
             json!({
@@ -1403,7 +1697,10 @@ mod tests {
             .as_array()
             .expect("merged multimodal content should be an array");
         assert_eq!(blocks.len(), 4);
-        assert_eq!(blocks[0], json!({"type": "text", "text": "plain text turn"}));
+        assert_eq!(
+            blocks[0],
+            json!({"type": "text", "text": "plain text turn"})
+        );
         assert_eq!(
             blocks[1],
             json!({
@@ -1567,7 +1864,8 @@ mod tests {
 
     #[test]
     fn reasoning_spec_and_clamp_match_model_capabilities() {
-        let ds_flash = resolve_reasoning_spec("openai", "https://api.deepseek.com/v1", "deepseek-flash");
+        let ds_flash =
+            resolve_reasoning_spec("openai", "https://api.deepseek.com/v1", "deepseek-flash");
         assert_eq!(ds_flash.levels, LEVELS_OLHM);
         assert!(!ds_flash.fixed_on);
         assert_eq!(
@@ -1579,10 +1877,12 @@ mod tests {
             Some(ReasoningEffort::Max)
         );
 
-        let ds_pro = resolve_reasoning_spec("openai", "https://api.deepseek.com/v1", "deepseek-v4-pro");
+        let ds_pro =
+            resolve_reasoning_spec("openai", "https://api.deepseek.com/v1", "deepseek-v4-pro");
         assert_eq!(ds_pro.levels, LEVELS_OLHM);
 
-        let ds_r1 = resolve_reasoning_spec("openai", "https://api.deepseek.com/v1", "deepseek-reasoner");
+        let ds_r1 =
+            resolve_reasoning_spec("openai", "https://api.deepseek.com/v1", "deepseek-reasoner");
         assert!(ds_r1.levels.is_empty());
         assert!(ds_r1.fixed_on);
 
@@ -1603,29 +1903,53 @@ mod tests {
         let gpt6 = resolve_reasoning_spec("openai", "https://api.openai.com/v1", "gpt-6");
         assert_eq!(gpt6.levels, LEVELS_OLMHXM);
 
-        let claude35 = resolve_reasoning_spec("anthropic", "https://api.anthropic.com", "claude-3-5-sonnet-20241022");
+        let claude35 = resolve_reasoning_spec(
+            "anthropic",
+            "https://api.anthropic.com",
+            "claude-3-5-sonnet-20241022",
+        );
         assert!(claude35.levels.is_empty());
         assert!(!claude35.fixed_on);
 
-        let claude4 = resolve_reasoning_spec("anthropic", "https://api.anthropic.com", "claude-sonnet-4");
+        let claude4 =
+            resolve_reasoning_spec("anthropic", "https://api.anthropic.com", "claude-sonnet-4");
         assert_eq!(claude4.levels, LEVELS_OLMH);
 
-        let claude46 = resolve_reasoning_spec("anthropic", "https://api.anthropic.com", "claude-opus-4-6");
+        let claude46 =
+            resolve_reasoning_spec("anthropic", "https://api.anthropic.com", "claude-opus-4-6");
         assert_eq!(claude46.levels, LEVELS_OLMHXM);
 
-        let gem_pro = resolve_reasoning_spec("openai", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-pro");
+        let gem_pro = resolve_reasoning_spec(
+            "openai",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini-2.5-pro",
+        );
         assert_eq!(gem_pro.levels, LEVELS_LMH);
 
-        let gem_flash = resolve_reasoning_spec("openai", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash");
+        let gem_flash = resolve_reasoning_spec(
+            "openai",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini-2.5-flash",
+        );
         assert_eq!(gem_flash.levels, LEVELS_OLMH);
 
         let mut body = json!({});
-        apply_openai_reasoning_params(&mut body, "https://api.deepseek.com/v1", "deepseek-flash", ReasoningEffort::Off);
+        apply_openai_reasoning_params(
+            &mut body,
+            "https://api.deepseek.com/v1",
+            "deepseek-flash",
+            ReasoningEffort::Off,
+        );
         assert_eq!(body["thinking"], json!({"type": "disabled"}));
         assert!(body.get("reasoning_effort").is_none());
 
         let mut body2 = json!({});
-        apply_openai_reasoning_params(&mut body2, "https://api.deepseek.com/v1", "deepseek-flash", ReasoningEffort::Max);
+        apply_openai_reasoning_params(
+            &mut body2,
+            "https://api.deepseek.com/v1",
+            "deepseek-flash",
+            ReasoningEffort::Max,
+        );
         assert_eq!(body2["thinking"], json!({"type": "enabled"}));
         assert_eq!(body2["reasoning_effort"], json!("max"));
     }

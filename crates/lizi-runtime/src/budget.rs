@@ -14,12 +14,19 @@ struct Ledger {
 struct Allowance {
     ledger: Arc<Mutex<Ledger>>,
     remaining: Mutex<f64>,
+    parent: Option<Arc<Allowance>>,
 }
 
 impl Drop for Allowance {
     fn drop(&mut self) {
         if let (Ok(mut ledger), Ok(remaining)) = (self.ledger.lock(), self.remaining.lock()) {
-            ledger.held = (ledger.held - *remaining).max(0.0);
+            if let Some(parent) = &self.parent {
+                if let Ok(mut parent_remaining) = parent.remaining.lock() {
+                    *parent_remaining += *remaining;
+                }
+            } else {
+                ledger.held = (ledger.held - *remaining).max(0.0);
+            }
         }
     }
 }
@@ -50,13 +57,25 @@ impl SharedBudget {
         if !ledger.started {
             return self.clone();
         }
-        let amount = (ledger.limit - ledger.spent - ledger.held).max(0.0) / remaining_workers.max(1) as f64;
-        ledger.held += amount;
+        let denominator = remaining_workers.max(1) as f64;
+        let amount = if let Some(parent) = &self.child {
+            // A nested worker divides its immediate parent's allowance. It
+            // cannot reserve a second share of the root's unassigned balance.
+            let mut remaining = parent.remaining.lock().unwrap();
+            let amount = *remaining / denominator;
+            *remaining -= amount;
+            amount
+        } else {
+            let amount = (ledger.limit - ledger.spent - ledger.held).max(0.0) / denominator;
+            ledger.held += amount;
+            amount
+        };
         Self {
             ledger: self.ledger.clone(),
             child: Some(Arc::new(Allowance {
                 ledger: self.ledger.clone(),
                 remaining: Mutex::new(amount),
+                parent: self.child.clone(),
             })),
         }
     }
@@ -121,5 +140,20 @@ mod tests {
         let b = parent.reserve(1);
         a.charge(0.12);
         assert!(parent.exhausted() && b.exhausted());
+    }
+
+    #[test]
+    fn grandchild_draws_and_returns_credit_to_immediate_parent() {
+        let root = SharedBudget::default();
+        root.start(1.0, 0.0);
+        let parent = root.reserve(2); // 0.5 remains for root integration.
+        let grandchild = parent.reserve(2);
+        grandchild.charge(0.1);
+        drop(grandchild);
+        parent.charge(0.4);
+        assert!(parent.exhausted());
+        drop(parent);
+        root.charge(0.5);
+        assert!(root.exhausted());
     }
 }

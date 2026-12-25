@@ -17,3 +17,17 @@ __pycache__/
 .idea/
 .DS_Store
 Thumbs.db
+/outputs/
+/eval-run-*/
+/*.docx
+/*.lnk
+/*.xlsx
+*.vsix
+*.local
+*.p12
+*.kdbx
+*.sqlite3*
+*.db-journal
+*.tmp
+*.new
+*.old

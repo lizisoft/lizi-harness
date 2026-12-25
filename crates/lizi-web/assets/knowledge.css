@@ -1,0 +1,131 @@
+/* Memory settings: use the same typography, fields and surface colors as other settings. */
+.knowledge-derive {
+  margin: 14px 0 16px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--bg-elev);
+}
+.knowledge-derive > summary {
+  padding: 12px 14px;
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+}
+.knowledge-derive-body {
+  padding: 0 14px 14px;
+}
+.knowledge-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0 8px;
+}
+.knowledge-toolbar .knowledge-input[type="search"] {
+  flex: 1;
+  min-width: 150px;
+}
+.knowledge-count, .knowledge-meta {
+  font-size: 12px;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+.knowledge-meta {
+  margin: 6px 0;
+}
+.knowledge-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.knowledge-card {
+  flex-direction: column;
+  gap: 0;
+}
+.knowledge-card .mem-main {
+  width: 100%;
+}
+.knowledge-status.draft, .knowledge-status.expired {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.knowledge-status.active {
+  background: var(--green-soft);
+  color: var(--green);
+}
+.knowledge-status.disabled {
+  color: var(--text-3);
+}
+.knowledge-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-top: 9px;
+}
+.knowledge-actions button {
+  padding: 6px 12px;
+  font-size: 12px;
+  min-height: 30px;
+}
+.knowledge-delete {
+  color: var(--red);
+}
+.knowledge-source-details {
+  color: var(--text-3);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.knowledge-source-details summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.knowledge-editor {
+  width: 100%;
+  border-top: 1px solid var(--border);
+  margin-top: 12px;
+  padding-top: 12px;
+}
+.knowledge-field {
+  min-width: 0;
+  width: 100%;
+  margin: 7px 0;
+}
+.knowledge-field label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.knowledge-field-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  column-gap: 10px;
+}
+.knowledge-input {
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  padding: 7px 9px;
+  min-width: 0;
+  max-width: 100%;
+}
+.knowledge-input:focus {
+  outline: 2px solid var(--blue);
+  outline-offset: -1px;
+}
+.knowledge-input:disabled {
+  opacity: 0.6;
+}
+textarea.knowledge-input {
+  resize: vertical;
+  width: 100%;
+  min-height: 96px;
+}
+@media (max-width: 620px) {
+  .knowledge-field-grid { grid-template-columns: minmax(0, 1fr); }
+}

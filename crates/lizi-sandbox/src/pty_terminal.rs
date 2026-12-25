@@ -13,6 +13,12 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_INPUT_BYTES: usize = 16 * 1024;
 const MAX_LINE_BYTES: usize = 8 * 1024;
+const TERMINAL_SIZE: PtySize = PtySize {
+    rows: 40,
+    cols: 120,
+    pixel_width: 0,
+    pixel_height: 0,
+};
 
 pub(super) type InputSender = SyncSender<Input>;
 type ChildProcess = Box<dyn Child + Send + Sync>;
@@ -73,20 +79,86 @@ pub(super) async fn start(
     thread::Builder::new()
         .name("lizi-pty-monitor".into())
         .spawn(move || {
-            let mut terminal = match Terminal::open(&managed, input) {
+            #[cfg(windows)]
+            if managed.mode != lizi_protocol::SandboxMode::TrustedLocal {
+                run_isolated_terminal(managed, stop, input, ready);
+                return;
+            }
+            let mut terminal = match Terminal::open(&managed, input, &mut stop) {
                 Ok(terminal) => terminal,
                 Err(error) => {
-                    let _ = ready.send(Err(error));
                     managed.finish(None);
+                    let _ = ready.send(Err(error));
                     return;
                 }
             };
             let _ = ready.send(Ok(()));
-            let status = terminal.wait(&mut stop);
+            let status = terminal.wait(&mut stop, &managed);
             drop(terminal);
             managed.finish(status);
         })?;
-    started.await.context("terminal startup worker exited early")?
+    started
+        .await
+        .context("terminal startup worker exited early")?
+}
+
+#[cfg(windows)]
+fn run_isolated_terminal(
+    managed: Arc<ManagedProcess>,
+    mut stop: StopReceiver,
+    input: Receiver<Input>,
+    ready: oneshot::Sender<Result<()>>,
+) {
+    use crate::windows_native::{Launch, NativeMaster};
+    let opened = (|| {
+        let launch = Launch::new(&managed.workspace)?;
+        if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            bail!("isolated terminal startup cancelled");
+        }
+        let master = NativeMaster::new(TERMINAL_SIZE)?;
+        let terminal_handle = master.handle();
+        let transport = Transport::start(Box::new(master), Arc::clone(&managed), input)?;
+        if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            bail!("isolated terminal startup cancelled");
+        }
+        let child = launch.terminal(&managed.command, terminal_handle)?;
+        Ok((child, transport))
+    })();
+    let (mut child, transport) = match opened {
+        Ok(value) => value,
+        Err(error) => {
+            managed.finish(None);
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    let _ = ready.send(Ok(()));
+    let mut code = loop {
+        match child.try_wait() {
+            Ok(Some(code)) => break code,
+            Ok(None) => {}
+            Err(error) => {
+                managed
+                    .state
+                    .lock()
+                    .unwrap()
+                    .push_line(format!("[stderr] {error:#}"));
+                break -1;
+            }
+        }
+        if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            break -1;
+        }
+        thread::sleep(POLL_INTERVAL);
+    };
+    if let Err(error) = child.finish(code == 0) {
+        managed.state.lock().unwrap().push_line(format!(
+            "[stderr] isolated project changes could not be published: {error:#}"
+        ));
+        code = -1;
+    }
+    drop(transport);
+    managed.finish(Some(code));
 }
 
 struct Terminal {
@@ -96,23 +168,44 @@ struct Terminal {
 }
 
 impl Terminal {
-    fn open(managed: &Arc<ManagedProcess>, input: Receiver<Input>) -> Result<Self> {
+    fn open(
+        managed: &Arc<ManagedProcess>,
+        input: Receiver<Input>,
+        stop: &mut StopReceiver,
+    ) -> Result<Self> {
+        if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            bail!("terminal startup cancelled");
+        }
+        #[cfg(windows)]
+        let (command, scope) = {
+            let (mut command, scope) = ProcessTree::prepare(&managed.command)?;
+            command.cwd(&managed.workspace);
+            (command, scope)
+        };
+        #[cfg(unix)]
+        let (command, scope) =
+            ProcessTree::prepare_mode(&managed.command, &managed.workspace, managed.mode)?;
         let PtyPair { master, slave } = portable_pty::native_pty_system()
-            .openpty(PtySize {
-                rows: 40,
-                cols: 120,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
+            .openpty(TERMINAL_SIZE)
             .context("native pseudo-terminal could not be opened")?;
         configure_master(master.as_ref())?;
         let transport = Transport::start(master, Arc::clone(managed), input)?;
-        let (mut command, scope) = ProcessTree::prepare(&managed.command)?;
-        command.cwd(&managed.workspace);
+        if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            drop(slave);
+            bail!("terminal startup cancelled");
+        }
         let result = slave.spawn_command(command);
         drop(slave);
         let mut child = result.context("could not spawn the shell in the native terminal")?;
-        let tree = match scope.bind(child.as_ref()) {
+        // On Windows the user script is still behind the startup gate. Never
+        // release it if the caller cancelled while the shell was spawning.
+        let binding =
+            if cfg!(unix) || matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                scope.bind(child.as_ref())
+            } else {
+                Err(anyhow!("terminal startup cancelled"))
+            };
+        let tree = match binding {
             Ok(tree) => tree,
             Err(error) => {
                 let _ = child.kill();
@@ -127,18 +220,41 @@ impl Terminal {
         })
     }
 
-    fn wait(&mut self, stop: &mut StopReceiver) -> Option<i32> {
+    fn wait(&mut self, stop: &mut StopReceiver, managed: &ManagedProcess) -> Option<i32> {
+        #[cfg(windows)]
+        let _ = managed;
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => {
                     self.tree.terminate(self.transport.master.as_deref());
+                    #[cfg(unix)]
+                    if status.success() {
+                        if let Err(error) = self.tree.publish() {
+                            // The terminal monitor reports publication errors
+                            // as failed exit status rather than hiding them.
+                            managed.state.lock().unwrap().push_line(format!(
+                                "[stderr] isolated terminal publication failed: {error:#}"
+                            ));
+                            return Some(-1);
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    if status.success() && managed.mode != lizi_protocol::SandboxMode::TrustedLocal
+                    {
+                        managed.state.lock().unwrap().push_line(
+                            "macOS isolation uses a disposable project copy; its changes are not published".into());
+                    }
                     return Some(status.exit_code() as i32);
                 }
                 Ok(None) => {}
                 Err(_) => {
                     self.tree.terminate(self.transport.master.as_deref());
                     let _ = self.child.kill();
-                    return self.child.wait().ok().map(|status| status.exit_code() as i32);
+                    return self
+                        .child
+                        .wait()
+                        .ok()
+                        .map(|status| status.exit_code() as i32);
                 }
             }
             if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
@@ -190,22 +306,19 @@ impl Transport {
                 })?,
         );
         let stopped = Arc::clone(&transport.input_stopped);
-        transport.writer = Some(
-            thread::Builder::new()
-                .name("lizi-pty-input".into())
-                .spawn(move || {
-                    write_input(input, input_rx, &stopped);
-                })?,
-        );
+        transport.writer = Some(thread::Builder::new().name("lizi-pty-input".into()).spawn(
+            move || {
+                write_input(input, input_rx, &stopped);
+            },
+        )?);
         Ok(transport)
     }
 }
 
 impl Drop for Transport {
     fn drop(&mut self) {
-        // ClosePseudoConsole can drain output and wait for its initial cursor
-        // position reply. Keep both directions available during that close,
-        // including when the child was killed before its first prompt.
+        // ClosePseudoConsole can block while draining the final output.
+        // Keep the reader and writer alive until it returns.
         drop(self.master.take());
         self.input_stopped.store(true, Ordering::Release);
         self.output_stopped.store(true, Ordering::Release);
@@ -285,7 +398,8 @@ fn read_output(mut output: impl Read, managed: &ManagedProcess, stopped: &Atomic
     loop {
         if stopped.load(Ordering::Acquire)
             && Instant::now()
-                >= *drain_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(300))
+                >= *drain_deadline
+                    .get_or_insert_with(|| Instant::now() + Duration::from_millis(300))
         {
             break;
         }
@@ -302,7 +416,10 @@ fn read_output(mut output: impl Read, managed: &ManagedProcess, stopped: &Atomic
                 }
                 thread::sleep(POLL_INTERVAL);
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted && !stopped.load(Ordering::Acquire) => {
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    && !stopped.load(Ordering::Acquire) =>
+            {
                 continue
             }
             Err(_) => break,
@@ -400,12 +517,14 @@ impl TerminalLog {
                     '\u{1b}' => {}
                     _ => self.escape = Escape::Ground,
                 },
-                Escape::Intermediate if ('\u{30}'..='\u{7e}').contains(&ch) => self.escape = Escape::Ground,
+                Escape::Intermediate if ('\u{30}'..='\u{7e}').contains(&ch) => {
+                    self.escape = Escape::Ground
+                }
                 Escape::Intermediate => {}
                 Escape::Csi if ('\u{40}'..='\u{7e}').contains(&ch) => {
                     if ch == 'n' && self.csi == "6" {
                         if let Some(input) = input {
-                            // ConPTY may request cursor position at startup.
+                            // Applications may still query the terminal cursor.
                             let _ = input.try_send(Input {
                                 bytes: b"\x1b[1;1R".to_vec(),
                                 deadline: Instant::now() + INPUT_TIMEOUT,
@@ -463,7 +582,8 @@ fn configure_master(master: &dyn MasterPty) -> Result<()> {
     // The cloned terminal reader and writer share this open file description.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error()).context("could not enable nonblocking terminal I/O");
+        return Err(io::Error::last_os_error())
+            .context("could not enable nonblocking terminal I/O");
     }
     Ok(())
 }
@@ -474,30 +594,56 @@ fn configure_master(_master: &dyn MasterPty) -> Result<()> {
 }
 
 #[cfg(unix)]
-struct ProcessTree(Option<libc::pid_t>);
+struct ProcessTree {
+    group: Option<libc::pid_t>,
+    isolation: Option<crate::unix_native::Launch>,
+}
 
 #[cfg(unix)]
 impl ProcessTree {
-    fn prepare(command: &str) -> Result<(CommandBuilder, Self)> {
+    fn prepare_mode(
+        command: &str,
+        workspace: &std::path::Path,
+        mode: lizi_protocol::SandboxMode,
+    ) -> Result<(CommandBuilder, Self)> {
+        if mode != lizi_protocol::SandboxMode::TrustedLocal {
+            let scope = crate::unix_native::Launch::shell(workspace, command)?;
+            let builder = scope.pty_builder();
+            return Ok((
+                builder,
+                Self {
+                    group: None,
+                    isolation: Some(scope),
+                },
+            ));
+        }
         let mut builder = CommandBuilder::new("sh");
         crate::environment::strip_pty_env(&mut builder);
         builder.args(["-c", command]);
         builder.env("TERM", "xterm-256color");
-        Ok((builder, Self(None)))
+        builder.cwd(workspace);
+        Ok((
+            builder,
+            Self {
+                group: None,
+                isolation: None,
+            },
+        ))
     }
 
-    fn bind(self, child: &dyn Child) -> Result<Self> {
+    fn bind(mut self, child: &dyn Child) -> Result<Self> {
         let pid = child
             .process_id()
             .and_then(|pid| libc::pid_t::try_from(pid).ok())
             .filter(|pid| *pid > 1)
             .context("native terminal child did not supply a process-group leader")?;
-        Ok(Self(Some(pid)))
+        self.group = Some(pid);
+        Ok(self)
     }
 
     fn terminate(&mut self, master: Option<&(dyn MasterPty + Send)>) {
         // The portable Unix backend creates a new session with the child as leader.
-        if let Some(group) = self.0.take() {
+        if let Some(group) = self.group.take() {
             let foreground = master.and_then(|master| master.process_group_leader());
             // A shell running with job control can hand its terminal to a different group.
             if let Some(foreground) = foreground.filter(|id| *id > 1 && *id != group) {
@@ -507,6 +653,13 @@ impl ProcessTree {
             }
             unsafe { libc::killpg(group, libc::SIGKILL) };
         }
+    }
+
+    fn publish(&self) -> Result<()> {
+        if let Some(scope) = &self.isolation {
+            scope.publish()?;
+        }
+        Ok(())
     }
 }
 
@@ -535,7 +688,8 @@ impl ProcessTree {
         let wide: Vec<_> = gate_name.encode_utf16().chain([0]).collect();
         let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr()) };
         if handle.is_null() {
-            return Err(io::Error::last_os_error()).context("could not create terminal startup gate");
+            return Err(io::Error::last_os_error())
+                .context("could not create terminal startup gate");
         }
         let gate = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) };
         let mut builder = CommandBuilder::new("powershell.exe");
@@ -545,12 +699,19 @@ impl ProcessTree {
         // is bound. A single-quoted argument preserves script text verbatim.
         let literal = command.replace('\'', "''");
         let bootstrap = format!(
-            "$g = [Threading.EventWaitHandle]::OpenExisting('{gate_name}'); \
-             try {{ if (-not $g.WaitOne(15000)) {{ exit 124 }} }} finally {{ $g.Dispose() }}; \
+            "try {{ $g = [Threading.EventWaitHandle]::OpenExisting('{gate_name}'); \
+             if (-not $g.WaitOne(15000)) {{ exit 124 }} }} catch {{ exit 125 }} \
+             finally {{ if ($null -ne $g) {{ $g.Dispose() }} }}; \
              & ([ScriptBlock]::Create('{literal}')); if (-not $?) {{ exit 1 }}"
         );
         builder.args(["-NoLogo", "-NoProfile", "-Command", &bootstrap]);
-        Ok((builder, Self { job: Some(job), gate }))
+        Ok((
+            builder,
+            Self {
+                job: Some(job),
+                gate,
+            },
+        ))
     }
 
     fn bind(self, child: &dyn Child) -> Result<Self> {
@@ -566,7 +727,8 @@ impl ProcessTree {
             .assign_raw_handle(handle)
             .context("cannot attach interactive terminal process to a Windows Job Object")?;
         if unsafe { SetEvent(self.gate.as_raw_handle()) } == 0 {
-            return Err(io::Error::last_os_error()).context("could not release terminal startup gate");
+            return Err(io::Error::last_os_error())
+                .context("could not release terminal startup gate");
         }
         Ok(self)
     }
@@ -577,6 +739,10 @@ impl ProcessTree {
         }
     }
 }
+
+#[cfg(all(windows, test))]
+#[path = "conpty_tests.rs"]
+mod conpty_tests;
 
 #[cfg(test)]
 mod tests {
@@ -592,7 +758,11 @@ mod tests {
             partial: String::new(),
         };
         let mut parser = TerminalLog::default();
-        parser.feed(b"\x1b[32mready\x1b[0m\r\n\x1b]52;c;ignored", &mut state, None);
+        parser.feed(
+            b"\x1b[32mready\x1b[0m\r\n\x1b]52;c;ignored",
+            &mut state,
+            None,
+        );
         parser.feed(b"\x1b\\", &mut state, None);
         let prompt = "输入: ".as_bytes();
         parser.feed(&prompt[..2], &mut state, None);

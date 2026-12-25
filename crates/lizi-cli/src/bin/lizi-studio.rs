@@ -4,7 +4,11 @@
 #[path = "studio/tray.rs"]
 mod tray;
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+#[path = "studio/macos_tray.rs"]
+mod tray;
+
+#[cfg(any(windows, target_os = "macos"))]
 fn main() -> std::process::ExitCode {
     use clap::Parser;
     use std::process::ExitCode;
@@ -33,17 +37,17 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() -> std::process::ExitCode {
-    eprintln!("lizi-studio is the Windows launcher. Use lizi ui on this platform.");
+    eprintln!("lizi-studio is the Windows/macOS desktop launcher. Use lizi ui on this platform.");
     std::process::ExitCode::FAILURE
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(clap::Parser)]
-#[command(version, about = "栗子 Harness 的 Windows 工作台")]
+#[command(version, about = "栗子 Harness 桌面工作台")]
 struct Args {
-    /// 工作区目录，默认使用 dist 的上一级
+    /// 工作区目录；便携版默认使用 dist 的上一级，安装版默认使用系统应用数据目录
     #[arg(long)]
     workspace: Option<std::path::PathBuf>,
 
@@ -56,7 +60,7 @@ struct Args {
     no_open: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run(args: Args) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::time::Duration;
@@ -66,44 +70,109 @@ fn run(args: Args) -> anyhow::Result<()> {
         None => default_workspace(&std::env::current_exe().context("无法定位启动器")?)?,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .context("无法创建工作台运行环境")?;
     let studio = runtime.block_on(lizi_web::launch(workspace, args.port))?;
-    let Some(server) = studio.server else {
+    let Some(server) = studio.server.as_ref() else {
         if !args.no_open {
             tray::open_url(&studio.url)?;
         }
         return Ok(());
     };
 
-    let tray_result = tray::run(&studio.url, &server, args.no_open);
-    let shutting_down = !server.is_finished();
-    if shutting_down {
-        server.abort();
-    }
-    let service_result = runtime.block_on(server);
+    let tray_result = tray::run(&studio.url, server, args.no_open);
+    let service_result = runtime.block_on(studio.shutdown());
     runtime.shutdown_timeout(Duration::from_secs(2));
     tray_result?;
-    match service_result {
-        Ok(result) => result,
-        Err(error) if shutting_down && error.is_cancelled() => Ok(()),
-        Err(error) => Err(error).context("工作台服务已停止"),
-    }
+    service_result.context("工作台服务已停止")
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn default_workspace(executable: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
-    use anyhow::Context;
-
-    executable
-        .parent()
-        .and_then(std::path::Path::parent)
-        .map(std::path::Path::to_path_buf)
-        .context("无法定位 dist 的上一级，请通过 --workspace 指定目录")
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    resolve_default_workspace(
+        executable,
+        cfg!(windows),
+        home.as_deref(),
+        local_app_data.as_deref(),
+    )
 }
 
-#[cfg(all(test, windows))]
+#[cfg(any(windows, target_os = "macos"))]
+fn resolve_default_workspace(
+    executable: &std::path::Path,
+    is_windows: bool,
+    home: Option<&std::path::Path>,
+    local_app_data: Option<&std::path::Path>,
+) -> anyhow::Result<std::path::PathBuf> {
+    use anyhow::anyhow;
+    use std::path::Path;
+
+    let parent = executable
+        .parent()
+        .ok_or_else(|| anyhow!("无法定位启动器所在目录，请通过 --workspace 指定目录"))?;
+
+    let is_macos_app_bundle = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "MacOS")
+        && parent
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "Contents")
+        && parent
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::extension)
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+
+    if is_macos_app_bundle {
+        let home =
+            home.ok_or_else(|| anyhow!("无法定位用户主目录（HOME），请通过 --workspace 指定目录"))?;
+        return Ok(home
+            .join("Library")
+            .join("Application Support")
+            .join("LiziHarness"));
+    }
+
+    if parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("dist"))
+    {
+        if let Some(root) = parent.parent() {
+            return Ok(root.to_path_buf());
+        }
+    }
+
+    if is_windows {
+        if let Some(dir) = local_app_data {
+            return Ok(dir.join("LiziHarness"));
+        }
+        if let Some(dir) = home {
+            return Ok(dir.join(".lizi-harness"));
+        }
+        return Err(anyhow!(
+            "无法定位系统应用数据目录（LOCALAPPDATA / USERPROFILE），请通过 --workspace 指定目录"
+        ));
+    }
+
+    let home =
+        home.ok_or_else(|| anyhow!("无法定位用户主目录（HOME），请通过 --workspace 指定目录"))?;
+    Ok(home
+        .join("Library")
+        .join("Application Support")
+        .join("LiziHarness"))
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod tests {
     use super::*;
     use clap::Parser;
@@ -132,7 +201,43 @@ mod tests {
 
     #[test]
     fn dist_parent_is_used_as_workspace() {
-        let workspace = default_workspace(Path::new(r"D:\示例应用\dist\lizi-studio.exe")).unwrap();
-        assert_eq!(workspace, Path::new(r"D:\示例应用"));
+        let workspace = resolve_default_workspace(
+            Path::new(r"D:/示例项目/dist/lizi-studio.exe"),
+            true,
+            Some(Path::new(r"C:/Users/Demo")),
+            Some(Path::new(r"C:/Users/Demo/AppData/Local")),
+        )
+        .unwrap();
+        assert_eq!(workspace, Path::new(r"D:/示例项目"));
+    }
+
+    #[test]
+    fn macos_app_bundle_uses_application_support() {
+        let workspace = resolve_default_workspace(
+            Path::new("/Applications/Lizi Studio.app/Contents/MacOS/lizi-studio"),
+            false,
+            Some(Path::new("/Users/demo")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            workspace,
+            Path::new("/Users/demo/Library/Application Support/LiziHarness")
+        );
+    }
+
+    #[test]
+    fn installed_windows_binary_uses_local_app_data() {
+        let workspace = resolve_default_workspace(
+            Path::new(r"C:/Users/Demo/AppData/Local/Programs/Lizi Studio/lizi-studio.exe"),
+            true,
+            Some(Path::new(r"C:/Users/Demo")),
+            Some(Path::new(r"C:/Users/Demo/AppData/Local")),
+        )
+        .unwrap();
+        assert_eq!(
+            workspace,
+            Path::new(r"C:/Users/Demo/AppData/Local/LiziHarness")
+        );
     }
 }

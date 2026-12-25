@@ -1,3 +1,4 @@
+mod autonomous;
 mod continuity;
 mod profiles;
 use super::*;
@@ -118,9 +119,13 @@ async fn spawn_subagent_runs_isolated_child_and_returns_summary() {
     assert!(res.content.contains("Inspect workspace status"));
 
     let events = store.load_events(&root_rt.session_id).unwrap();
-    assert!(events
-        .iter()
-        .any(|e| matches!(e.kind, EventKind::SubagentStarted { read_only: true, .. })));
+    assert!(events.iter().any(|e| matches!(
+        e.kind,
+        EventKind::SubagentStarted {
+            read_only: true,
+            ..
+        }
+    )));
     assert!(events
         .iter()
         .any(|e| matches!(e.kind, EventKind::SubagentCompleted { steps: 1, .. })));
@@ -129,8 +134,11 @@ async fn spawn_subagent_runs_isolated_child_and_returns_summary() {
 }
 
 struct ScriptedProvider {
-    handler:
-        Arc<dyn Fn(&lizi_context::CompiledContext, &[ToolSpec]) -> lizi_llm::LlmCompletion + Send + Sync>,
+    handler: Arc<
+        dyn Fn(&lizi_context::CompiledContext, &[ToolSpec]) -> lizi_llm::LlmCompletion
+            + Send
+            + Sync,
+    >,
 }
 
 impl LlmProvider for ScriptedProvider {
@@ -150,7 +158,9 @@ impl LlmProvider for ScriptedProvider {
         _on_delta: &'life4 mut (dyn for<'a> FnMut(&'a str) + Send),
         _on_reasoning_delta: &'life5 mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<lizi_llm::LlmCompletion>> + Send + 'async_trait>,
+        Box<
+            dyn std::future::Future<Output = Result<lizi_llm::LlmCompletion>> + Send + 'async_trait,
+        >,
     >
     where
         'life0: 'async_trait,
@@ -183,12 +193,14 @@ impl LlmProvider for ConcurrentSubagentProvider {
     fn complete<'life0, 'life1, 'life2, 'life3, 'life4, 'life5, 'async_trait>(
         &'life0 self,
         ctx: &'life1 lizi_context::CompiledContext,
-        tools: &'life2 [ToolSpec],
+        _tools: &'life2 [ToolSpec],
         _opts: &'life3 CompletionOptions,
         _on_delta: &'life4 mut (dyn for<'a> FnMut(&'a str) + Send),
         _on_reasoning_delta: &'life5 mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<lizi_llm::LlmCompletion>> + Send + 'async_trait>,
+        Box<
+            dyn std::future::Future<Output = Result<lizi_llm::LlmCompletion>> + Send + 'async_trait,
+        >,
     >
     where
         'life0: 'async_trait,
@@ -199,10 +211,14 @@ impl LlmProvider for ConcurrentSubagentProvider {
         'life5: 'async_trait,
         Self: 'async_trait,
     {
-        let is_parent = tools.iter().any(|t| t.name == "spawn_subagent");
+        let is_parent = !ctx.immutable_prefix.contains("You are a child subagent");
         let barrier = self.barrier.clone();
         let parent_step = self.parent_step.clone();
-        let last_msg = ctx.messages.last().map(|m| m.content.clone()).unwrap_or_default();
+        let last_msg = ctx
+            .messages
+            .last()
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
         let tool_outputs: Vec<String> = ctx
             .messages
             .iter()
@@ -342,7 +358,9 @@ async fn memory_tools_save_and_recall_persist_and_emit_event() {
     .unwrap();
 
     let outcome = rt.run_turn("Remember our testing rule").await.unwrap();
-    assert!(outcome.final_answer.contains("Always run cargo test after edits"));
+    assert!(outcome
+        .final_answer
+        .contains("Always run cargo test after edits"));
 
     // Verify persisted in EventStore
     let persisted = store.load_memories();
@@ -479,11 +497,10 @@ async fn autonomous_verifier_triggers_after_apply_patch_and_retries_on_failure()
                     latency_ms: 1,
                 },
                 2 => {
-                    if ctx
-                        .messages
-                        .iter()
-                        .any(|m| m.content.contains("[Autonomous Verifier Failed (attempt 1/2)]"))
-                    {
+                    if ctx.messages.iter().any(|m| {
+                        m.content
+                            .contains("[Autonomous Verifier Failed (attempt 1/")
+                    }) {
                         saw_fb.store(true, Ordering::SeqCst);
                     }
                     lizi_llm::LlmCompletion {
@@ -561,7 +578,9 @@ async fn autonomous_verifier_triggers_after_apply_patch_and_retries_on_failure()
     let completed: Vec<(usize, bool)> = events
         .iter()
         .filter_map(|e| match e.kind {
-            EventKind::VerifierCompleted { attempt, passed, .. } => Some((attempt, passed)),
+            EventKind::VerifierCompleted {
+                attempt, passed, ..
+            } => Some((attempt, passed)),
             _ => None,
         })
         .collect();
@@ -574,7 +593,13 @@ async fn autonomous_verifier_triggers_after_apply_patch_and_retries_on_failure()
 
 #[test]
 fn tool_permission_classification_covers_background_and_readonly_tools() {
-    for approved in ["apply_patch", "exec_cmd", "bg_exec", "bg_stop", "mcp__fs__write"] {
+    for approved in [
+        "apply_patch",
+        "exec_cmd",
+        "bg_exec",
+        "bg_stop",
+        "mcp__fs__write",
+    ] {
         assert!(
             requires_approval(approved),
             "expected '{}' to require approval in Ask mode",
@@ -679,7 +704,9 @@ async fn resume_restores_project_memory_skills_and_compaction_summary() {
         !working_set.contains("COMPACTED_SUMMARY_888"),
         "static prefix must remain stable"
     );
-    assert!(compiled.messages[1].content.contains("COMPACTED_SUMMARY_888"));
+    assert!(compiled.messages[1]
+        .content
+        .contains("COMPACTED_SUMMARY_888"));
     assert_eq!(resumed.context.turns().len(), 1);
     assert_eq!(resumed.context.turns()[0].content, "recent question");
 

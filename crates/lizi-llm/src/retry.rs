@@ -68,6 +68,10 @@ pub(super) async fn send_request(request: RequestBuilder) -> Result<Response, At
         .send()
         .await
         .map_err(|err| AttemptError::transport(err, false))?;
+    check_response(response).await
+}
+
+pub(super) async fn check_response(response: Response) -> Result<Response, AttemptError> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
@@ -95,11 +99,15 @@ pub(super) async fn send_request(request: RequestBuilder) -> Result<Response, At
 
 fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     let value = value.trim();
-    value.parse::<u64>().map(Duration::from_secs).ok().or_else(|| {
-        httpdate::parse_http_date(value)
-            .ok()
-            .map(|date| date.duration_since(now).unwrap_or_default())
-    })
+    value
+        .parse::<u64>()
+        .map(Duration::from_secs)
+        .ok()
+        .or_else(|| {
+            httpdate::parse_http_date(value)
+                .ok()
+                .map(|date| date.duration_since(now).unwrap_or_default())
+        })
 }
 
 pub(super) struct Retry {
@@ -124,9 +132,12 @@ impl Retry {
         &mut self,
         future: impl Future<Output = Result<T, AttemptError>>,
     ) -> Result<Option<T>> {
-        let result = timeout_at(self.deadline, future)
-            .await
-            .map_err(|_| anyhow!("LLM request timed out after {} seconds", TOTAL_TIMEOUT.as_secs()))?;
+        let result = timeout_at(self.deadline, future).await.map_err(|_| {
+            anyhow!(
+                "LLM request timed out after {} seconds",
+                TOTAL_TIMEOUT.as_secs()
+            )
+        })?;
         match result {
             Ok(value) => Ok(Some(value)),
             Err(failure) => {
@@ -181,7 +192,10 @@ impl SseBuffer {
     }
 
     pub(super) fn next(&mut self) -> Option<SseData> {
-        while let Some(end) = self.bytes[self.offset..].iter().position(|&byte| byte == b'\n') {
+        while let Some(end) = self.bytes[self.offset..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+        {
             let end = self.offset + end;
             let line = &self.bytes[self.offset..end];
             self.offset = end + 1;
@@ -209,7 +223,10 @@ mod tests {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(784111777);
         assert_eq!(parse_retry_after("10", now), Some(Duration::from_secs(10)));
         let future = httpdate::fmt_http_date(now + Duration::from_secs(25));
-        assert_eq!(parse_retry_after(&future, now), Some(Duration::from_secs(25)));
+        assert_eq!(
+            parse_retry_after(&future, now),
+            Some(Duration::from_secs(25))
+        );
         let past = httpdate::fmt_http_date(now - Duration::from_secs(20));
         assert_eq!(parse_retry_after(&past, now), Some(Duration::ZERO));
         assert_eq!(parse_retry_after("invalid", now), None);

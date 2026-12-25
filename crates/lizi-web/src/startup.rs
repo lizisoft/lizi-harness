@@ -20,6 +20,22 @@ pub struct Studio {
     pub url: String,
     /// A new listener owns the workspace lease until the task stops. Reuse returns `None`.
     pub server: Option<JoinHandle<Result<()>>>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(test)]
+    owner: Option<AppState>,
+}
+
+impl Studio {
+    /// A second launcher has no ownership of the existing service or its terminals.
+    pub async fn shutdown(self) -> Result<()> {
+        if let Some(stop) = self.stop {
+            let _ = stop.send(());
+        }
+        if let Some(server) = self.server {
+            server.await.context("Studio listener task failed")??;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -66,7 +82,13 @@ pub async fn launch(workspace: PathBuf, port: u16) -> Result<Studio> {
                     client = Some(health_client()?);
                 }
                 if let Some(url) = probe_existing(&endpoint_path, client.as_ref().unwrap()).await {
-                    return Ok(Studio { url, server: None });
+                    return Ok(Studio {
+                        url,
+                        server: None,
+                        stop: None,
+                        #[cfg(test)]
+                        owner: None,
+                    });
                 }
                 if Instant::now() >= deadline {
                     return Err(anyhow!(
@@ -85,15 +107,44 @@ pub async fn launch(workspace: PathBuf, port: u16) -> Result<Studio> {
     let port = listener.local_addr()?.port();
     let instance_id = new_id("studio");
     let state = AppState::from_workspace(&app_root, root_store, instance_id.clone());
+    #[cfg(test)]
+    let owner = state.clone();
     publish_endpoint(&endpoint_path, &Endpoint { port, instance_id })?;
+    let (stop, stopping) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
+        // Keep the workspace lease until all terminals have closed. Dropping
+        // the listener alone does not stop already detached chat tasks.
         let _lease = lease;
-        axum::serve(listener, build_router(state)).await?;
+        let scheduler = crate::jobs::scheduler(state.clone());
+        tokio::pin!(scheduler);
+        let mut scheduler_finished = false;
+        let result = tokio::select! {
+            result = axum::serve(listener, build_router(state.clone())) => result,
+            Ok(()) = stopping => Ok(()),
+            _ = &mut scheduler => {
+                scheduler_finished = true;
+                Err(io::Error::other("定时任务服务意外停止"))
+            },
+        };
+        crate::jobs::shutdown(&state);
+        if let Ok(runs) = state.active_runs.lock() {
+            for control in runs.values() {
+                control.abort();
+            }
+        }
+        if !scheduler_finished {
+            scheduler.await;
+        }
+        state.processes.shutdown().await?;
+        result?;
         Ok(())
     });
     Ok(Studio {
         url: studio_url(port),
         server: Some(server),
+        stop: Some(stop),
+        #[cfg(test)]
+        owner: Some(owner),
     })
 }
 
@@ -171,12 +222,19 @@ fn publish_endpoint(path: &Path, endpoint: &Endpoint) -> Result<()> {
 }
 
 pub async fn serve(workspace: PathBuf, port: u16) -> Result<()> {
-    let Studio { url, server } = launch(workspace, port).await?;
+    let mut studio = launch(workspace, port).await?;
+    let url = &studio.url;
     println!("=== Lizi Harness Studio v{} ===", env!("CARGO_PKG_VERSION"));
     println!("URL: {url}");
-    if let Some(server) = server {
-        server.await.context("Studio listener task failed")??;
-    } else if let Err(error) = open_browser(&url) {
+    if let Some(server) = &mut studio.server {
+        tokio::select! {
+            result = server => result.context("Studio listener task failed")??,
+            signal = tokio::signal::ctrl_c() => {
+                studio.shutdown().await?;
+                signal?;
+            }
+        }
+    } else if let Err(error) = open_browser(url) {
         eprintln!("已复用此工作区的 Studio。浏览器启动失败，请打开 {url}。{error}");
     }
     Ok(())
@@ -225,6 +283,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_owner_closes_running_terminals_before_returning() {
+        let root = Workspace::new();
+        let first = launch(root.0.clone(), 0).await.unwrap();
+        let manager = first.owner.as_ref().unwrap().processes.clone();
+        let hold = if cfg!(windows) {
+            "Read-Host 'hold'"
+        } else {
+            "read line"
+        };
+        let terminal = manager.start_pty(hold, &root.0).await.unwrap();
+        let second = launch(root.0.clone(), 0).await.unwrap();
+        assert_eq!(first.url, second.url);
+        second.shutdown().await.unwrap();
+        assert!(manager.running_in(&root.0).await);
+        first.shutdown().await.unwrap();
+        let result = manager.logs(&terminal.id, 10).await.unwrap();
+        assert!(!result.running);
+        assert!(result.exit_code.is_some());
+        assert!(manager.start_pty(hold, &root.0).await.is_err());
+    }
+
+    #[tokio::test]
     async fn simultaneous_launches_share_the_same_workspace_and_release_the_lease() {
         let root = Workspace::new();
         let (first, second) = tokio::join!(launch(root.0.clone(), 0), launch(root.0.clone(), 8191));
@@ -269,7 +349,9 @@ mod tests {
         let first_root = Workspace::new();
         let second_root = Workspace::new();
         let first = launch(first_root.0.clone(), 0).await.unwrap();
-        let second = launch(second_root.0.clone(), port(&first.url)).await.unwrap();
+        let second = launch(second_root.0.clone(), port(&first.url))
+            .await
+            .unwrap();
         assert_ne!(first.url, second.url);
 
         for studio in [first, second] {

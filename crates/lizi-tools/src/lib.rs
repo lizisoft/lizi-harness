@@ -1,3 +1,10 @@
+pub mod browser;
+mod command_changes;
+pub mod engineering;
+pub mod extensions;
+pub mod library;
+pub mod office;
+pub use command_changes::command_preview;
 mod edit;
 mod git;
 pub mod mcp;
@@ -5,7 +12,9 @@ pub mod mcp;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use lizi_protocol::{ExecutionMode, ToolCall, ToolResult, ToolSpec};
-use lizi_sandbox::{CheckpointManager, ProcessManager, SandboxBackend, SandboxPolicy};
+#[cfg(test)]
+use lizi_sandbox::SandboxPolicy;
+use lizi_sandbox::{CheckpointManager, ProcessManager, SandboxBackend};
 use lizi_store::{EventStore, McpServerConfig};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -15,9 +24,9 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-pub use edit::FileVersionTracker;
+pub use edit::{prepare_patch_preview, FileVersionTracker};
 use edit::{ApplyPatchTool, ReadFileTool};
-pub use git::git_private_pathspecs;
+pub use git::{git_private_pathspecs, project_git_review};
 pub use mcp::{McpClient, McpRemoteTool, McpToolInfo};
 
 pub struct ToolContext {
@@ -30,6 +39,7 @@ pub struct ToolContext {
     pub versions: FileVersionTracker,
     pub max_inline_bytes: usize,
     pub on_checkpoint: Option<Arc<dyn Fn(String, String, String) + Send + Sync>>,
+    pub exec_review: Option<lizi_sandbox::ExecReview>,
 }
 
 /// Deterministic Hook interception point around every tool call (Claude Code / Codex inspired).
@@ -55,11 +65,31 @@ pub trait Tool: Send + Sync {
 }
 
 fn is_general_tool(name: &str) -> bool {
-    matches!(name, "read_file" | "read_artifact" | "web_fetch" | "web_search")
+    matches!(
+        name,
+        "read_file" | "read_artifact" | "web_fetch" | "web_search"
+    )
 }
 
 pub fn is_read_only_tool(name: &str) -> bool {
-    is_general_tool(name) || matches!(name, "search_files" | "bg_logs" | "git_status_diff")
+    is_general_tool(name)
+        || matches!(
+            name,
+            "search_files"
+                | "bg_logs"
+                | "git_status_diff"
+                | "project_index"
+                | "symbol_search"
+                | "symbol_definition"
+                | "symbol_references"
+                | "symbol_calls"
+                | "symbol_impact"
+                | "search_knowledge"
+                | "extension_catalog"
+                | "extension_use"
+                | "office_read"
+                | "office_search"
+        )
 }
 
 pub fn requires_approval(name: &str) -> bool {
@@ -78,9 +108,13 @@ impl ToolHook for ToolPolicy {
             return Err(anyhow!("General Chat does not allow tool '{}'.", name));
         }
         if ctx.execution_mode == ExecutionMode::Plan && !is_read_only_tool(name) {
-            return Err(anyhow!("Plan mode (read-only) blocked mutating tool '{}'.", name));
+            return Err(anyhow!(
+                "Plan mode (read-only) blocked mutating tool '{}'.",
+                name
+            ));
         }
-        if ctx.execution_mode == ExecutionMode::Ask
+        if (ctx.execution_mode == ExecutionMode::Ask
+            || matches!(name, "office_create" | "office_edit" | "office_compose"))
             && requires_approval(name)
             && !ctx.approved_calls.contains(&call.id)
         {
@@ -88,7 +122,11 @@ impl ToolHook for ToolPolicy {
         }
         if matches!(name, "read_file" | "apply_patch") {
             let path = call.arguments["path"].as_str().context("missing 'path'")?;
-            ctx.sandbox.policy().resolve_workspace_path(path)?;
+            if name == "read_file" {
+                ctx.sandbox.policy().resolve_workspace_read_path(path)?;
+            } else {
+                ctx.sandbox.policy().resolve_workspace_path(path)?;
+            }
         }
         if matches!(name, "exec_cmd" | "bg_exec") {
             let command = call.arguments["command"]
@@ -149,6 +187,14 @@ impl ToolRegistry {
         reg
     }
 
+    /// A remote job must not gain general chat network tools, MCP or agent privileges.
+    pub fn with_remote_read_only_tools() -> Self {
+        let mut registry = Self::new();
+        registry.register_builtin(Arc::new(ReadFileTool));
+        registry.register_builtin(Arc::new(SearchFilesTool));
+        registry
+    }
+
     pub fn with_core_tools_and_processes(processes: Arc<ProcessManager>) -> Self {
         let mut reg = Self::new();
         reg.processes = Some(Arc::clone(&processes));
@@ -170,6 +216,11 @@ impl ToolRegistry {
         reg.register_builtin(Arc::new(BgStopTool { processes }));
         reg.register_builtin(Arc::new(WebSearchTool));
         reg.register_builtin(Arc::new(GitStatusDiffTool));
+        reg.register_builtin(Arc::new(browser::BrowserTool));
+        engineering::register(&mut reg);
+        extensions::register(&mut reg);
+        library::register(&mut reg);
+        office::register(&mut reg);
         reg
     }
 
@@ -187,7 +238,7 @@ impl ToolRegistry {
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
         let name = tool.spec().name;
         // Only built-in implementations can claim names classified as read-only.
-        if !self.general_chat && !is_read_only_tool(&name) {
+        if !self.general_chat && !is_read_only_tool(&name) && !self.tools.contains_key(&name) {
             self.tools.insert(name, tool);
         }
     }
@@ -196,6 +247,23 @@ impl ToolRegistry {
     /// `mcp__<server_name>__<tool_name>`. Individual server failures are tolerated gracefully
     /// and returned as human-readable status/error notes.
     pub async fn register_mcp_servers(&mut self, configs: &[McpServerConfig]) -> Vec<String> {
+        let Ok(cwd) = std::env::current_dir() else {
+            return vec!["无法定位扩展工作目录".into()];
+        };
+        self.register_project_mcp(configs, &cwd, lizi_protocol::SandboxMode::OsNative)
+            .await
+    }
+
+    pub fn is_project(&self) -> bool {
+        !self.general_chat && self.tools.contains_key("apply_patch")
+    }
+
+    pub async fn register_project_mcp(
+        &mut self,
+        configs: &[McpServerConfig],
+        workspace: &Path,
+        mode: lizi_protocol::SandboxMode,
+    ) -> Vec<String> {
         if self.general_chat {
             return Vec::new();
         }
@@ -204,14 +272,15 @@ impl ToolRegistry {
             if !cfg.enabled {
                 continue;
             }
-            match McpClient::connect(cfg).await {
+            match McpClient::connect_in(cfg, workspace, mode).await {
                 Ok(client) => {
                     let client = Arc::new(client);
                     match client.list_tools().await {
                         Ok(tools) => {
                             let count = tools.len();
                             for info in tools {
-                                let remote = McpRemoteTool::new(cfg.name.clone(), Arc::clone(&client), info);
+                                let remote =
+                                    McpRemoteTool::new(cfg.name.clone(), Arc::clone(&client), info);
                                 self.register(Arc::new(remote));
                             }
                             notes.push(format!(
@@ -280,7 +349,13 @@ impl ToolRegistry {
             Err(e) => (false, format!("Tool error: {}", e)),
         };
 
-        let result = aci_wrap_output(call, ok, raw_output, ctx, start.elapsed().as_millis() as u64);
+        let result = aci_wrap_output(
+            call,
+            ok,
+            raw_output,
+            ctx,
+            start.elapsed().as_millis() as u64,
+        );
 
         for hook in &self.hooks {
             let _ = hook.after_tool(call, &result).await;
@@ -357,8 +432,9 @@ impl Tool for ExecCmdTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "exec_cmd".into(),
-            description: "Execute a shell command inside the workspace sandbox with timeout protection."
-                .into(),
+            description:
+                "Execute a shell command inside the workspace sandbox with timeout protection."
+                    .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -375,7 +451,14 @@ impl Tool for ExecCmdTool {
             .as_str()
             .ok_or_else(|| anyhow!("missing 'command'"))?;
         let timeout = args["timeout_secs"].as_u64();
-        let out = ctx.sandbox.exec(cmd, timeout).await?;
+        let out = match &ctx.exec_review {
+            Some(review) => {
+                ctx.sandbox
+                    .exec_reviewed(cmd, timeout, review.clone())
+                    .await?
+            }
+            None => ctx.sandbox.exec(cmd, timeout).await?,
+        };
         let result = format!(
             "exit_code: {}\ntimed_out: {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
             out.exit_code, out.timed_out, out.stdout, out.stderr
@@ -385,6 +468,61 @@ impl Tool for ExecCmdTool {
         }
         Ok(result)
     }
+}
+
+/// Access a named file of the current session without opening the rest of the control directory.
+/// Reject redirections at every path component, including Windows junctions and hard links.
+pub fn session_resource_path(
+    store: &EventStore,
+    session: &str,
+    folder: &str,
+    name: &str,
+) -> Result<std::path::PathBuf> {
+    let safe = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && !s.contains("..")
+            && !s.ends_with('.')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    if !safe(session) || !safe(name) || !matches!(folder, "artifacts" | "browser-evidence") {
+        return Err(anyhow!("invalid session resource"));
+    }
+    let root = store.config_path().parent().unwrap().to_path_buf();
+    let mut path = root.clone();
+    for part in ["", "sessions", session, folder, name] {
+        if !part.is_empty() {
+            path.push(part);
+        }
+        let meta = path
+            .symlink_metadata()
+            .context("session resource unavailable")?;
+        #[cfg(windows)]
+        let redirected = {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & 0x400 != 0
+        };
+        #[cfg(not(windows))]
+        let redirected = meta.file_type().is_symlink();
+        if redirected || (part == name && !meta.is_file()) {
+            return Err(anyhow!("workspace path is private"));
+        }
+    }
+    if lizi_sandbox::has_multiple_links(&path)?
+        || !path.canonicalize()?.starts_with(root.canonicalize()?)
+    {
+        return Err(anyhow!("workspace path is private"));
+    }
+    Ok(path)
+}
+
+pub fn session_artifact_path(
+    store: &EventStore,
+    session: &str,
+    id: &str,
+) -> Result<std::path::PathBuf> {
+    session_resource_path(store, session, "artifacts", &format!("{id}.txt"))
 }
 
 // ==================== 5. read_artifact ====================
@@ -415,37 +553,9 @@ impl Tool for ReadArtifactTool {
         if id.contains(['/', '\\', ':']) || id.contains("..") {
             return Err(anyhow!("invalid artifact_id '{id}'"));
         }
-        let configured_dir = ctx.store.artifacts_dir(&ctx.session_id);
-        let not_found = || format!("artifact '{id}' not found");
-        let dir = configured_dir.canonicalize().with_context(not_found)?;
-        let path = dir.join(format!("{id}.txt"));
-        let workspace = ctx.sandbox.policy();
-        let path = if dir.starts_with(&workspace.workspace_root) {
-            workspace.resolve_workspace_path(&path)?
-        } else {
-            // General Chat stores artifacts beside its scratch workspace under .lizi.
-            let store_workspace = configured_dir
-                .ancestors()
-                .find(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.eq_ignore_ascii_case(".lizi"))
-                })
-                .and_then(Path::parent)
-                .map(|path| {
-                    if path.as_os_str().is_empty() {
-                        Path::new(".")
-                    } else {
-                        path
-                    }
-                })
-                .unwrap_or(&dir);
-            SandboxPolicy::default_for_workspace(store_workspace)?.resolve_workspace_path(&path)?
-        };
-        if !path.starts_with(&dir) {
-            return Err(anyhow!("artifact '{id}' is outside the session artifact directory"));
-        }
-        let content = std::fs::read_to_string(path).with_context(not_found)?;
+        let path = session_artifact_path(&ctx.store, &ctx.session_id, id)?;
+        let content =
+            std::fs::read_to_string(path).with_context(|| format!("artifact '{id}' not found"))?;
         let lines: Vec<&str> = content.lines().collect();
         let total = lines.len();
         let start = args["start_line"].as_u64().unwrap_or(1).max(1) as usize;
@@ -686,7 +796,11 @@ impl Tool for WebFetchTool {
 }
 
 fn looks_like_html(body: &str) -> bool {
-    let prefix: String = body.chars().take(512).collect::<String>().to_ascii_lowercase();
+    let prefix: String = body
+        .chars()
+        .take(512)
+        .collect::<String>()
+        .to_ascii_lowercase();
     prefix.contains("<!doctype html")
         || prefix.contains("<html")
         || prefix.contains("<head")
@@ -704,7 +818,8 @@ pub fn html_to_text(html: &str) -> String {
     static RE_TAGS: OnceLock<Regex> = OnceLock::new();
     static RE_HWS: OnceLock<Regex> = OnceLock::new();
 
-    let re_script = RE_SCRIPT.get_or_init(|| Regex::new(r"(?is)<script\b[^>]*>.*?</script>").unwrap());
+    let re_script =
+        RE_SCRIPT.get_or_init(|| Regex::new(r"(?is)<script\b[^>]*>.*?</script>").unwrap());
     let re_style = RE_STYLE.get_or_init(|| Regex::new(r"(?is)<style\b[^>]*>.*?</style>").unwrap());
     let re_noscript =
         RE_NOSCRIPT.get_or_init(|| Regex::new(r"(?is)<noscript\b[^>]*>.*?</noscript>").unwrap());
@@ -810,9 +925,13 @@ impl Tool for BgExecTool {
         let pty = optional_bool_arg(&args, "pty")?;
         let cwd = &ctx.sandbox.policy().workspace_root;
         let info = if pty {
-            self.processes.start_pty(cmd, cwd).await?
+            self.processes
+                .start_pty_with_mode(ctx.sandbox.mode(), cmd, cwd)
+                .await?
         } else {
-            self.processes.start(cmd, cwd).await?
+            self.processes
+                .start_with_mode(ctx.sandbox.mode(), cmd, cwd)
+                .await?
         };
 
         let terminal_info = if pty { "\npty: true" } else { "" };
@@ -866,7 +985,9 @@ impl Tool for BgInputTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<String> {
         let proc_id = background_proc_id(&args)?;
-        let text = args["text"].as_str().ok_or_else(|| anyhow!("missing 'text'"))?;
+        let text = args["text"]
+            .as_str()
+            .ok_or_else(|| anyhow!("missing 'text'"))?;
         let append_enter = optional_bool_arg(&args, "append_enter")?;
         if text.is_empty() && !append_enter {
             return Err(anyhow!("Provide text or set append_enter to true."));
@@ -964,7 +1085,10 @@ impl Tool for BgStopTool {
         if stopped {
             Ok(format!("Stopped background process '{}'.", proc_id))
         } else {
-            Ok(format!("Background process '{}' was already stopped.", proc_id))
+            Ok(format!(
+                "Background process '{}' was already stopped.",
+                proc_id
+            ))
         }
     }
 }
@@ -1004,7 +1128,10 @@ impl Tool for WebSearchTool {
             .ok_or_else(|| anyhow!("missing 'query'"))?;
         let max_results = args["max_results"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
 
-        let url = format!("https://lite.duckduckgo.com/lite/?q={}", url_encode_query(query));
+        let url = format!(
+            "https://lite.duckduckgo.com/lite/?q={}",
+            url_encode_query(query)
+        );
         let resp = web_search_client()
             .get(&url)
             .timeout(Duration::from_secs(15))
@@ -1033,7 +1160,12 @@ impl Tool for WebSearchTool {
 
         let mut out = format!("Search results for \"{}\":\n", query);
         for (idx, item) in results.iter().enumerate() {
-            out.push_str(&format!("\n{}. **[{}]({})**", idx + 1, item.title, item.url));
+            out.push_str(&format!(
+                "\n{}. **[{}]({})**",
+                idx + 1,
+                item.title,
+                item.url
+            ));
             if !item.snippet.is_empty() {
                 out.push_str(&format!("\n   {}", item.snippet));
             }
@@ -1055,12 +1187,18 @@ pub fn parse_ddg_lite_results(html: &str, max: usize) -> Vec<SearchResult> {
     static RE_WS: OnceLock<Regex> = OnceLock::new();
 
     let re_link = RE_LINK.get_or_init(|| {
-        Regex::new(r#"(?is)<a\b([^>]*\bclass\s*=\s*["'][^"']*result-link[^"']*["'][^>]*)>(.*?)</a>"#).unwrap()
+        Regex::new(
+            r#"(?is)<a\b([^>]*\bclass\s*=\s*["'][^"']*result-link[^"']*["'][^>]*)>(.*?)</a>"#,
+        )
+        .unwrap()
     });
-    let re_href = RE_HREF.get_or_init(|| Regex::new(r#"(?is)\bhref\s*=\s*["']([^"']+)["']"#).unwrap());
+    let re_href =
+        RE_HREF.get_or_init(|| Regex::new(r#"(?is)\bhref\s*=\s*["']([^"']+)["']"#).unwrap());
     let re_snippet = RE_SNIPPET.get_or_init(|| {
-        Regex::new(r#"(?is)<td\b[^>]*\bclass\s*=\s*["'][^"']*result-snippet[^"']*["'][^>]*>(.*?)</td>"#)
-            .unwrap()
+        Regex::new(
+            r#"(?is)<td\b[^>]*\bclass\s*=\s*["'][^"']*result-snippet[^"']*["'][^>]*>(.*?)</td>"#,
+        )
+        .unwrap()
     });
     let re_tags = RE_TAGS.get_or_init(|| Regex::new(r"(?s)<[^>]+>").unwrap());
     let re_ws = RE_WS.get_or_init(|| Regex::new(r"\s+").unwrap());
@@ -1108,7 +1246,11 @@ pub fn parse_ddg_lite_results(html: &str, max: usize) -> Vec<SearchResult> {
             .map(|m| clean_fragment(m.as_str()))
             .unwrap_or_default();
 
-        results.push(SearchResult { title, url, snippet });
+        results.push(SearchResult {
+            title,
+            url,
+            snippet,
+        });
     }
 
     results
@@ -1204,53 +1346,21 @@ impl Tool for GitStatusDiffTool {
         let staged = args["staged"].as_bool().unwrap_or(false);
         let policy = ctx.sandbox.policy();
         policy.validate_command("git status")?;
-        let mut pathspec = format!("-- . '{}'", lizi_sandbox::PRIVATE_GIT_PATHSPEC);
-        for excluded in git_private_pathspecs(policy).await? {
-            let excluded = excluded
-                .to_str()
-                .context("cannot safely exclude a private Git path in the workspace shell")?;
-            #[cfg(windows)]
-            let excluded = excluded.replace('\'', "''");
-            #[cfg(not(windows))]
-            let excluded = excluded.replace('\'', "'\\''");
-            pathspec.push_str(&format!(" '{excluded}'"));
-        }
-        let status_cmd =
-            format!("git -c core.fsmonitor=false status --short --no-renames {pathspec}");
-        let status_out = ctx.sandbox.exec(&status_cmd, Some(15)).await?;
-        if status_out.exit_code != 0 {
-            return Err(anyhow!(
-                "git status failed (exit {}): {}",
-                status_out.exit_code,
-                status_out.stderr.trim()
-            ));
-        }
-
-        let diff_cmd = if staged { "git diff --cached" } else { "git diff" };
-        let staged_arg = if staged { " --cached" } else { "" };
-        let command = format!(
-            "git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --no-renames --submodule=short{staged_arg} {pathspec}"
-        );
-        let diff_out = ctx.sandbox.exec(&command, Some(15)).await?;
-        if diff_out.exit_code != 0 {
-            return Err(anyhow!(
-                "{} failed (exit {}): {}",
-                diff_cmd,
-                diff_out.exit_code,
-                diff_out.stderr.trim()
-            ));
-        }
-
-        let status_text = if status_out.stdout.trim().is_empty() {
-            "(working tree clean)".to_string()
+        let (status, diff) = project_git_review(policy, staged).await?;
+        let status_text = if status.trim().is_empty() {
+            "(working tree clean)"
         } else {
-            status_out.stdout.trim_end().to_string()
+            status.trim_end()
         };
-
-        let diff_text = if diff_out.stdout.trim().is_empty() {
-            "(no diff)".to_string()
+        let diff_text = if diff.trim().is_empty() {
+            "(no diff)"
         } else {
-            diff_out.stdout.trim_end().to_string()
+            diff.trim_end()
+        };
+        let diff_cmd = if staged {
+            "git diff --cached"
+        } else {
+            "git diff"
         };
 
         Ok(format!(
@@ -1321,6 +1431,7 @@ mod tests {
                 versions: FileVersionTracker::default(),
                 max_inline_bytes: 4096,
                 on_checkpoint: None,
+                exec_review: None,
             };
             fs::write(root.join("attachment.txt"), "sample attachment").unwrap();
             Self { root, sandbox, ctx }
@@ -1397,7 +1508,10 @@ mod tests {
             );
             assert!(!result.content.contains("synthetic-private-marker"));
 
-            let edit = tool_call("apply_patch", json!({ "path": path, "full_content": "overwrite" }));
+            let edit = tool_call(
+                "apply_patch",
+                json!({ "path": path, "full_content": "overwrite" }),
+            );
             let result = registry.dispatch(&edit, &fixture.ctx).await;
             assert!(!result.ok, "edit unexpectedly succeeded for {path}");
             assert!(
@@ -1407,7 +1521,10 @@ mod tests {
             );
         }
 
-        let search = tool_call("search_files", json!({ "query": "synthetic-(?:private|public)-marker" }));
+        let search = tool_call(
+            "search_files",
+            json!({ "query": "synthetic-(?:private|public)-marker" }),
+        );
         fs::write(fixture.root.join("public.txt"), "synthetic-public-marker").unwrap();
         let result = registry.dispatch(&search, &fixture.ctx).await;
         assert!(result.ok, "{}", result.content);
@@ -1426,7 +1543,9 @@ mod tests {
             SandboxPolicy::default_for_workspace(&scratch).unwrap(),
         ));
         let registry = ToolRegistry::with_general_tools();
-        let id = fixture.ctx.store
+        let id = fixture
+            .ctx
+            .store
             .save_artifact(&fixture.ctx.session_id, "visible artifact")
             .unwrap();
         let call = tool_call("read_artifact", json!({ "artifact_id": id }));
@@ -1436,7 +1555,11 @@ mod tests {
 
         let private = fixture.root.join(".lizi/config.json");
         fs::write(&private, "synthetic-private-marker").unwrap();
-        let alias = fixture.ctx.store.artifacts_dir(&fixture.ctx.session_id).join("alias.txt");
+        let alias = fixture
+            .ctx
+            .store
+            .artifacts_dir(&fixture.ctx.session_id)
+            .join("alias.txt");
         fs::hard_link(private, alias).unwrap();
         let call = tool_call("read_artifact", json!({ "artifact_id": "alias" }));
         let response = registry.dispatch(&call, &fixture.ctx).await;
@@ -1556,12 +1679,21 @@ mod tests {
         let mut registry = ToolRegistry::with_general_tools();
         registry.register(Arc::new(TestTool("mcp__test__tool")));
         registry.register(Arc::new(TestTool("read_file")));
-        assert!(!registry.specs().iter().any(|spec| spec.name.starts_with("mcp__")));
+        assert!(!registry
+            .specs()
+            .iter()
+            .any(|spec| spec.name.starts_with("mcp__")));
 
         for name in ["mcp__test__tool", "apply_patch"] {
-            let blocked = registry.dispatch(&tool_call(name, json!({})), &fixture.ctx).await;
+            let blocked = registry
+                .dispatch(&tool_call(name, json!({})), &fixture.ctx)
+                .await;
             assert!(!blocked.ok);
-            assert!(blocked.content.contains("General Chat"), "{}", blocked.content);
+            assert!(
+                blocked.content.contains("General Chat"),
+                "{}",
+                blocked.content
+            );
         }
         let read = tool_call("read_file", json!({"path": "attachment.txt"}));
         let result = registry.dispatch(&read, &fixture.ctx).await;
@@ -1599,7 +1731,11 @@ mod tests {
 
         let denied = core.dispatch(&call, &fixture.ctx).await;
         assert!(!denied.ok);
-        assert!(denied.content.contains("requires approval"), "{}", denied.content);
+        assert!(
+            denied.content.contains("requires approval"),
+            "{}",
+            denied.content
+        );
         assert!(!denied.content.contains(input));
 
         fixture.ctx.execution_mode = ExecutionMode::Plan;
@@ -1612,7 +1748,11 @@ mod tests {
         fixture.ctx.execution_mode = ExecutionMode::Auto;
         let denied = general.dispatch(&call, &fixture.ctx).await;
         assert!(!denied.ok);
-        assert!(denied.content.contains("General Chat"), "{}", denied.content);
+        assert!(
+            denied.content.contains("General Chat"),
+            "{}",
+            denied.content
+        );
         assert!(!denied.content.contains(input));
     }
 
@@ -1623,7 +1763,10 @@ mod tests {
         let calls = [
             tool_call("bg_exec", json!({"command": "echo fixture"})),
             tool_call("bg_exec", json!({"command": "echo fixture", "pty": true})),
-            tool_call("bg_input", json!({"proc_id": "not-running", "text": "fixture"})),
+            tool_call(
+                "bg_input",
+                json!({"proc_id": "not-running", "text": "fixture"}),
+            ),
         ];
         for call in calls {
             let result = registry.dispatch(&call, &fixture.ctx).await;
@@ -1661,9 +1804,15 @@ mod tests {
                 "Provide text or set append_enter",
             ),
         ] {
-            let result = registry.dispatch(&tool_call(name, arguments), &fixture.ctx).await;
+            let result = registry
+                .dispatch(&tool_call(name, arguments), &fixture.ctx)
+                .await;
             assert!(!result.ok);
-            assert!(result.content.contains(expected_error), "{}", result.content);
+            assert!(
+                result.content.contains(expected_error),
+                "{}",
+                result.content
+            );
         }
         assert!(!registry.has_running_processes(&fixture.root).await);
     }
@@ -1712,7 +1861,10 @@ mod tests {
         );
         let result = registry.dispatch(&unique, &fixture.ctx).await;
         assert!(result.ok, "{}", result.content);
-        assert_eq!(fs::read_to_string(path).unwrap(), "[A]\nflag=0\n[B]\nflag=1\n");
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "[A]\nflag=0\n[B]\nflag=1\n"
+        );
     }
 
     #[tokio::test]
@@ -1765,7 +1917,10 @@ mod tests {
         );
         let result = registry.dispatch(&valid, &fixture.ctx).await;
         assert!(result.ok, "{}", result.content);
-        assert_eq!(fs::read_to_string(path).unwrap(), "first=9\nmiddle=2\nlast=8\n");
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "first=9\nmiddle=2\nlast=8\n"
+        );
     }
 
     #[tokio::test]
@@ -1773,7 +1928,11 @@ mod tests {
         let fixture = DispatchFixture::new(ExecutionMode::Auto, 0, false);
         let registry = ToolRegistry::with_core_tools();
         let path = fixture.root.join("settings.txt");
-        fs::write(&path, "\u{feff}# 中文说明\r\nset=old\r\n# 保留 LF\nlast=1\r\n").unwrap();
+        fs::write(
+            &path,
+            "\u{feff}# 中文说明\r\nset=old\r\n# 保留 LF\nlast=1\r\n",
+        )
+        .unwrap();
 
         let read = tool_call("read_file", json!({"path": "settings.txt"}));
         let result = registry.dispatch(&read, &fixture.ctx).await;
@@ -1829,7 +1988,11 @@ mod tests {
             "{}",
             result.content
         );
-        assert!(result.content.contains("# manual comment"), "{}", result.content);
+        assert!(
+            result.content.contains("# manual comment"),
+            "{}",
+            result.content
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), manual);
 
         let result = registry.dispatch(&read, &fixture.ctx).await;
@@ -1939,6 +2102,7 @@ mod tests {
             "bg_stop",
             "web_search",
             "git_status_diff",
+            "browser_run",
         ] {
             assert!(
                 names.contains(&expected.to_string()),

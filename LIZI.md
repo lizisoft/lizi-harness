@@ -14,7 +14,7 @@
 | lizi-tools | 通过 ToolPolicy 统一校验工具权限，提供文件、网页、Git 和 MCP 工具 |
 | lizi-runtime | 协调回合、审批、子代理、并行读取、串行写入、自动检查和回滚 |
 | lizi-web | 提供本机 HTTP 接口、流式事件、内嵌页面与系统文件夹选择器 |
-| lizi-cli | 提供六个命令和 Windows 托盘启动器 |
+| lizi-cli | 提供六个命令以及 Windows 系统托盘 / macOS 菜单栏启动器 |
 
 ## 修改时要守住的行为
 
@@ -23,9 +23,25 @@
 - apply_patch 每一处都须唯一匹配。先校验整批修改和文件版本，再保存快照并原子写入。保留 UTF-8 BOM 和换行符，写入和恢复均不得覆盖未经确认的手动修改。
 - 不向工具、日志或测试暴露真实模型密钥。运行测试使用临时工作区、合成凭据和本机模拟服务。不得把个人数据目录和构建产物提交到源码库。
 
+## 2.0 模型适配与验收
+
+- 新模型优先使用服务商元数据和用户显式配置。保留未声明能力的未知状态。服务地址改变时清除原绑定路由，不将同一份对话或密钥自动转交其他服务商。
+- 将计划作为可选工具。模型自主选择直接处理或并行委派，运行时记录实际进展和验收证据。用户的授权、项目边界、写入确认、硬预算和取消信号优先。
+- 使用 `--autonomy basic` 和 `--autonomy adaptive` 对照相同任务，保持模型、工具、预算、初始文件一致。合成模型只比较可复现的运行行为。对照条件和脚本见 [配对评测](docs/evals.md)。
+- 在完成全工作区检查后，除旧版脚本外对 2.0 运行 `verify-autonomy.py`、`verify-models-v2.py`、`verify-engineering.py`、`verify-extensions.py`、`verify-library.py`、`verify-office.py`、`verify-remote.py`。使用同一参数 `--bin dist/lizi.exe`。Office 回读测试需要 python-docx、openpyxl 和 python-pptx。
+- 浏览器验收运行 `node scripts/verify-v2-ui.cjs dist/lizi.exe <截图目录> <评测目录>/results.json`，同时检查 `verify-first-use.cjs` 的 15 个面板在两种主题、两种窗口宽度下的排版。扩展独立验收方法见 [工程分析](docs/engineering.md)。
+
+## 文件与会话回归
+
+- 审批与恢复分别复核原始版本和写入后的版本。文件编辑、子任务合并与受审前台命令均须在真实写入后登记检查点。中断后保留已完成的回执，禁止无条件补发状态未知的写操作。
+- 项目切换、配置、自动验收、任务登记和合并都要核对当前项目。严格命令无法启动时返回失败。模型和扩展均不可自行打开本机兼容模式。
+- 测试模型使用本机回环地址和临时伪凭据。渠道测试只接本机接收端。检查消息回执和重复触发，禁止使用生产机器人或用户的日常工作目录。
+- 在 Windows 上用 `python -I -B -X utf8 scripts/verify-preview.py --bin dist/lizi.exe` 验证写入、拒绝、取消、手改冲突和回退。同参还可运行 `verify-offline.py`、`verify-recovery.py`、`verify-isolation.py`、`verify-browser.py`、`verify-knowledge.py`、`verify-channels.py` 和 `verify-resume.py`。定时任务脚本用 `verify-jobs.py --exe dist/lizi.exe`，启动器脚本用 `verify-launcher.py --bin dist/lizi-studio.exe`。
+- 工作台验收在具备 Playwright 的环境运行 `node scripts/verify-workbench.cjs dist/lizi.exe`。可将环境变量 `LIZI_TEST_BROWSER` 指向 Edge，并以第二个参数提供已有截图目录。另运行同参的 `verify-ui.cjs`、`verify-first-use.cjs` 覆盖旧版入口和窄屏布局。
+
 ## 发布检查
 
-在根目录依次运行以下命令，确保无警告、无失败。发布后核对两个程序的哈希，并用临时工作区验证首次连接、审批、回滚和重复启动。
+在根目录依次运行以下命令，确保无警告、无失败。发布后核对产物哈希，并用临时工作区验证首次连接、审批、回滚和重复启动。
 
 ```powershell
 cargo check --workspace --all-targets
@@ -33,3 +49,9 @@ cargo test --workspace
 node --test crates/lizi-web/tests/usage-history.test.cjs
 cargo build --release -p lizi-cli --bins --locked
 ```
+
+双平台打包与自动发布：
+
+- Windows：`scripts/build-release.ps1`、`scripts/package-windows.ps1`（安装版使用 `packaging/windows-installer.iss`）
+- macOS：`scripts/package-macos.sh [--universal]`（生成 `Lizi Studio.app` 与 `.dmg`）
+- CI / Releases：`.github/workflows/ci.yml` 与 `.github/workflows/release.yml`

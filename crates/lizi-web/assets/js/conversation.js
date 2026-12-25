@@ -216,7 +216,9 @@ function createConversation({
     await stopActiveTurn?.();
   }
 
-  async function runTurnStream(prompt) {
+  async function runTurnStream(prompt, options = {}) {
+    if (isStreaming) return showToast('当前任务仍在运行，请稍后再试。');
+    const continuing = !!options.continue_from;
     const ap = activeProfile();
     if (!profileReady(ap)) {
       showToast('请先在「设置 → 模型与 API」配置你的 API Key 和模型');
@@ -226,10 +228,10 @@ function createConversation({
     const settings = runSettings();
     const detail = settings.output_detail || 'balanced';
 
-    const imagesSnapshot = pendingImages.slice();
-    const attachmentsSnapshot = pendingAttachments.slice();
-    pendingImages = [];
-    pendingAttachments = [];
+    const standalone = continuing || !!options.parallel_tasks;
+    const imagesSnapshot = standalone ? [] : pendingImages.slice();
+    const attachmentsSnapshot = standalone ? [] : pendingAttachments.slice();
+    if (!standalone) { pendingImages = []; pendingAttachments = []; }
     renderAttachments();
 
     setStreaming(true);
@@ -258,13 +260,22 @@ function createConversation({
     const textNode = document.createElement('div');
     textNode.textContent = prompt;
     u.appendChild(textNode);
-    inner.appendChild(u);
+    if (!continuing) inner.appendChild(u);
+    inner.querySelector?.('.lz-resume')?.remove();
     tl.scrollTop = tl.scrollHeight;
 
     let liveWrap = null;
     let liveThink = null;
+    let liveThinkBody = null;
+    let liveThinkArrow = null;
     let liveMsg = null;
     let liveRaw = '';
+    let pendingReasoning = '';
+    let renderTimer = null;
+    let dirtyMsg = false;
+    let dirtyThink = false;
+    let dirtyScroll = false;
+    let sawToolOrCheckpoint = false;
     let liveProcessGroup = null;
     const liveTools = new Map();
     const liveApprovals = new Map();
@@ -291,6 +302,44 @@ function createConversation({
         liveProcessGroup.finish();
         liveProcessGroup = null;
       }
+    };
+
+    const isNearBottom = () =>
+      typeof tl.clientHeight !== 'number'
+      || typeof tl.scrollHeight !== 'number'
+      || (tl.scrollHeight - tl.scrollTop - tl.clientHeight) < 120;
+
+    const flushLiveRender = ({ forceScroll = false } = {}) => {
+      if (renderTimer !== null) {
+        clearTimeout(renderTimer);
+        renderTimer = null;
+      }
+      const shouldScroll = forceScroll ? isNearBottom() : (dirtyScroll && isNearBottom());
+      if (dirtyThink && liveThinkBody && pendingReasoning) {
+        liveThinkBody.textContent += pendingReasoning;
+        pendingReasoning = '';
+      }
+      if (dirtyMsg && liveMsg) {
+        liveMsg.innerHTML = renderMarkdown(liveRaw);
+      }
+      dirtyThink = false;
+      dirtyMsg = false;
+      dirtyScroll = false;
+      if (shouldScroll) {
+        tl.scrollTop = tl.scrollHeight;
+      }
+    };
+
+    const scheduleLiveRender = () => {
+      if (renderTimer !== null) return;
+      if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+        flushLiveRender();
+        return;
+      }
+      renderTimer = setTimeout(() => {
+        renderTimer = null;
+        flushLiveRender();
+      }, 64);
     };
 
     const ensureWrap = () => {
@@ -331,7 +380,8 @@ function createConversation({
           session_id: initialSessionId,
           prompt,
           ...settings,
-          model_override: ap.model,
+          ...options,
+          model_override: settings.use_routing ? null : ap.model,
           pinned_constraints: [],
           attachments: attachmentsSnapshot.map((a) => ({
             name: a.name,
@@ -386,21 +436,34 @@ function createConversation({
               }
               continue;
             }
+            let isDeltaEvent = false;
             if (k.type === 'llm_reasoning_delta') {
+              isDeltaEvent = true;
               if (!liveThink) {
-                liveThink = createThinkingBlock('', detail !== 'concise');
+                liveThink = createThinkingBlock('', detail !== 'detailed');
+                liveThinkBody = liveThink.querySelector('.thinking-body');
+                liveThinkArrow = liveThink.querySelector('.th-arrow');
                 if (detail === 'concise') {
                   ensureProcessGroup().addThinking(liveThink);
                 } else {
                   ensureWrap().appendChild(liveThink);
                 }
               }
-              liveThink.querySelector('.thinking-body').textContent += k.delta;
+              pendingReasoning += k.delta;
+              dirtyThink = true;
+              dirtyScroll = true;
+              scheduleLiveRender();
             } else if (k.type === 'llm_text_delta') {
+              isDeltaEvent = true;
               // A streamed paragraph may belong to a tool step. Decide on the final event.
               if (liveThink && detail !== 'detailed') {
-                liveThink.querySelector('.thinking-body').classList.add('hidden');
-                liveThink.querySelector('.th-arrow').innerHTML = ICONS.chevronRight;
+                if (dirtyThink && liveThinkBody && pendingReasoning) {
+                  liveThinkBody.textContent += pendingReasoning;
+                  pendingReasoning = '';
+                  dirtyThink = false;
+                }
+                liveThinkBody?.classList.add('hidden');
+                if (liveThinkArrow) liveThinkArrow.innerHTML = ICONS.chevronRight;
               }
               if (!liveMsg) {
                 liveMsg = document.createElement('div');
@@ -408,12 +471,14 @@ function createConversation({
                 ensureWrap().appendChild(liveMsg);
               }
               liveRaw += k.delta;
-              liveMsg.innerHTML = renderMarkdown(liveRaw);
-              wireCopyButtons(liveMsg);
+              dirtyMsg = true;
+              dirtyScroll = true;
+              scheduleLiveRender();
             } else if (k.type === 'llm_response') {
+              flushLiveRender();
               if (liveThink && detail !== 'detailed') {
-                liveThink.querySelector('.thinking-body').classList.add('hidden');
-                liveThink.querySelector('.th-arrow').innerHTML = ICONS.chevronRight;
+                liveThinkBody?.classList.add('hidden');
+                if (liveThinkArrow) liveThinkArrow.innerHTML = ICONS.chevronRight;
               }
               session.events.push(payload);
               if (k.content && k.content.trim()) {
@@ -424,16 +489,24 @@ function createConversation({
                   liveMsg.className = 'msg-assistant md';
                   ensureWrap().appendChild(liveMsg);
                   liveMsg.innerHTML = renderMarkdown(k.content);
-                  wireCopyButtons(liveMsg);
                 }
+                wireCopyButtons(liveMsg);
                 ensureWrap().appendChild(buildReplyFooter(k.content, k.usage, k.latency_ms));
                 if (progressText) ensureProcessGroup().addThinking(liveWrap);
               }
               liveWrap = null;
               liveThink = null;
+              liveThinkBody = null;
+              liveThinkArrow = null;
               liveMsg = null;
               liveRaw = '';
+              pendingReasoning = '';
+            } else if (typeof window !== 'undefined' && window.LiziWorkbench?.isEvidence(k)) {
+              session.events.push(payload);
+              finishProcessGroup();
+              window.LiziWorkbench.draw(inner, k, runSessionId);
             } else if (k.type === 'user_steered') {
+              flushLiveRender();
               finishProcessGroup();
               session.events.push(payload);
               const d = document.createElement('div');
@@ -441,8 +514,9 @@ function createConversation({
               d.innerHTML = `<span class="steer-tag">插话</span>${escapeHtml(k.content)}`;
               inner.appendChild(d);
             } else if (k.type === 'tool_approval_requested') {
+              flushLiveRender();
               session.events.push(payload);
-              const c = createApprovalCard(k.request_id, k.call, true);
+              const c = createApprovalCard(k.request_id, k.call, true, k.preview);
               liveApprovals.set(k.request_id, c);
               inner.appendChild(c);
             } else if (k.type === 'tool_approval_resolved') {
@@ -450,9 +524,11 @@ function createConversation({
               const c = liveApprovals.get(k.request_id);
               if (c) updateApprovalCard(c, k.decision);
             } else if (k.type === 'tool_call_started') {
+              sawToolOrCheckpoint = true;
+              flushLiveRender();
               if (liveThink && detail !== 'detailed') {
-                liveThink.querySelector('.thinking-body').classList.add('hidden');
-                liveThink.querySelector('.th-arrow').innerHTML = ICONS.chevronRight;
+                liveThinkBody?.classList.add('hidden');
+                if (liveThinkArrow) liveThinkArrow.innerHTML = ICONS.chevronRight;
               }
               session.events.push(payload);
               const c = createToolCard(k.call, detail);
@@ -468,7 +544,9 @@ function createConversation({
                 inner.appendChild(c);
               }
             } else if (k.type === 'tool_call_completed') {
+              sawToolOrCheckpoint = true;
               session.events.push(payload);
+              globalThis.LiziWorkbench?.drawPlan?.(inner,session.events,k.result);
               const entry = liveTools.get(k.result.call_id);
               const label = friendlyToolLabel(k.result.tool_name);
               if (entry) {
@@ -482,6 +560,7 @@ function createConversation({
                 group.recordResult(false, k.result.duration_ms, `${label}失败`, k.result.content);
               }
             } else if (k.type === 'subagent_started') {
+              flushLiveRender();
               session.events.push(payload);
               const c = createSubagentCard(k.subagent_id, k.task, k.read_only);
               liveSubagents.set(k.subagent_id, c);
@@ -492,6 +571,8 @@ function createConversation({
               const c = liveSubagents.get(k.subagent_id);
               if (c) updateSubagentCard(c, k.summary, k.steps);
             } else if (k.type === 'verifier_started') {
+              sawToolOrCheckpoint = true;
+              flushLiveRender();
               session.events.push(payload);
               const key = `${k.attempt}:${k.command}`;
               const c = createVerifierCard(k.command, k.attempt);
@@ -500,6 +581,7 @@ function createConversation({
               if (group) group.addStep(c, '自动验证');
               else inner.appendChild(c);
             } else if (k.type === 'verifier_completed') {
+              sawToolOrCheckpoint = true;
               session.events.push(payload);
               const key = `${k.attempt}:${k.command}`;
               let entry = liveVerifiers.get(key);
@@ -518,11 +600,13 @@ function createConversation({
               if (detail === 'concise') ensureProcessGroup().addStep(note, '记住偏好');
               else inner.appendChild(note);
             } else if (k.type === 'checkpoint_created') {
+              sawToolOrCheckpoint = true;
               session.events.push(payload);
               syncCheckpointsHeader();
             } else if (k.type === 'user_message') {
               session.events.push(payload);
             } else if (k.type === 'turn_completed') {
+              flushLiveRender();
               finishProcessGroup();
               session.events.push(payload);
               terminalReceived = true;
@@ -536,13 +620,16 @@ function createConversation({
                 terminalSignal = signal;
               }
             }
-            tl.scrollTop = tl.scrollHeight;
+            if (!isDeltaEvent && isNearBottom()) {
+              tl.scrollTop = tl.scrollHeight;
+            }
           } else if (evName === 'done') {
+            flushLiveRender();
             finishProcessGroup();
             terminalReceived = true;
             if (tl.contains(inner)) {
               terminalCard = renderTurnStatus(inner, terminalCard, payload, terminalSignal?.reason);
-              tl.scrollTop = tl.scrollHeight;
+              if (isNearBottom()) tl.scrollTop = tl.scrollHeight;
             }
           }
         }
@@ -559,6 +646,8 @@ function createConversation({
         tl.scrollTop = tl.scrollHeight;
       }
     } finally {
+      flushLiveRender();
+      if (liveMsg) wireCopyButtons(liveMsg);
       finishProcessGroup();
       if (reader) await reader.cancel().catch(() => {});
       stopActiveTurn = null;
@@ -566,7 +655,12 @@ function createConversation({
       if (traceTerminalReceived && tl.contains(inner) && detail !== runSettings().output_detail) {
         timeline.renderTimeline();
       }
-      loadGitDiff();
+      if (sawToolOrCheckpoint || !$('gitDrawerBackdrop')?.classList?.contains('hidden')) {
+        loadGitDiff();
+      }
+      if (tl.contains(inner) && session.id && !messageQueue.length && typeof window!=='undefined') {
+        window.LiziContinuity?.refresh(session.id);
+      }
       if (messageQueue.length > 0) {
         const nextMsg = messageQueue.shift();
         renderQueue();
@@ -583,6 +677,8 @@ function createConversation({
 
   return {
     autoResize, handleFilesSelected, handlePrimarySubmit, queueMessage, steerActiveRun, abortActiveRun,
+    continueFrom: (lastEventId) => runTurnStream('', { continue_from: lastEventId }),
+    startWorkers: (prompt, tasks) => runTurnStream(prompt, { parallel_tasks:tasks }),
     isStreaming: () => isStreaming,
   };
 }

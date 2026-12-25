@@ -10,6 +10,12 @@ function createTimeline({
     apply_patch: '修改文件',
     search_files: '搜索内容',
     exec_cmd: '运行命令',
+    office_read: '阅读文档', office_search: '查找文档内容', office_create: '新建文档',
+    office_edit: '编辑文档', office_compose: '汇总文档', search_knowledge: '查询项目知识库',
+    extension_catalog: '查看插件', extension_use: '使用插件技能', project_index: '更新代码索引',
+    symbol_search: '搜索符号', symbol_definition: '定位定义', symbol_references: '查找引用',
+    symbol_calls: '分析调用关系', symbol_impact: '评估改动范围', update_task_plan:'更新任务计划',
+    publish_command: '确认写回项目',
     read_artifact: '查看完整输出',
     web_fetch: '读取网页',
     web_search: '联网搜索',
@@ -21,6 +27,7 @@ function createTimeline({
     spawn_subagent: '分派子任务',
     save_memory: '记住偏好',
     recall_memory: '检索记忆',
+    browser_run: '浏览器操作',
   };
 
   function friendlyToolLabel(name) {
@@ -60,6 +67,7 @@ function createTimeline({
   const TURN_STATUS_META = {
     verified: { label: '验证通过', style: 'verified' },
     unverified: { label: '未验证', style: 'neutral' },
+    partial: { label: '有修改未合并', style: 'error' },
     verification_failed: { label: '验证失败', style: 'error' },
     budget_exhausted: { label: '运行预算已用完', style: 'error' },
     aborted: { label: '任务已中断', style: 'neutral' },
@@ -343,7 +351,7 @@ function createTimeline({
 
   function formatApprovalPreview(call) {
     const args = call?.arguments || {};
-    if (call?.name === 'exec_cmd' && typeof args.command === 'string') {
+    if (['exec_cmd','publish_command'].includes(call?.name) && typeof args.command === 'string') {
       return `$ ${args.command}`;
     }
     if (typeof args.path === 'string') {
@@ -362,10 +370,105 @@ function createTimeline({
     }
   }
 
-  function createApprovalCard(requestId, call, interactive = true) {
+  function approvalFileInfo(text, bom, bytes) {
+    if (text === null) return '文件不存在';
+    const crlf = (text.match(/\r\n/g) || []).length;
+    const lf = (text.match(/\n/g) || []).length - crlf;
+    const cr = (text.match(/\r/g) || []).length - crlf;
+    const endings = [crlf ? `${crlf} CRLF` : '', lf ? `${lf} LF` : '', cr ? `${cr} CR` : ''].filter(Boolean);
+    return [
+      Number.isFinite(bytes) ? `${bytes.toLocaleString()} B` : '',
+      bom ? 'UTF-8 BOM' : 'UTF-8',
+      endings.length ? endings.join(' / ') : '无换行符',
+      text.length && !text.endsWith('\n') && !text.endsWith('\r') ? '末尾无换行' : '',
+    ].filter(Boolean).join(' · ');
+  }
+
+  function renderApprovalPatch(preview, call) {
+    const path = preview.path || call?.arguments?.path || '';
+    const source = preview.merge_source || call?.arguments?.merge_source;
+    const file = path ? `<strong class="approval-patch-path">${escapeHtml(cleanPathDisplay(path))}</strong>` : '';
+    const origin = source ? `隔离子代理 ${source} 提交的合并内容` : '当前项目文件';
+    if (preview.error || typeof preview.after !== 'string' || !(preview.before === null || typeof preview.before === 'string')) {
+      return `<div class="approval-patch approval-patch-error">
+        ${file}<p class="approval-patch-source">${escapeHtml(origin)}</p>
+        <strong>无法生成修改预览</strong>
+        <pre>${escapeHtml(preview.error || '缺少文件对比数据')}</pre>
+        <p>该操作无法按当前内容执行，请检查原因。</p>
+      </div>`;
+    }
+    const status = preview.before === null ? '新建文件' : preview.changed ? '修改现有文件' : '内容无变化';
+    const location = preview.resolved_path || call?.arguments?.expected_resolved_path;
+    const resolved = typeof location === 'string' ? cleanPathDisplay(location) : '';
+    const oldInfo = approvalFileInfo(preview.before, preview.before_bom, preview.before_bytes);
+    const newInfo = approvalFileInfo(preview.after, preview.after_bom, preview.after_bytes);
+    const hasDiff = typeof preview.diff === 'string' && preview.diff.length > 0;
+    return `<div class="approval-patch">
+      ${file}
+      <div class="approval-patch-meta"><span class="approval-patch-source">${escapeHtml(origin)}</span><span class="approval-patch-kind">${escapeHtml(status)}</span></div>
+      ${resolved && resolved !== cleanPathDisplay(path) ? `<div class="approval-patch-resolved">实际位置：${escapeHtml(resolved)}</div>` : ''}
+      <div class="approval-patch-format"><span>修改前 · ${escapeHtml(oldInfo)}</span><span>修改后 · ${escapeHtml(newInfo)}</span></div>
+      ${hasDiff ? `<details class="approval-diff" ${preview.diff.length <= 12000 ? 'open' : ''}>
+        <summary>改动对比 <span class="approval-diff-legend"><span class="diff-del">− 删除</span> <span class="diff-add">+ 新增</span></span></summary>
+        <pre tabindex="0">${formatDiffHtml(preview.diff)}</pre>
+      </details>` : `<div class="approval-patch-note">${preview.changed ? '没有文本行差异，文件创建状态或 BOM 发生变化。' : '修改前后文件字节一致。'}</div>`}
+      <details class="approval-full">
+        <summary>展开修改前后完整文件内容</summary>
+        <div class="approval-full-grid">
+          <section><h4>修改前</h4><pre class="approval-before" tabindex="0"></pre></section>
+          <section><h4>修改后</h4><pre class="approval-after" tabindex="0"></pre></section>
+        </div>
+      </details>
+    </div>`;
+  }
+
+  function drawCommandReview(target, changes) {
+    const kindLabels={create:'新建文件',modify:'修改文件',delete:'删除文件',create_directory:'新建目录',remove_directory:'移除目录'};
+    const intro=document.createElement('div');
+    intro.className='approval-patch-meta';
+    intro.textContent='命令已在隔离副本运行。确认后才会写回以下 '+changes.length+' 项改动。普通文件会留存检查点，目录本身不单独回退。';
+    target.append(intro);
+    for(const item of changes) {
+      const details=document.createElement('details'),title=document.createElement('summary');
+      title.textContent=(kindLabels[item.kind]||'变更')+'  '+item.path;
+      if(item.kind==='delete'||item.kind==='remove_directory') title.className='lz-error';
+      details.append(title);
+      if(item.kind.endsWith('_directory')){
+        const p=document.createElement('p');p.className='approval-patch-note';
+        p.textContent=item.kind==='remove_directory'?'仅移除空目录。':'将创建此目录。'; details.append(p);
+      } else {
+        details.open=changes.length<4;
+        if(item.diff) {
+          const diff=document.createElement('pre');diff.tabIndex=0;
+          diff.innerHTML=formatDiffHtml(item.diff);details.append(diff);
+        }
+        const full=document.createElement('details');full.className='approval-full';full.open=!item.diff;
+        const caption=document.createElement('summary');caption.textContent=item.binary?'二进制文件大小与校验值':'展开修改前后完整文件内容';
+        full.append(caption);
+        const pair=document.createElement('div');pair.className='approval-full-grid';
+        for(const [key,label] of [['before','修改前'],['after','修改后']]) {
+          const block=document.createElement('section'),heading=document.createElement('h4'),content=document.createElement('pre');
+          const bytes=item[key+'_bytes'];
+          heading.textContent=label+(bytes==null?'':'  '+bytes+' B'+(item[key+'_bom']?'，UTF-8 BOM':''));
+          content.className='approval-'+key;
+          content.textContent=bytes==null?'（文件不存在）':item.binary?'SHA-256 '+item[key+'_sha256']:(item[key]||'（空文件）');
+          block.append(heading,content);pair.append(block);
+        }
+        full.append(pair);details.append(full);
+      }
+      target.append(details);
+    }
+  }
+
+  function createApprovalCard(requestId, call, interactive = true, preview = null) {
     const card = document.createElement('div');
     card.className = 'approval-card';
     card.dataset.requestId = requestId;
+    const officeReview = ['office_create','office_edit','office_compose'].includes(call?.name);
+    const patchPreview = (officeReview || call?.name === 'apply_patch') && preview && typeof preview === 'object';
+    const validPatchPreview = patchPreview && !preview.error && typeof preview.after === 'string' && (preview.before === null || typeof preview.before === 'string');
+    const commandReview = call?.name === 'publish_command' && Array.isArray(preview?.files);
+    const explicitApproval = commandReview || officeReview || call?.name === 'browser_run' || !!call?.arguments?.merge_source || !!preview?.error;
     card.innerHTML = `
       <div class="approval-head">
         <div class="approval-head-left">
@@ -375,17 +478,50 @@ function createTimeline({
         </div>
         <span class="approval-status">${interactive ? '等待确认' : '已结束'}</span>
       </div>
-      <div class="approval-preview">${escapeHtml(formatApprovalPreview(call))}</div>
+      ${patchPreview ? renderApprovalPatch(preview, call) : `<div class="approval-preview">${escapeHtml(formatApprovalPreview(call))}</div>`}
+      ${commandReview ? '<div class="approval-patch approval-command-changes"></div>' : ''}
+      ${preview?.mode ? '<div class="approval-environment"></div>' : ''}
       ${interactive ? `
         <div class="approval-actions">
-          <button type="button" class="btn-solid" data-decision="allow_once">允许本次</button>
-          <button type="button" class="btn-outline" data-decision="allow_session">本轮放行</button>
+          <button type="button" class="btn-solid" data-decision="allow_once">${commandReview?'确认写回':preview?.error?'退回修正':'允许本次'}</button>
+          ${explicitApproval ? '' : '<button type="button" class="btn-outline" data-decision="allow_session">本轮放行</button>'}
           <button type="button" class="btn-danger-outline" data-decision="deny">拒绝</button>
         </div>
       ` : ''}
     `;
 
+    if (preview?.error) card.dataset.correction = '1';
+    if (commandReview) drawCommandReview(card.querySelector('.approval-command-changes'),preview.files);
+    if (preview?.mode) {
+      const hint=card.querySelector('.approval-environment');
+      if (preview.mode==='trusted_local') {
+        hint.classList.add('trusted');
+        hint.textContent='本机兼容模式。可访问其他目录和网络，改动不会自动留存文件检查点。';
+      } else {
+        hint.textContent='系统隔离'+(preview.shell?'（'+preview.shell+'）':'')+'，禁止联网。'+(call.name==='exec_cmd'?'命令在副本执行，改变文件后需要再次确认才会写回。':'后台命令和扩展不提供逐文件回退。');
+      }
+    }
+    if (validPatchPreview) {
+      if(officeReview){
+        card.querySelector('.approval-full summary').textContent='展开文档修改前后的内容摘要';
+        card.querySelector('.approval-patch-format').textContent='此处为文档结构与内容预览。写入时会重新核对输入文件和目标版本。';
+        card.querySelector('.approval-patch-source').textContent='办公文档';
+      }
+      // Setting textContent preserves the exact CRLF and initial newline; the
+      // source file cannot inject markup or event handlers into the approval.
+      card.querySelector('.approval-before').textContent = preview.before === null ? '（文件不存在）' : preview.before || '（空文件）';
+      card.querySelector('.approval-after').textContent = preview.after || '（空文件）';
+    }
+
     if (interactive) {
+      if (patchPreview || commandReview) {
+        card.querySelectorAll('details').forEach(details=>details.addEventListener('toggle',()=>{
+          if(!details.open || !card.isConnected) return;
+          const actions=card.querySelector('.approval-actions'),timeline=card.closest('.timeline');
+          if(!actions || !timeline || card.clientHeight>timeline.clientHeight)return;
+          actions.scrollIntoView({block:'nearest'});
+        }));
+      }
       card.querySelectorAll('[data-decision]').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const decision = btn.dataset.decision;
@@ -422,7 +558,7 @@ function createTimeline({
     if (decision === 'allow_once') {
       card.classList.add('resolved');
       statusEl.className = 'approval-status ok';
-      statusEl.textContent = '已允许本次';
+      statusEl.textContent = card.dataset.correction ? '已退回修正' : '已允许本次';
     } else if (decision === 'allow_session') {
       card.classList.add('resolved');
       statusEl.className = 'approval-status ok';
@@ -665,8 +801,12 @@ function createTimeline({
           }
           if (wrap.children.length > 0) inner.appendChild(wrap);
         }
+      } else if (typeof window !== 'undefined' && window.LiziWorkbench?.isEvidence(k)) {
+        closeGroup();
+        window.LiziWorkbench.draw(inner,k,session.id);
+        if (k.type === 'turn_resumed') { turnPending = true; terminalSignal = null; }
       } else if (k.type === 'tool_approval_requested') {
-        const c = createApprovalCard(k.request_id, k.call, false);
+        const c = createApprovalCard(k.request_id, k.call, false, k.preview);
         approvalMap.set(k.request_id, c);
         inner.appendChild(c);
       } else if (k.type === 'tool_approval_resolved') {
@@ -683,6 +823,7 @@ function createTimeline({
           inner.appendChild(c);
         }
       } else if (k.type === 'tool_call_completed') {
+        globalThis.LiziWorkbench?.drawPlan?.(inner,session.events,k.result);
         const entry = toolMap.get(k.result.call_id);
         const label = friendlyToolLabel(k.result.tool_name);
         if (entry) {

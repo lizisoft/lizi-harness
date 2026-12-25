@@ -36,6 +36,13 @@ pub(crate) fn redact_config(cfg: &HarnessConfig) -> HarnessConfig {
             p.api_key = mask_api_key(&p.api_key);
         }
     }
+    for server in &mut redacted.mcp_servers {
+        for value in server.env.values_mut() {
+            if !value.is_empty() {
+                *value = API_KEY_MASK_MARKER.repeat(2);
+            }
+        }
+    }
     redacted
 }
 
@@ -53,6 +60,26 @@ pub(crate) fn restore_masked_keys(
             } else {
                 p.api_key.clear();
             }
+        }
+    }
+    for server in &mut incoming.mcp_servers {
+        for (name, value) in &mut server.env {
+            if !is_masked_api_key(value) {
+                continue;
+            }
+            let Some(previous) = existing
+                .mcp_servers
+                .iter()
+                .find(|s| {
+                    s.name == server.name && s.command == server.command && s.args == server.args
+                })
+                .and_then(|s| s.env.get(name))
+            else {
+                return Err(anyhow!(
+                    "扩展启动方式已变化，请先核对并重新设置该扩展的环境变量。"
+                ));
+            };
+            value.clone_from(previous);
         }
     }
     Ok(())
@@ -89,12 +116,17 @@ pub(crate) fn is_loopback_host(host_header: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let host_only = if trimmed.starts_with('[') {
-        trimmed.find(']').map(|end| &trimmed[1..end]).unwrap_or("")
-    } else {
-        trimmed.split(':').next().unwrap_or("")
+    let Ok(host) = trimmed.parse::<axum::http::uri::Authority>() else {
+        return false;
     };
-    matches!(host_only, "127.0.0.1" | "localhost" | "::1")
+    if trimmed.contains('@') || trimmed.ends_with(':') {
+        return false;
+    }
+    let Some(suffix) = trimmed.strip_prefix(host.host()) else {
+        return false;
+    };
+    (suffix.is_empty() || host.port_u16().is_some())
+        && matches!(host.host(), "127.0.0.1" | "localhost" | "[::1]")
 }
 
 pub(crate) fn is_loopback_origin(origin_header: &str) -> bool {
@@ -105,8 +137,7 @@ pub(crate) fn is_loopback_origin(origin_header: &str) -> bool {
     else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    is_loopback_host(authority)
+    is_loopback_host(rest)
 }
 
 /// Localhost defense middleware: blocks DNS Rebinding (`Host`) and cross-site browser requests
@@ -129,7 +160,12 @@ pub(crate) async fn local_origin_guard(req: Request, next: Next) -> Response {
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
     {
-        if !is_loopback_origin(origin) {
+        let same_host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|host| origin.eq_ignore_ascii_case(&format!("http://{host}")));
+        if !is_loopback_origin(origin) || !same_host {
             return api_error(
                 StatusCode::FORBIDDEN,
                 "forbidden cross-origin request to local Studio API",
@@ -148,5 +184,23 @@ pub(crate) async fn local_origin_guard(req: Request, next: Next) -> Response {
             );
         }
     }
-    next.run(req).await
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    response
 }

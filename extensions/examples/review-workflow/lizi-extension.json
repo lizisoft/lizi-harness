@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "id": "review-workflow",
+  "version": "1.0.0",
+  "name": "代码审查",
+  "publisher": "Lizi SDK 示例",
+  "description": "汇总审查任务，明确范围并按证据给出审查结论。",
+  "skills": [
+    {
+      "id": "review-checklist",
+      "name": "审查清单",
+      "description": "根据输入的审查范围和目标，生成项目审查清单。",
+      "parameters": [
+        { "name": "scope", "description": "审查涉及的相对路径或模块" },
+        { "name": "goal", "description": "本次审查目标" }
+      ],
+      "template": "审查范围：{{scope}}\n审查目标：{{goal}}\n1. 查看现有实现与相关调用。\n2. 检查边界、错误恢复与回归风险。\n3. 给出具体证据、严重程度和可复现步骤。\n4. 标明未验证项。",
+      "tool_refs": ["read_file", "search_files", "git_status_diff"]
+    }
+  ],
+  "agent_presets": [
+    {
+      "id": "reviewer",
+      "name": "只读代码审查员",
+      "role": "项目代码审查员",
+      "instructions": "根据用户要求开展代码审查。核对调用、边界、错误恢复和回归风险，并列出具体文件位置与未验证项。必要时使用 review-checklist 技能。",
+      "read_only": true
+    }
+  ]
+}

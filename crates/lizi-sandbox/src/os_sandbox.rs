@@ -1,16 +1,11 @@
-use crate::{strip_sensitive_process_env, ExecOutput, SandboxBackend, SandboxPolicy};
+use crate::review::CommandPublication;
+use crate::{ExecOutput, SandboxBackend, SandboxPolicy};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use std::process::Stdio;
 use std::time::Duration;
-use tokio::process::Command;
 
-/// OS-Native Kernel Sandbox:
-/// - On Windows: creates a Win32 Job Object configured with
-///   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and an active-process cap, assigns the
-///   spawned child process handle to the Job Object, and guarantees atomic termination
-///   of the entire process tree when the handle drops (completion, timeout, or cancel).
-/// - On Unix: executes with `kill_on_drop(true)` and shell `ulimit` CPU/memory guards.
+/// OS-native process isolation. Failure to establish the security boundary
+/// always fails the command without starting it on the unrestricted host.
 #[derive(Debug, Clone)]
 pub struct OsNativeSandbox {
     policy: SandboxPolicy,
@@ -19,6 +14,52 @@ pub struct OsNativeSandbox {
 impl OsNativeSandbox {
     pub fn new(policy: SandboxPolicy) -> Self {
         Self { policy }
+    }
+
+    async fn execute(
+        &self,
+        command: &str,
+        timeout_secs: Option<u64>,
+        publication: CommandPublication,
+    ) -> Result<ExecOutput> {
+        self.policy.validate_command(command)?;
+        let timeout = Duration::from_secs(timeout_secs.unwrap_or(self.policy.default_timeout_secs));
+        let cancel = match &publication {
+            CommandPublication::Reviewed(review) => Cancellation(review.cancelled.clone()),
+            _ => Cancellation::default(),
+        };
+        let token = cancel.0.clone();
+        #[cfg(windows)]
+        {
+            let workspace = self.policy.workspace_root.clone();
+            let command = command.to_owned();
+            tokio::task::spawn_blocking(move || {
+                crate::windows_native::capture_shell(
+                    &workspace,
+                    &command,
+                    timeout,
+                    &token,
+                    publication,
+                )
+            })
+            .await
+            .context("isolated Windows command worker failed")?
+        }
+        #[cfg(unix)]
+        {
+            crate::unix_native::capture_shell(
+                &self.policy.workspace_root,
+                command,
+                timeout,
+                token,
+                publication,
+            )
+            .await
+        }
+        #[cfg(not(any(windows, unix)))]
+        Err(anyhow!(
+            "strict process isolation is unavailable on this operating system"
+        ))
     }
 }
 
@@ -71,7 +112,10 @@ impl WindowsJobGuard {
             unsafe {
                 CloseHandle(handle);
             }
-            return Err(anyhow!("failed to configure Win32 Job Object limits: {}", err));
+            return Err(anyhow!(
+                "failed to configure Win32 Job Object limits: {}",
+                err
+            ));
         }
 
         Ok(Self { handle })
@@ -81,9 +125,43 @@ impl WindowsJobGuard {
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
 
         if unsafe { TerminateJobObject(self.handle, exit_code) } == 0 {
-            return Err(std::io::Error::last_os_error()).context("could not terminate Windows Job Object");
+            return Err(std::io::Error::last_os_error())
+                .context("could not terminate Windows Job Object");
         }
         Ok(())
+    }
+
+    pub(crate) fn terminate_and_wait(&self) -> Result<()> {
+        use std::mem::size_of;
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicAccountingInformation, QueryInformationJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+        self.terminate(1)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectBasicAccountingInformation,
+                    (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("cannot verify Windows process-tree exit");
+            }
+            if info.ActiveProcesses == 0 {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(anyhow!("isolated Windows process tree did not exit"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub(crate) fn assign_raw_handle(&self, raw_handle: *mut std::ffi::c_void) -> Result<()> {
@@ -123,101 +201,32 @@ impl SandboxBackend for OsNativeSandbox {
     }
 
     async fn exec(&self, command: &str, timeout_secs: Option<u64>) -> Result<ExecOutput> {
-        self.policy.validate_command(command)?;
-        let timeout_s = timeout_secs.unwrap_or(self.policy.default_timeout_secs);
-        let timeout = Duration::from_secs(timeout_s);
+        self.execute(command, timeout_secs, CommandPublication::Legacy)
+            .await
+    }
 
-        #[cfg(windows)]
-        {
-            let job = WindowsJobGuard::create(64)?;
+    async fn exec_reviewed(
+        &self,
+        command: &str,
+        timeout_secs: Option<u64>,
+        review: crate::ExecReview,
+    ) -> Result<ExecOutput> {
+        self.execute(command, timeout_secs, CommandPublication::Reviewed(review))
+            .await
+    }
 
-            let mut proc = Command::new("powershell");
-            proc.args(["-NoProfile", "-NonInteractive", "-Command", command])
-                .current_dir(&self.policy.workspace_root)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
+    async fn exec_check(&self, command: &str, timeout_secs: Option<u64>) -> Result<ExecOutput> {
+        self.execute(command, timeout_secs, CommandPublication::Discard)
+            .await
+    }
+}
 
-            strip_sensitive_process_env(proc.as_std_mut());
-            let mut child = proc
-                .spawn()
-                .with_context(|| format!("failed to spawn command in Win32 job: {}", command))?;
+#[derive(Default)]
+pub(crate) struct Cancellation(pub std::sync::Arc<std::sync::atomic::AtomicBool>);
 
-            if let Some(raw_handle) = child.raw_handle() {
-                if let Err(err) = job.assign_raw_handle(raw_handle) {
-                    // If the process already exited instantaneously before assignment,
-                    // allow wait_with_output to collect its result; otherwise fail safely.
-                    let already_exited = child.try_wait().ok().flatten().is_some();
-                    if !already_exited {
-                        let _ = child.kill().await;
-                        return Err(err);
-                    }
-                }
-            }
-
-            let outcome = tokio::time::timeout(timeout, child.wait_with_output()).await;
-            // Explicitly drop the job guard to atomically terminate any remaining descendants.
-            drop(job);
-
-            match outcome {
-                Ok(Ok(output)) => Ok(ExecOutput {
-                    exit_code: output.status.code().unwrap_or(-1),
-                    stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-                    stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-                    timed_out: false,
-                }),
-                Ok(Err(e)) => Err(anyhow!("command execution error: {}", e)),
-                Err(_) => Ok(ExecOutput {
-                    exit_code: -1,
-                    stdout: String::new(),
-                    stderr: format!(
-                        "command timed out after {}s and process tree was terminated by Win32 Job Object",
-                        timeout.as_secs()
-                    ),
-                    timed_out: true,
-                }),
-            }
-        }
-
-        #[cfg(not(windows))]
-        {
-            let cpu_limit = timeout_s.saturating_add(5).max(10);
-            let guarded_cmd = format!(
-                "(ulimit -t {} 2>/dev/null || true); (ulimit -v 2097152 2>/dev/null || true); {}",
-                cpu_limit, command
-            );
-
-            let mut proc = Command::new("sh");
-            proc.args(["-c", &guarded_cmd])
-                .current_dir(&self.policy.workspace_root)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-
-            strip_sensitive_process_env(proc.as_std_mut());
-            let child = proc
-                .spawn()
-                .with_context(|| format!("failed to spawn command: {}", command))?;
-
-            match tokio::time::timeout(timeout, child.wait_with_output()).await {
-                Ok(Ok(output)) => Ok(ExecOutput {
-                    exit_code: output.status.code().unwrap_or(-1),
-                    stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-                    stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-                    timed_out: false,
-                }),
-                Ok(Err(e)) => Err(anyhow!("command execution error: {}", e)),
-                Err(_) => Ok(ExecOutput {
-                    exit_code: -1,
-                    stdout: String::new(),
-                    stderr: format!(
-                        "command timed out after {}s and was terminated",
-                        timeout.as_secs()
-                    ),
-                    timed_out: true,
-                }),
-            }
-        }
+impl Drop for Cancellation {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -228,12 +237,18 @@ mod tests {
 
     #[tokio::test]
     async fn os_native_sandbox_executes_and_captures_stdout() {
-        let policy = SandboxPolicy::default_for_workspace(env::temp_dir()).unwrap();
+        let workspace = env::temp_dir().join(lizi_protocol::new_id("strict-fixture"));
+        std::fs::create_dir(&workspace).unwrap();
+        let policy = SandboxPolicy::default_for_workspace(&workspace).unwrap();
         let sandbox = OsNativeSandbox::new(policy);
 
-        let out = sandbox.exec("echo lizi-os-sandbox-ok", Some(15)).await.unwrap();
+        let out = sandbox
+            .exec("echo lizi-os-sandbox-ok", Some(15))
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&workspace).unwrap();
         assert!(!out.timed_out);
-        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.exit_code, 0, "{out:?}");
         assert!(
             out.stdout.contains("lizi-os-sandbox-ok"),
             "unexpected stdout: {:?}",

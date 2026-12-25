@@ -1,17 +1,17 @@
 use super::{truncate_chars, verifier, LiziRuntime, ToolCall, ToolResult};
 use anyhow::{bail, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Default)]
 pub(super) struct RepairProgress {
-    failed: Option<Failure>,
+    failures: HashMap<String, Failure>,
     changed_paths: BTreeSet<String>,
 }
 
 struct Failure {
-    kind: String,
     version: u64,
     log: String,
+    count: usize,
 }
 
 fn operation(call: &ToolCall, result: &ToolResult) -> Option<(String, String)> {
@@ -61,7 +61,12 @@ fn operation(call: &ToolCall, result: &ToolResult) -> Option<(String, String)> {
 impl RepairProgress {
     /// Compare two failed attempts at the same operation. Read-only diagnosis
     /// in between is fine. A successful edit or an unrelated revision resets it.
-    pub async fn record(&mut self, rt: &mut LiziRuntime, call: &ToolCall, result: ToolResult) -> Result<()> {
+    pub async fn record(
+        &mut self,
+        rt: &mut LiziRuntime,
+        call: &ToolCall,
+        result: ToolResult,
+    ) -> Result<()> {
         let info = operation(call, &result);
         let success = result.ok;
         let log = if info.is_some() && !success {
@@ -76,35 +81,53 @@ impl RepairProgress {
         if let Some(path) = call.arguments["path"].as_str().filter(|_| success) {
             self.changed_paths.insert(path.to_owned());
         }
-        if self.failed.is_none() && success {
+        if self.failures.is_empty() && success {
             return Ok(());
         }
-        let version = verifier::stamp(rt.sandbox.policy().workspace_root.clone()).await?;
+        let version = verifier::stamp(rt).await?;
+        self.failures
+            .retain(|_, failure| failure.version == version);
         if success {
-            if self.failed.as_ref().is_some_and(|prev| prev.version != version) {
-                self.failed = None;
-            }
+            self.failures.remove(&kind);
             return Ok(());
         }
-        if let Some(previous) = &self.failed {
-            if previous.kind == kind && previous.version == version {
-                let prior = if self.changed_paths.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " 本轮此前修改的文件为 {}。",
-                        self.changed_paths
-                            .iter()
-                            .take(12)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join("、")
-                    )
-                };
-                bail!("连续两次同类修复失败，已停止重复尝试。\n复现步骤：{repeat}\n首次失败：{}\n最近失败：{log}\n工作区差异：两次失败之间未检测到文件变化。{prior}\n请检查目标或调整修复方案后继续。", previous.log);
-            }
+        if !rt.autonomy.adaptive() && !self.failures.contains_key(&kind) {
+            self.failures.clear();
         }
-        self.failed = Some(Failure { kind, version, log });
+        let previous = self.failures.entry(kind).or_insert_with(|| Failure {
+            version,
+            log: log.clone(),
+            count: 0,
+        });
+        previous.count += 1;
+        let max_failures = rt.autonomy.repeated_failures();
+        if previous.count >= max_failures {
+            let prior = if self.changed_paths.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " 本轮此前修改的文件为 {}。",
+                    self.changed_paths
+                        .iter()
+                        .take(12)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("、")
+                )
+            };
+            let count = if max_failures == 2 {
+                "两次".to_string()
+            } else {
+                format!("{max_failures} 次")
+            };
+            bail!("连续{count}同类修复失败，已停止重复尝试。\n复现步骤：{repeat}\n首次失败：{}\n最近失败：{log}\n工作区差异：失败期间未检测到文件变化。{prior}\n请检查目标或调整修复方案后继续。", previous.log);
+        }
+        if previous.count >= 2 {
+            rt.context.set_runtime_guidance(Some(format!(
+                "同一工作区版本上的修复已失败 {} 次（调用 {}）。{} 请选择有新证据的调整方案，避免原样重复。",
+                previous.count, call.id, repeat
+            )));
+        }
         Ok(())
     }
 }

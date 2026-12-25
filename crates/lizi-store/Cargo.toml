@@ -10,3 +10,5 @@ chrono.workspace = true
 lizi-protocol = { path = "../lizi-protocol" }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
+reqwest.workspace = true

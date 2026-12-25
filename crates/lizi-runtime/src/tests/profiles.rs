@@ -30,9 +30,18 @@ fn plan_exposes_only_read_only_tools_and_delegation() {
     assert!(auto.iter().any(|name| name == "save_memory"));
     let plan = names(ExecutionMode::Plan);
     assert!(plan.iter().all(|name| {
-        is_read_only_tool(name) || matches!(name.as_str(), "recall_memory" | "spawn_subagent")
+        is_read_only_tool(name)
+            || matches!(
+                name.as_str(),
+                "recall_memory" | "spawn_subagent" | "update_task_plan"
+            )
     }));
-    for name in ["read_file", "search_files", "recall_memory", "spawn_subagent"] {
+    for name in [
+        "read_file",
+        "search_files",
+        "recall_memory",
+        "spawn_subagent",
+    ] {
         assert!(plan.iter().any(|tool| tool == name));
     }
     fs::remove_dir_all(path).unwrap();
@@ -143,7 +152,7 @@ async fn independent_writer_leases_exclude_each_other_but_not_plan() {
 #[tokio::test]
 async fn two_failures_only_stop_without_progress() {
     let path = env::temp_dir().join(new_id("lizi_repair"));
-    let mut rt = fixture(&path);
+    let mut rt = fixture(&path).with_autonomy(AutonomyConfig::basic());
     let mut progress = progress::RepairProgress::default();
     let call = ToolCall {
         id: "p1".into(),
@@ -160,17 +169,65 @@ async fn two_failures_only_stop_without_progress() {
         artifact_id: None,
         duration_ms: 1,
     };
-    progress.record(&mut rt, &call, failure.clone()).await.unwrap();
+    progress
+        .record(&mut rt, &call, failure.clone())
+        .await
+        .unwrap();
     fs::write(path.join("a.txt"), "new input").unwrap();
-    progress.record(&mut rt, &call, failure.clone()).await.unwrap();
+    progress
+        .record(&mut rt, &call, failure.clone())
+        .await
+        .unwrap();
     let message = progress
         .record(&mut rt, &call, failure)
         .await
         .unwrap_err()
         .to_string();
     assert!(
-        message.contains("复现") && message.contains("差异") && message.contains("target text not found")
+        message.contains("复现")
+            && message.contains("差异")
+            && message.contains("target text not found")
     );
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn adaptive_repair_gives_new_approaches_a_chance_before_repeated_failure_guard() {
+    let path = env::temp_dir().join(new_id("lizi_adaptive_repair"));
+    let mut rt = fixture(&path).with_autonomy(AutonomyConfig {
+        max_repeated_failures: 4,
+        ..Default::default()
+    });
+    let mut progress = progress::RepairProgress::default();
+    let call = ToolCall {
+        id: "patch".into(),
+        name: "apply_patch".into(),
+        arguments: json!({"path":"a.txt"}),
+    };
+    let failure = ToolResult {
+        call_id: "patch".into(),
+        tool_name: "apply_patch".into(),
+        ok: false,
+        content: "target text not found".into(),
+        truncated: false,
+        total_bytes: 21,
+        artifact_id: None,
+        duration_ms: 0,
+    };
+    for _ in 0..3 {
+        progress
+            .record(&mut rt, &call, failure.clone())
+            .await
+            .unwrap();
+    }
+    assert!(rt
+        .context
+        .compile(&[])
+        .messages
+        .iter()
+        .any(|m| m.content.contains("修复已失败 3 次")));
+    let error = progress.record(&mut rt, &call, failure).await.unwrap_err();
+    assert!(error.to_string().contains("4 次同类修复失败"));
     fs::remove_dir_all(path).unwrap();
 }
 

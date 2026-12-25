@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Lizi Declarative Extension SDK 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "id", "version", "name", "publisher", "description"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "id": { "$ref": "#/$defs/id" },
+    "version": { "type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 240 },
+    "publisher": { "type": "string", "minLength": 1, "maxLength": 240 },
+    "description": { "type": "string", "minLength": 1, "maxLength": 3000 },
+    "skills": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/skill" } },
+    "agent_presets": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/preset" } }
+  },
+  "anyOf": [
+    { "required": ["skills"], "properties": { "skills": { "minItems": 1 } } },
+    { "required": ["agent_presets"], "properties": { "agent_presets": { "minItems": 1 } } }
+  ],
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+    "parameter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "description"],
+      "properties": {
+        "name": { "$ref": "#/$defs/id" },
+        "description": { "type": "string", "minLength": 1, "maxLength": 600 }
+      }
+    },
+    "skill": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "description", "template"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 3000 },
+        "parameters": { "type": "array", "maxItems": 12, "items": { "$ref": "#/$defs/parameter" } },
+        "template": { "type": "string", "minLength": 1, "maxLength": 12000 },
+        "tool_refs": {
+          "type": "array", "maxItems": 24, "uniqueItems": true,
+          "items": {
+            "anyOf": [
+              { "enum": ["read_file", "read_artifact", "search_files", "apply_patch", "exec_cmd", "web_search", "web_fetch", "bg_exec", "bg_input", "bg_logs", "bg_stop", "git_status_diff", "browser_run", "spawn_subagent", "recall_memory", "save_memory"] },
+              { "type": "string", "maxLength": 160, "pattern": "^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_-]+$" }
+            ]
+          }
+        }
+      }
+    },
+    "preset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "role", "instructions", "read_only"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "role": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "instructions": { "type": "string", "minLength": 1, "maxLength": 12000 },
+        "read_only": { "type": "boolean" }
+      }
+    }
+  }
+}

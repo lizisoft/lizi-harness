@@ -43,15 +43,23 @@ impl WorkspaceSearchPolicy {
                 check_control_alias(dir, resolved, searching)?;
             }
         }
+        let private = self
+            .private
+            .get_or_init(|| {
+                PrivatePaths::discover(&self.physical_root).map_err(|err| err.to_string())
+            })
+            .as_ref()
+            .map_err(|err| anyhow!("{err}"))?;
+        if private
+            .aliases
+            .iter()
+            .any(|alias| resolved.starts_with(alias))
+        {
+            return Err(private_path());
+        }
         if has_multiple_links(resolved)? {
-            let private = self
-                .private
-                .get_or_init(|| {
-                    PrivatePaths::discover(&self.physical_root).map_err(|err| err.to_string())
-                })
-                .as_ref()
-                .map_err(|err| anyhow!("{err}"))?;
-            let identity = Handle::from_path(resolved).context("cannot verify workspace file identity")?;
+            let identity =
+                Handle::from_path(resolved).context("cannot verify workspace file identity")?;
             if private.files.contains(&identity) {
                 return Err(private_path());
             }
@@ -64,18 +72,32 @@ impl SandboxPolicy {
     /// Resolve a workspace file, including its existing ancestors, before checking
     /// confinement and the private configuration path.
     pub fn resolve_workspace_path(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
+        self.resolve_workspace_path_with_control_reads(path.as_ref(), false)
+    }
+
+    /// Allow reading explicitly exposed workspace skills and user uploads.
+    /// All other private control paths remain blocked, including aliases.
+    pub fn resolve_workspace_read_path(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
+        self.resolve_workspace_path_with_control_reads(path.as_ref(), true)
+    }
+
+    fn resolve_workspace_path_with_control_reads(
+        &self,
+        path: &Path,
+        read_control: bool,
+    ) -> Result<PathBuf> {
         let root = normalize_lexical(&self.workspace_root);
-        let path = workspace_candidate(&root, path.as_ref(), false)?;
+        let path = workspace_candidate(&root, path, !read_control)?;
         let Some(physical_root) = physical_root(&root)? else {
             return Ok(path);
         };
-        let resolved = resolve_confined(&physical_root, &path, false)?;
+        let resolved = resolve_confined(&physical_root, &path, !read_control)?;
         WorkspaceSearchPolicy {
             root,
             physical_root,
             private: OnceLock::new(),
         }
-        .check_alias(&resolved, false)?;
+        .check_alias(&resolved, !read_control)?;
         Ok(resolved)
     }
 
@@ -139,7 +161,10 @@ fn command_words(command: &str) -> Vec<String> {
             Some(_) => word.push(ch),
             None if matches!(ch, '\'' | '"') => quote = Some(ch),
             None if ch.is_whitespace()
-                || matches!(ch, ';' | '&' | '|' | '<' | '>' | '=' | '(' | ')' | '{' | '}' | ',') =>
+                || matches!(
+                    ch,
+                    ';' | '&' | '|' | '<' | '>' | '=' | '(' | ')' | '{' | '}' | ','
+                ) =>
             {
                 if !word.is_empty() {
                     words.push(std::mem::take(&mut word));
@@ -169,10 +194,13 @@ fn workspace_candidate(root: &Path, path: &Path, searching: bool) -> Result<Path
     }
     deny_private_components(&normalized, searching)?;
     #[cfg(windows)]
-    if normalized.components().any(|component| matches!(component,
-        Component::Normal(name) if name.as_encoded_bytes().contains(&b':')))
-    {
-        return Err(anyhow!("sandbox violation: alternate data stream paths are unavailable"));
+    if normalized.components().any(|component| {
+        matches!(component,
+        Component::Normal(name) if name.as_encoded_bytes().contains(&b':'))
+    }) {
+        return Err(anyhow!(
+            "sandbox violation: alternate data stream paths are unavailable"
+        ));
     }
     Ok(normalized)
 }
@@ -190,6 +218,7 @@ fn resolve_confined(root: &Path, path: &Path, searching: bool) -> Result<PathBuf
 #[derive(Default)]
 struct PrivatePaths {
     files: HashSet<Handle>,
+    aliases: Vec<PathBuf>,
 }
 
 impl PrivatePaths {
@@ -200,7 +229,9 @@ impl PrivatePaths {
             let entries = match fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) if error.kind() == ErrorKind::PermissionDenied && dir != root => continue,
+                Err(error) if error.kind() == ErrorKind::PermissionDenied && dir != root => {
+                    continue
+                }
                 Err(error) => return Err(error).context("cannot inspect workspace directories"),
             };
             for entry in entries {
@@ -226,15 +257,35 @@ impl PrivatePaths {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error).context("cannot resolve private workspace directory"),
         };
-        for entry in fs::read_dir(&dir).context("cannot inspect private workspace directory")? {
-            let entry = entry.context("cannot inspect private workspace entry")?;
-            if matches_name(&entry.file_name(), "config.json") && entry.path().is_file() {
-                match Handle::from_path(entry.path()) {
-                    Ok(identity) => {
-                        self.files.insert(identity);
+        let mut pending = vec![dir.clone()];
+        while let Some(current) = pending.pop() {
+            for entry in
+                fs::read_dir(current).context("cannot inspect private workspace directory")?
+            {
+                let entry = entry.context("cannot inspect private workspace entry")?;
+                let path = entry.path();
+                let suffix = path.strip_prefix(&dir).expect("entry in control directory");
+                let private =
+                    deny_private_components(&Path::new(".lizi").join(suffix), false).is_err();
+                let kind = entry.file_type()?;
+                let link = is_directory_link(&entry)?;
+                if private && link {
+                    if let Ok(target) = path.canonicalize() {
+                        self.aliases.push(target);
                     }
-                    Err(error) if error.kind() == ErrorKind::NotFound => {}
-                    Err(error) => return Err(error).context("cannot verify private file identity"),
+                }
+                if kind.is_dir() && !link {
+                    pending.push(path);
+                } else if private && path.is_file() && has_multiple_links(&path)? {
+                    match Handle::from_path(path) {
+                        Ok(identity) => {
+                            self.files.insert(identity);
+                        }
+                        Err(error) if error.kind() == ErrorKind::NotFound => {}
+                        Err(error) => {
+                            return Err(error).context("cannot verify private file identity")
+                        }
+                    }
                 }
             }
         }
@@ -248,14 +299,22 @@ fn check_control_alias(dir: &Path, path: &Path, searching: bool) -> Result<()> {
         return Ok(());
     };
     if let Ok(suffix) = path.strip_prefix(&control) {
-        if searching || suffix.components().next().is_some_and(|component| {
-            matches!(component, Component::Normal(name) if matches_name(name, "config.json"))
-        }) {
+        if deny_private_components(&Path::new(".lizi").join(suffix), searching).is_err() {
             return Err(private_path());
         }
     }
-    if control.join("config.json").canonicalize().is_ok_and(|config| config == path) {
-        return Err(private_path());
+    // The control directory itself or a private file inside it may be a link.
+    // Comparing canonical targets prevents direct aliases to those files.
+    for entry in fs::read_dir(&control).into_iter().flatten() {
+        let entry = entry?;
+        if deny_private_components(&Path::new(".lizi").join(entry.file_name()), false).is_err()
+            && entry
+                .path()
+                .canonicalize()
+                .is_ok_and(|control_path| path.starts_with(control_path))
+        {
+            return Err(private_path());
+        }
     }
     Ok(())
 }
@@ -273,7 +332,7 @@ fn is_directory_link(entry: &fs::DirEntry) -> std::io::Result<bool> {
     Ok(entry.file_type()?.is_symlink())
 }
 
-fn has_multiple_links(path: &Path) -> Result<bool> {
+pub fn has_multiple_links(path: &Path) -> Result<bool> {
     let metadata = match path.metadata() {
         Ok(metadata) if metadata.is_file() => metadata,
         Ok(_) => return Ok(false),
@@ -289,15 +348,20 @@ fn has_multiple_links(path: &Path) -> Result<bool> {
     {
         use std::mem::MaybeUninit;
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
 
         let _ = metadata;
-        let file = fs::OpenOptions::new().access_mode(0).open(path)
+        let file = fs::OpenOptions::new()
+            .access_mode(0)
+            .open(path)
             .context("cannot inspect workspace file link count")?;
         let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
         // The handle remains open through the call and success initializes info.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-            return Err(std::io::Error::last_os_error()).context("cannot inspect workspace file link count");
+            return Err(std::io::Error::last_os_error())
+                .context("cannot inspect workspace file link count");
         }
         Ok(unsafe { info.assume_init() }.nNumberOfLinks > 1)
     }
@@ -309,7 +373,10 @@ fn has_multiple_links(path: &Path) -> Result<bool> {
 }
 
 fn workspace_escape(path: &Path) -> anyhow::Error {
-    anyhow!("sandbox violation: path '{}' escapes workspace root", path.display())
+    anyhow!(
+        "sandbox violation: path '{}' escapes workspace root",
+        path.display()
+    )
 }
 
 fn private_path() -> anyhow::Error {
@@ -317,14 +384,31 @@ fn private_path() -> anyhow::Error {
 }
 
 pub(super) fn deny_private_components(path: &Path, searching: bool) -> Result<()> {
-    let mut parent_is_control = false;
-    for component in path.components() {
-        let Component::Normal(name) = component else { continue };
-        let is_control = matches_name(name, ".lizi");
-        if (searching && is_control) || (parent_is_control && matches_name(name, "config.json")) {
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        if name
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with(".lizi-native-recovery-")
+            || name
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with(".lizi-native-publish-")
+        {
             return Err(private_path());
         }
-        parent_is_control = is_control;
+        if matches_name(name, ".lizi") {
+            let explicitly_exposed = components.peek().is_some_and(|component| {
+                matches!(component, Component::Normal(name) if
+                    ["skills", "uploads", "scratch"].iter().any(|allowed| matches_name(name, allowed)))
+            });
+            if searching || !explicitly_exposed {
+                return Err(private_path());
+            }
+        }
     }
     Ok(())
 }
@@ -333,7 +417,11 @@ fn matches_name(name: &OsStr, expected: &str) -> bool {
     name.to_str().is_some_and(|name| {
         // Win32 ignores final dots and spaces in unprefixed paths and accepts alternate
         // stream names after a colon. Treat these spellings as private on all platforms.
-        let base = name.split(':').next().unwrap_or(name).trim_end_matches(['.', ' ']);
+        let base = name
+            .split(':')
+            .next()
+            .unwrap_or(name)
+            .trim_end_matches(['.', ' ']);
         base.eq_ignore_ascii_case(expected)
     })
 }
@@ -344,7 +432,11 @@ fn resolve_existing_ancestor(path: &Path) -> std::io::Result<PathBuf> {
         match fs::canonicalize(probe) {
             Ok(real) => {
                 let suffix = path.strip_prefix(probe).expect("probe is an ancestor");
-                return Ok(if suffix.as_os_str().is_empty() { real } else { real.join(suffix) });
+                return Ok(if suffix.as_os_str().is_empty() {
+                    real
+                } else {
+                    real.join(suffix)
+                });
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 if fs::symlink_metadata(probe).is_ok() {
@@ -401,21 +493,28 @@ mod tests {
         {
             let mut command = std::process::Command::new("cmd.exe");
             crate::strip_sensitive_process_env(&mut command);
-            let result = command.current_dir(&root)
+            let result = command
+                .current_dir(&root)
                 .args(["/D", "/C", "mklink", "/J", "alias", ".lizi"])
-                .output().unwrap();
-            assert!(result.status.success(), "could not prepare the synthetic junction");
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "could not prepare the synthetic junction"
+            );
         }
 
         let policy = SandboxPolicy::default_for_workspace(&root).unwrap();
         let search = policy.workspace_search_policy().unwrap();
         assert!(search.resolve_path(Path::new("independent.txt")).is_ok());
-        assert!(search.private.get().is_none());
+        assert!(search.private.get().is_some());
         assert!(search.resolve_path(Path::new("public-copy.txt")).is_ok());
         assert!(search.private.get().is_some());
         assert!(search.resolve_path(Path::new("nested alias.json")).is_err());
         assert!(policy.resolve_workspace_path("public.txt").is_ok());
-        assert!(policy.resolve_workspace_path(".lizi/private-note.txt").is_ok());
+        assert!(policy
+            .resolve_workspace_path(".lizi/private-note.txt")
+            .is_err());
         for path in [
             ".lizi/config.json",
             ".LIZI/config.json",
@@ -437,17 +536,27 @@ mod tests {
             assert!(policy.validate_command(command).is_err(), "{command}");
         }
         assert!(policy.validate_command("cat public-copy.txt").is_ok());
-        assert!(policy.validate_command(&format!("git diff -- . '{PRIVATE_GIT_PATHSPEC}'")).is_ok());
+        assert!(policy
+            .validate_command(&format!("git diff -- . '{PRIVATE_GIT_PATHSPEC}'"))
+            .is_ok());
 
         #[cfg(any(unix, windows))]
         {
             assert!(policy.resolve_workspace_path("alias/config.json").is_err());
-            assert!(policy.resolve_workspace_search_path(&policy.workspace_root.join("alias")).is_err());
-            assert!(policy.resolve_workspace_search_path(&policy.workspace_root.join("alias/private-note.txt")).is_err());
+            assert!(policy
+                .resolve_workspace_search_path(&policy.workspace_root.join("alias"))
+                .is_err());
+            assert!(policy
+                .resolve_workspace_search_path(
+                    &policy.workspace_root.join("alias/private-note.txt")
+                )
+                .is_err());
         }
 
         let control_workspace = SandboxPolicy::default_for_workspace(&private).unwrap();
-        assert!(control_workspace.resolve_workspace_path("config.json").is_err());
+        assert!(control_workspace
+            .resolve_workspace_path("config.json")
+            .is_err());
         let _ = fs::remove_dir_all(root);
     }
 }

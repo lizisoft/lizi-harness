@@ -1,8 +1,19 @@
-<h1 align="center">🌰 Lizi Harness</h1>
+<h1 align="center">🌰 Lizi Harness 2.0</h1>
 
 <p align="center"><strong>Ask a question, edit a file, and review the change in one window.</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
-<p align="center"><a href="https://github.com/lizisoft/lizi-harness/releases/latest/download/Lizi-Harness-Windows-x64.zip"><strong>Download for Windows x64</strong></a> · <a href="https://github.com/lizisoft/lizi-harness/releases">All releases</a> · <a href="LICENSE">MIT license</a></p>
+<p align="center"><a href="https://github.com/lizisoft/lizi-harness/releases">Published versions</a> · <a href="LICENSE">MIT license</a></p>
+
+This branch contains **2.0.0**. Check the version on the Releases page before downloading. If the matching binary is unavailable, follow the build instructions below. Earlier screenshots show the 1.1 offline example.
+
+## What changed in 2.0
+
+- **Model policy** (模型策略) lets you use native Responses, compatible Chat Completions and Anthropic Messages, inspect provider metadata and set per-model overrides. Optional routing stays within the configured provider. Adaptive execution lets the model plan and delegate when helpful. Step limits and estimated spending limits still apply.
+- **Project tools** (项目工具) include isolated parallel edits and browser checks for local HTML or approved loopback previews. **Engineering** (工程分析) shows syntax-based definitions, references, calls and possible impact. The [VS Code extension](editors/vscode/README.md) uses the editor's language services.
+- **Office documents** (办公文档) supports local DOCX, XLSX and PPTX creation, review, copy editing and aggregation. Text extraction from PDFs is limited. Office writes require separate confirmation. Spreadsheet formulas are stored without evaluation.
+- **Knowledge** (知识库) supports explicit per-document access, source citations, local search, optional local embeddings and reviewed skill revisions. **Extensions** (插件与角色) accepts versioned manifests and project role presets. Existing MCP controls remain available.
+- **Remote tasks** (远程任务) uses an optional self-hosted relay for approved, read-only jobs and messages. Free-form instructions require local review. Remote access starts disabled. **Paired evaluations** (对照评测) displays imported Basic and Adaptive results. Local scripted cases test harness behavior. They cannot establish the quality of a live model.
+- The portable ZIP includes the core desktop app. The optional evaluation and relay scripts use Python 3.10 or later. See [the 2.0 guide](README.md) for detailed module references.
 
 ![Lizi Studio showing an approved edit and the file snapshot menu in the top right](docs/screenshots/review.png)
 
@@ -24,7 +35,7 @@ In the screenshot, we asked Lizi to change an order’s status while keeping the
 
 The current interface is in Chinese. The labels below match the buttons you’ll see.
 
-1. **[Download the ZIP](https://github.com/lizisoft/lizi-harness/releases/latest/download/Lizi-Harness-Windows-x64.zip)** and extract the entire archive to a folder you can write to. Open `dist` and double-click **`lizi-studio.exe`**. Lizi opens in your browser.
+1. **[Download the ZIP](https://github.com/lizisoft/lizi-harness/releases)** and extract the entire archive to a folder you can write to. Open `dist` and double-click **`lizi-studio.exe`**. Lizi opens in your browser.
 2. **Pick a way to start.** Choose 先离线体验一下 (Try offline) for a guided example. For your own questions, pick a provider, paste the API key you got from that provider, and click 测试并开始 (Test and start). For Ollama, start the local service with a model installed first.
 3. **Ask a question.** For example, paste meeting notes and ask “Group the tasks by owner. Mark missing deadlines as unconfirmed.” You can chat without opening a project.
 
@@ -60,7 +71,7 @@ Reopen the file in Notepad. The second line should now read `STATUS=FIXED`. If G
 
 ![Only the status line changed. The order number and product stayed the same.](docs/screenshots/diff.png)
 
-To undo the edit, wait for the task to finish and choose **文件快照 (File snapshots) → 回滚 (Restore)**. Reopen the file to see `BROKEN` again. A snapshot covers that file edit. It can’t undo arbitrary commands, and Lizi won’t overwrite a file that has changed since the edit.
+To undo the edit, wait for the task to finish and choose **历史恢复 (History) → 恢复历史版本 / 回合 (Restore) → 确认恢复 (Confirm)**. Reopen the file to see `BROKEN` again. A snapshot covers that file edit. It can’t undo arbitrary commands, and Lizi won’t overwrite a file that has changed since the edit.
 
 ## How it works
 
@@ -93,6 +104,6 @@ Run `.\dist\lizi.exe ui` from the extracted folder. Lizi starts on port 7860 by 
 
 The CLI uses the current directory by default. Use `--workspace` to choose another folder and `run --help` to see options.
 
-To build from source on Windows, install Rust and Node.js, quit Lizi, and run `.\scripts\build-release.ps1` from the repository root. It checks, tests, and builds the app. See the [nine Rust modules and their roles](LIZI.md) (in Chinese).
+To build from source on Windows, install Rust, a matching C toolchain and Node.js, quit Lizi, and run `.\scripts\build-release.ps1` from the repository root. It checks, tests, and builds the app. See the [nine Rust modules and their roles](LIZI.md) (in Chinese).
 
 </details>

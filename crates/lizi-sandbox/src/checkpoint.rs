@@ -11,6 +11,9 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
+mod recovery;
+pub use recovery::{RecoveryAction, RecoveryCommit, RecoveryFile, RecoverySelection};
+
 const MAX_CHECKPOINTS: usize = 50;
 const MAX_CHECKPOINT_BYTES: u64 = 50 * 1024 * 1024;
 
@@ -35,7 +38,9 @@ pub fn with_path_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T
 
 fn locked<T>(table: &LockTable, key: PathBuf, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let lock = {
-        let mut locks = table.lock().map_err(|_| anyhow!("file lock table poisoned"))?;
+        let mut locks = table
+            .lock()
+            .map_err(|_| anyhow!("file lock table poisoned"))?;
         locks.retain(|_, lock| lock.strong_count() != 0);
         match locks.get(&key).and_then(Weak::upgrade) {
             Some(lock) => lock,
@@ -80,11 +85,16 @@ fn resolve_target(path: &Path) -> Result<PathBuf> {
                 return Ok(canonical);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                missing.push(current.file_name().context("missing path has no filename")?);
+                missing.push(
+                    current
+                        .file_name()
+                        .context("missing path has no filename")?,
+                );
                 current = current.parent().context("missing path has no parent")?;
             }
             Err(error) => {
-                return Err(error).with_context(|| format!("cannot inspect '{}'", current.display()))
+                return Err(error)
+                    .with_context(|| format!("cannot inspect '{}'", current.display()))
             }
         }
     }
@@ -108,6 +118,8 @@ struct CheckpointEntry {
     backup_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     written_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    written_missing: bool,
 }
 
 struct FileState {
@@ -119,7 +131,9 @@ fn read_state(path: &Path) -> Result<Option<FileState>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("cannot inspect '{}'", path.display())),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect '{}'", path.display()))
+        }
     };
     if !metadata.is_file() {
         bail!("'{}' is not a regular file", path.display());
@@ -137,7 +151,10 @@ fn bytes(state: Option<&FileState>) -> Option<&[u8]> {
 
 fn confirm_bytes(path: &Path, expected: Option<&[u8]>, current: Option<&[u8]>) -> Result<()> {
     if current != expected {
-        let describe = |data: Option<&[u8]>| data.map(file_digest).unwrap_or_else(|| "missing file".into());
+        let describe = |data: Option<&[u8]>| {
+            data.map(file_digest)
+                .unwrap_or_else(|| "missing file".into())
+        };
         bail!(
             "file changed on disk: '{}' (expected {}, found {}). Read the current version and retry",
             path.display(),
@@ -200,7 +217,8 @@ impl CheckpointManager {
             with_path_lock(&path, || {
                 confirm_location(target_path, &path)?;
                 let before = read_state(&path)?;
-                let (id, checkpoint) = self.stage_checkpoint(root, &path, before.as_ref(), None, reason)?;
+                let (id, checkpoint) =
+                    self.stage_checkpoint(root, &path, before.as_ref(), None, reason)?;
                 checkpoint.keep();
                 Ok(id)
             })
@@ -251,11 +269,12 @@ impl CheckpointManager {
                 bail!("invalid checkpoint manifest for '{checkpoint_id}'");
             }
             let entry = &manifest.entries[0];
-            let Some(expected_written) = entry.written_sha256.as_deref() else {
+            let expected_written = entry.written_sha256.as_deref();
+            if expected_written.is_none() && !entry.written_missing {
                 bail!(
                     "checkpoint '{checkpoint_id}' has no recorded post-write digest. Review the backup and restore it manually"
                 );
-            };
+            }
             let path = Path::new(&entry.target_path);
             if !path.is_absolute() {
                 bail!("checkpoint target must be an absolute path");
@@ -265,11 +284,11 @@ impl CheckpointManager {
                 confirm_location(path, path)?;
                 let current = read_state(path)?;
                 let actual = bytes(current.as_ref()).map(file_digest);
-                if actual.as_deref() != Some(expected_written) {
+                if actual.as_deref() != expected_written {
                     bail!(
                         "rewind conflict: '{}' changed after checkpoint '{checkpoint_id}' (expected {}, found {}). Review the current file before restoring",
                         path.display(),
-                        expected_written,
+                        expected_written.unwrap_or("missing file"),
                         actual.as_deref().unwrap_or("missing file")
                     );
                 }
@@ -288,8 +307,10 @@ impl CheckpointManager {
                     confirm_location(path, path)?;
                     let final_state = read_state(path)?;
                     confirm_bytes(path, bytes(current.as_ref()), bytes(final_state.as_ref()))?;
-                    fs::remove_file(path)
-                        .with_context(|| format!("cannot remove '{}'", path.display()))?;
+                    if final_state.is_some() {
+                        fs::remove_file(path)
+                            .with_context(|| format!("cannot remove '{}'", path.display()))?;
+                    }
                 }
                 Ok(1)
             })
@@ -312,6 +333,40 @@ impl CheckpointManager {
         written_sha256: Option<String>,
         reason: &str,
     ) -> Result<(String, CheckpointDirectory)> {
+        let (id, pending, size) =
+            self.stage_unpruned(root, path, before, written_sha256, false, reason)?;
+        self.prune(root, &id, size)?;
+        Ok((id, pending))
+    }
+
+    fn stage_unpruned(
+        &self,
+        root: &Path,
+        path: &Path,
+        before: Option<&FileState>,
+        written_sha256: Option<String>,
+        written_missing: bool,
+        reason: &str,
+    ) -> Result<(String, CheckpointDirectory, u64)> {
+        self.stage_unpruned_bytes(
+            root,
+            path,
+            bytes(before),
+            written_sha256,
+            written_missing,
+            reason,
+        )
+    }
+
+    fn stage_unpruned_bytes(
+        &self,
+        root: &Path,
+        path: &Path,
+        before: Option<&[u8]>,
+        written_sha256: Option<String>,
+        written_missing: bool,
+        reason: &str,
+    ) -> Result<(String, CheckpointDirectory, u64)> {
         let id = new_id("cp");
         let backup_filename = before.map(|_| "file_0.bak");
         let manifest = CheckpointManifest {
@@ -325,12 +380,13 @@ impl CheckpointManager {
                     .into(),
                 existed: before.is_some(),
                 backup_filename: backup_filename.map(str::to_owned),
-                backup_sha256: bytes(before).map(file_digest),
+                backup_sha256: before.map(file_digest),
                 written_sha256,
+                written_missing,
             }],
         };
         let manifest = serde_json::to_vec_pretty(&manifest)?;
-        let size = manifest.len() as u64 + bytes(before).map_or(0, |data| data.len() as u64);
+        let size = manifest.len() as u64 + before.map_or(0, |data| data.len() as u64);
         if size > self.max_bytes || self.max_checkpoints == 0 {
             bail!("checkpoint exceeds the configured checkpoint retention limit");
         }
@@ -339,20 +395,74 @@ impl CheckpointManager {
         fs::create_dir(&folder)?;
         let pending = CheckpointDirectory(Some(folder.clone()));
         if let (Some(name), Some(before)) = (backup_filename, before) {
-            write_new(&folder.join(name), &before.bytes, None)?;
+            write_new(&folder.join(name), before, None)?;
         }
         write_new(&folder.join("manifest.json"), &manifest, None)?;
-        self.prune(root, &id, size)?;
-        Ok((id, pending))
+        Ok((id, pending, size))
+    }
+
+    /// Prepare all file checkpoints before the first approved mutation.
+    /// Uncommitted entries are removed when the batch exits, while completed
+    /// entries survive even if a later file fails or the receipt cannot be sent.
+    pub(crate) fn with_reviewed_batch<T>(
+        &self,
+        workspace: &Path,
+        changes: &[crate::PendingChange],
+        publish: impl FnOnce(&mut ReviewedBatch) -> Result<T>,
+    ) -> Result<T> {
+        let files: Vec<_> = changes
+            .iter()
+            .filter(|change| change.kind.is_file())
+            .collect();
+        if files.len() > self.max_checkpoints {
+            bail!("approved command exceeds the checkpoint count limit");
+        }
+        if files.is_empty() {
+            return publish(&mut ReviewedBatch::default());
+        }
+        self.with_root(|root| {
+            let mut batch = ReviewedBatch::default();
+            let mut total = 0u64;
+            for change in files {
+                let target = workspace.join(&change.path);
+                validate_target(&target)?;
+                confirm_location(&target, &target)?;
+                let (id, pending, size) = self.stage_unpruned_bytes(
+                    root,
+                    &target,
+                    change.before.as_deref(),
+                    change.after.as_deref().map(file_digest),
+                    change.kind == crate::ChangeKind::Delete,
+                    "isolated command publication",
+                )?;
+                total = total
+                    .checked_add(size)
+                    .context("checkpoint batch size overflow")?;
+                if total > self.max_bytes {
+                    bail!("approved command exceeds the checkpoint byte limit");
+                }
+                batch.pending.insert(change.path.clone(), (id, pending));
+            }
+            let protected: Vec<_> = batch.pending.values().map(|(id, _)| id.as_str()).collect();
+            self.prune_protected(root, &protected, total)?;
+            publish(&mut batch)
+        })
     }
 
     fn prune(&self, root: &Path, newest: &str, newest_size: u64) -> Result<()> {
+        self.prune_protected(root, &[newest], newest_size)
+    }
+
+    fn prune_protected(&self, root: &Path, protected: &[&str], newest_size: u64) -> Result<()> {
         let mut old = Vec::new();
         for entry in fs::read_dir(root)? {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name == newest || !name.starts_with("cp_") || !safe_name(name) || !entry.file_type()?.is_dir()
+            if protected.contains(&name)
+                || !name.starts_with("cp_")
+                || !safe_name(name)
+                || !entry.file_type()?.is_dir()
             {
                 continue;
             }
@@ -370,7 +480,7 @@ impl CheckpointManager {
             old.push((created, folder, size));
         }
         old.sort_unstable();
-        let mut count = old.len() + 1;
+        let mut count = old.len() + protected.len();
         let mut size = old
             .iter()
             .fold(newest_size, |size, entry| size.saturating_add(entry.2));
@@ -384,6 +494,31 @@ impl CheckpointManager {
             size = size.saturating_sub(folder_size);
         }
         Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ReviewedBatch {
+    pending: HashMap<PathBuf, (String, CheckpointDirectory)>,
+}
+
+impl ReviewedBatch {
+    pub(crate) fn committed(
+        &mut self,
+        change: &crate::PendingChange,
+        review: &crate::ExecReview,
+    ) -> Result<()> {
+        let checkpoint = if change.kind.is_file() {
+            let (id, pending) = self
+                .pending
+                .remove(&change.path)
+                .context("approved change has no staged checkpoint")?;
+            pending.keep();
+            Some(id)
+        } else {
+            None
+        };
+        (review.committed)(change.receipt(checkpoint))
     }
 }
 
@@ -402,7 +537,10 @@ fn safe_name(name: &str) -> bool {
 fn read_checkpoint_file(path: &Path) -> Result<Vec<u8>> {
     confirm_location(path, path)?;
     if !fs::symlink_metadata(path)?.is_file() {
-        bail!("checkpoint member '{}' is not a regular file", path.display());
+        bail!(
+            "checkpoint member '{}' is not a regular file",
+            path.display()
+        );
     }
     fs::read(path).with_context(|| format!("cannot read checkpoint member '{}'", path.display()))
 }
@@ -460,7 +598,12 @@ impl Drop for StagedFile {
     }
 }
 
-fn atomic_write(path: &Path, expected: Option<&[u8]>, new: &[u8], before: Option<&FileState>) -> Result<()> {
+fn atomic_write(
+    path: &Path,
+    expected: Option<&[u8]>,
+    new: &[u8],
+    before: Option<&FileState>,
+) -> Result<()> {
     let parent = path
         .parent()
         .context("cannot write a file without a parent directory")?;
@@ -470,7 +613,11 @@ fn atomic_write(path: &Path, expected: Option<&[u8]>, new: &[u8], before: Option
     fs::create_dir_all(parent)?;
     confirm_location(path, path)?;
     let temporary = parent.join(new_id(".lizi-edit"));
-    write_new(&temporary, new, before.map(|state| state.permissions.clone()))?;
+    write_new(
+        &temporary,
+        new,
+        before.map(|state| state.permissions.clone()),
+    )?;
     let _cleanup = StagedFile(Some(temporary.clone()));
 
     // Recheck after I/O spent copying the checkpoint and writing the staged file.
@@ -514,7 +661,13 @@ fn install_new(source: &Path, destination: &Path) -> Result<()> {
     let source = wide_path(source);
     let destination = wide_path(destination);
     // Both names live for the call. With no replace flag an existing target is protected.
-    let moved = unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    let moved = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    };
     if moved == 0 {
         return Err(io::Error::last_os_error().into());
     }
@@ -615,7 +768,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o751);
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o751
+            );
         }
     }
 

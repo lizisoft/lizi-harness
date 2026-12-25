@@ -53,6 +53,8 @@ pub enum SandboxMode {
     #[default]
     #[serde(alias = "docker")]
     OsNative,
+    /// Explicit local opt-in only. Never selected as a fallback for a failed sandbox.
+    TrustedLocal,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -84,6 +86,24 @@ pub struct MemoryEntry {
     pub tags: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default = "memory_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub source_session_id: Option<String>,
+    #[serde(default)]
+    pub source_event_id: Option<String>,
+    #[serde(default)]
+    pub source_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+fn memory_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,7 +298,9 @@ impl Usage {
     pub fn add(&mut self, other: &Usage) {
         if let Some(version) = &other.price_table_version {
             match &self.price_table_version {
-                Some(previous) if previous != version => self.price_table_version = Some("mixed".into()),
+                Some(previous) if previous != version => {
+                    self.price_table_version = Some("mixed".into())
+                }
                 None => self.price_table_version = Some(version.clone()),
                 _ => {}
             }
@@ -309,6 +331,8 @@ pub enum TurnStatus {
     Verified,
     #[default]
     Unverified,
+    /// At least one proposed file could not be applied or was deliberately declined.
+    Partial,
     VerificationFailed,
     BudgetExhausted,
     Aborted,
@@ -356,6 +380,29 @@ pub enum EventKind {
     UserSteered {
         content: String,
     },
+    TurnPolicy {
+        mode: ExecutionMode,
+    },
+    /// Applied values, recorded per turn even when a resumed chat changes model.
+    InferenceConfigured {
+        model: String,
+        api: String,
+        mode: String,
+        context_tokens: usize,
+        step_limit: usize,
+        worker_model: Option<String>,
+    },
+    AutonomyBudgetExtended {
+        previous_limit: usize,
+        new_limit: usize,
+        reason: String,
+    },
+    /// Durable guard written before the first resumption receipt. An interrupted
+    /// recovery must not lose the fact that a previous write has an unknown outcome.
+    RecoveryGuard {
+        uncertain: bool,
+        read_only: bool,
+    },
     LlmRequestStarted {
         step: usize,
         estimated_tokens: usize,
@@ -379,6 +426,8 @@ pub enum EventKind {
     ToolApprovalRequested {
         request_id: String,
         call: ToolCall,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview: Option<Value>,
     },
     ToolApprovalResolved {
         request_id: String,
@@ -399,6 +448,39 @@ pub enum EventKind {
         subagent_id: String,
         summary: String,
         steps: usize,
+    },
+    WorkerWorkspacePrepared {
+        subagent_id: String,
+        workspace: String,
+        copied_files: usize,
+    },
+    WorkerPlanStarted {
+        tool_calls: Vec<ToolCall>,
+    },
+    WorkerMergePreview {
+        subagent_id: String,
+        artifact_id: String,
+        files: Vec<String>,
+        conflicts: Vec<String>,
+    },
+    WorkerMergeCompleted {
+        subagent_id: String,
+        merged_files: Vec<String>,
+        conflicts: Vec<String>,
+    },
+    BrowserChecked {
+        report: Value,
+        #[serde(default)]
+        automatic: bool,
+    },
+    CommandDirectoryChanged {
+        path: String,
+        created: bool,
+    },
+    TurnResumed {
+        message: String,
+        #[serde(default)]
+        uncertain: bool,
     },
     VerifierStarted {
         command: String,

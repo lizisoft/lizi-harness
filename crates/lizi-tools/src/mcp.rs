@@ -1,15 +1,15 @@
 use crate::{Tool, ToolContext};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
+use lizi_protocol::SandboxMode;
 use lizi_protocol::ToolSpec;
 use lizi_store::McpServerConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -60,9 +60,9 @@ pub struct McpToolInfo {
 }
 
 struct McpTransport {
-    _child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    _child: lizi_sandbox::IsolatedStdio,
+    stdin: Box<dyn AsyncWrite + Send + Unpin>,
+    stdout: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
     next_id: u64,
 }
 
@@ -75,31 +75,26 @@ pub struct McpClient {
 impl McpClient {
     /// Spawn the configured MCP server process and complete the MCP initialize handshake.
     pub async fn connect(config: &McpServerConfig) -> Result<Self> {
-        let mut cmd = Command::new(&config.command);
-        lizi_sandbox::strip_sensitive_process_env(cmd.as_std_mut());
-        // MCP-specific variables are literal user configuration, applied after filtering.
-        cmd.args(&config.args)
-            .envs(&config.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+        Self::connect_in(config, &std::env::current_dir()?, SandboxMode::OsNative).await
+    }
 
-        let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "failed to spawn MCP server '{}' (command: '{}')",
-                config.name, config.command
-            )
-        })?;
-
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("failed to open stdin for MCP server '{}'", config.name))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("failed to open stdout for MCP server '{}'", config.name))?;
+    pub async fn connect_in(
+        config: &McpServerConfig,
+        workspace: &std::path::Path,
+        mode: SandboxMode,
+    ) -> Result<Self> {
+        let mut child =
+            lizi_sandbox::launch_stdio(mode, workspace, &config.command, &config.args, &config.env)
+                .await
+                .with_context(|| format!("无法在当前项目的命令环境中启动扩展 {}", config.name))?;
+        let stdin = child.stdin.take().context("扩展输入流不可用")?;
+        let stdout = child.stdout.take().context("扩展输出流不可用")?;
+        // Drain diagnostics without logging secrets or allowing the stderr pipe to stall RPC.
+        if let Some(mut err) = child.stderr.take() {
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut err, &mut tokio::io::sink()).await;
+            });
+        }
 
         let client = Self {
             server_name: config.name.clone(),
@@ -172,12 +167,7 @@ impl McpClient {
                 TOOL_CALL_TIMEOUT,
             )
             .await
-            .with_context(|| {
-                format!(
-                    "MCP '{}' tools/call '{}' failed",
-                    self.server_name, name
-                )
-            })?;
+            .with_context(|| format!("MCP '{}' tools/call '{}' failed", self.server_name, name))?;
         format_call_tool_result(name, &result)
     }
 
@@ -247,16 +237,14 @@ impl McpClient {
             }
         };
 
-        tokio::time::timeout(timeout, read_fut)
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "MCP server '{}' timed out after {}s waiting for '{}'",
-                    self.server_name,
-                    timeout.as_secs(),
-                    method
-                )
-            })?
+        tokio::time::timeout(timeout, read_fut).await.map_err(|_| {
+            anyhow!(
+                "MCP server '{}' timed out after {}s waiting for '{}'",
+                self.server_name,
+                timeout.as_secs(),
+                method
+            )
+        })?
     }
 }
 
@@ -509,9 +497,32 @@ mod tests {
             .into(),
             enabled: true,
         };
-        let client = McpClient::connect(&config).await.unwrap();
-        let output = client.call_tool("check", json!({})).await.unwrap();
-        assert_eq!(output, "filtered=true; explicit=true; literal=true");
+        let root = std::env::temp_dir().join(lizi_protocol::new_id("lizi_mcp"));
+        std::fs::create_dir(&root).unwrap();
+        // The fixture executable under cargo's target directory isn't part of
+        // the project. Only explicit compatibility mode may launch it directly.
+        {
+            let client = McpClient::connect_in(&config, &root, SandboxMode::TrustedLocal)
+                .await
+                .unwrap();
+            let output = client.call_tool("check", json!({})).await.unwrap();
+            assert_eq!(output, "filtered=true; explicit=true; literal=true");
+        }
+        #[cfg(windows)]
+        {
+            assert!(McpClient::connect_in(&config, &root, SandboxMode::OsNative)
+                .await
+                .is_err());
+            let mut staged = config;
+            std::fs::copy(&staged.command, root.join("local-probe.exe")).unwrap();
+            staged.command = "local-probe.exe".to_string();
+            let client = McpClient::connect_in(&staged, &root, SandboxMode::OsNative)
+                .await
+                .unwrap();
+            let output = client.call_tool("check", json!({})).await.unwrap();
+            assert_eq!(output, "filtered=true; explicit=true; literal=true");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -571,7 +582,8 @@ mod tests {
         assert_eq!(tools[0].description, "Echo text");
         assert_eq!(tools[0].input_schema["type"], "object");
 
-        let err_line = r#"{"jsonrpc":"2.0","id":9,"error":{"code":-32601,"message":"Method not found"}}"#;
+        let err_line =
+            r#"{"jsonrpc":"2.0","id":9,"error":{"code":-32601,"message":"Method not found"}}"#;
         let err_resp = parse_jsonrpc_response(err_line).expect("should parse error response");
         assert!(response_matches_id(&err_resp, 9));
         let err = extract_rpc_result(err_resp).unwrap_err().to_string();

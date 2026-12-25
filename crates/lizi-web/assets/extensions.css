@@ -1,0 +1,29 @@
+.lx-manager { display:grid; gap:14px; min-width:0; }
+.lx-manager h3 { font-size:15px; margin:0; }
+.lx-row { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+.lx-stack { display:grid; gap:10px; min-width:0; }
+.lx-card, .lx-selected { border:1px solid var(--border, #d8dce4); border-radius:10px; padding:14px; min-width:0; }
+.lx-card strong { overflow-wrap:anywhere; }
+.lx-selected { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.lx-selected div { flex:1; overflow-wrap:anywhere; }
+.lx-help, .lx-error { font-size:12px; line-height:1.65; margin:0; overflow-wrap:anywhere; }
+.lx-help { color:var(--text-2, #6d7685); }
+.lx-help:empty { display:none; }
+.lx-error { color:var(--red, #b73637); }
+.lx-actions { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+.lx-status { color:var(--text-2,#6d7685); font-size:12px; border:1px solid currentColor; border-radius:5px; padding:2px 6px; white-space:nowrap; }
+.lx-status.lx-active { color:var(--green,#25865c); }
+.lx-details { display:grid; gap:8px; padding:10px 0 0; min-width:0; }
+.lx-field { font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
+.lx-field strong { font-size:12px; }
+.lx-field div { white-space:pre-wrap; }
+.lx-entry { border-top:1px solid var(--border,#d8dce4); padding-top:8px; }
+.lx-entry summary, .lx-manifest summary { cursor:pointer; font-size:13px; font-weight:600; overflow-wrap:anywhere; }
+.lx-entry p { margin:8px 0; font-size:12px; line-height:1.6; }
+.lx-template, .lx-editor { box-sizing:border-box; width:100%; max-width:100%; min-width:0; border:1px solid var(--border,#d8dce4); border-radius:6px; padding:9px; font:12px/1.65 ui-monospace, Consolas, monospace; background:var(--bg-code, transparent); color:inherit; overflow-wrap:anywhere; white-space:pre-wrap; }
+.lx-template { margin:8px 0 0; max-height:240px; overflow:auto; }
+.lx-editor { resize:vertical; min-height:120px; }
+.lx-manager input[type=file] { box-sizing:border-box; width:100%; font-size:12px; }
+.lx-manager select { max-width:100%; }
+.lx-manager button { white-space:normal; }
+.lx-history { max-height:300px; overflow:auto; }

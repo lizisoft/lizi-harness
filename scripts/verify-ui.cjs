@@ -54,9 +54,15 @@ async function main() {
     await page.locator('.session-row').first().click();
     await page.locator('.turn-status-verified').last().waitFor();
     await page.locator('#btnCheckpointsMenu').click();
-    const undo=page.waitForResponse(r=>r.url().endsWith('/rewind')&&r.request().method()==='POST');
     await page.locator('.cp-pop-row button').first().click();
+    const review=page.locator('.recovery-dialog');
+    await review.waitFor();
+    assert.equal(fs.readFileSync(bug,'utf8'),before.replace('BROKEN','FIXED'));
+    const undo=page.waitForResponse(r=>r.url().endsWith('/recovery')&&r.request().method()==='POST');
+    page.once('dialog',dialog=>dialog.accept());
+    await review.locator('.recovery-confirm').click();
     assert((await undo).ok());
+    await review.waitFor({state:'hidden'});
     assert.equal(fs.readFileSync(bug,'utf8'),before);
     console.log('PASS session replay and checkpoint rewind');
     await page.locator('#btnOpenSettings').click();

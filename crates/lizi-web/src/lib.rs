@@ -1,4 +1,6 @@
+mod channels;
 mod folder_picker;
+mod jobs;
 mod routes;
 mod security;
 mod startup;

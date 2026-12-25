@@ -68,9 +68,9 @@ fn fresh_ask_mode_denies_nonterminal_approval_without_hanging() {
     let approval_id = events
         .iter()
         .find_map(|event| match &event.kind {
-            EventKind::ToolApprovalRequested { request_id, call } if call.name == "apply_patch" => {
-                Some(request_id)
-            }
+            EventKind::ToolApprovalRequested {
+                request_id, call, ..
+            } if call.name == "apply_patch" => Some(request_id),
             _ => None,
         })
         .expect("recorded approval request");
@@ -136,7 +136,12 @@ fn verification_failure_and_budget_exhaustion_exit_nonzero() {
     let store = workspace.store();
     let config = HarnessConfig {
         sandbox_mode: SandboxMode::LocalGuarded,
-        auto_verify_command: "echo fixture-verifier-failed; exit 9".into(),
+        auto_verify_command: if cfg!(windows) {
+            "echo fixture-verifier-failed & exit /b 9"
+        } else {
+            "echo fixture-verifier-failed; exit 9"
+        }
+        .into(),
         ..HarnessConfig::default()
     };
     store.save_config(&config).unwrap();
@@ -151,7 +156,10 @@ fn verification_failure_and_budget_exhaustion_exit_nonzero() {
     assert_eq!(
         events
             .iter()
-            .filter(|event| matches!(&event.kind, EventKind::VerifierCompleted { passed: false, .. }))
+            .filter(|event| matches!(
+                &event.kind,
+                EventKind::VerifierCompleted { passed: false, .. }
+            ))
             .count(),
         // The offline Mock makes one edit and never changes the failed revision again.
         // verify-offline.py exercises the two-revision/two-failure path separately.

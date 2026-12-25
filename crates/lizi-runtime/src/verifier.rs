@@ -1,12 +1,12 @@
 use super::{
-    format_verifier_output, truncate_chars, EventKind, ExecutionMode, LiziRuntime, Message, RunControl,
+    format_verifier_output, truncate_chars, EventKind, ExecutionMode, LiziRuntime, RunControl,
     TurnOptions, TurnStatus,
 };
 use anyhow::{Context, Result};
 use std::{
     fs,
     hash::{DefaultHasher, Hash, Hasher},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 pub(super) enum Action {
@@ -19,19 +19,27 @@ pub(super) enum Action {
 #[derive(Default)]
 pub(super) struct Verification {
     command: Option<String>,
+    browser: Option<lizi_tools::browser::BrowserRequest>,
     observed: Option<u64>,
     dirty: bool,
     verified: bool,
     attempts: usize,
+    last_failure: Option<String>,
+    repeated_failure: usize,
     pub failure: Option<String>,
 }
 
-fn fingerprint(root: &Path) -> Result<u64> {
+fn fingerprint(root: &Path, excluded_store: Option<&Path>) -> Result<u64> {
     let mut files = Vec::new();
     let mut directories = vec![root.to_path_buf()];
     while let Some(dir) = directories.pop() {
-        for entry in fs::read_dir(&dir).with_context(|| format!("无法检查目录 {}", dir.display()))? {
+        for entry in
+            fs::read_dir(&dir).with_context(|| format!("无法检查目录 {}", dir.display()))?
+        {
             let entry = entry?;
+            if excluded_store.is_some_and(|store| entry.path() == store) {
+                continue;
+            }
             let name = entry.file_name();
             if matches!(
                 name.to_str(),
@@ -67,11 +75,31 @@ fn fingerprint(root: &Path) -> Result<u64> {
     Ok(state.finish())
 }
 
-pub(super) async fn stamp(root: PathBuf) -> Result<u64> {
-    tokio::task::spawn_blocking(move || fingerprint(&root)).await?
+pub(super) async fn stamp(rt: &LiziRuntime) -> Result<u64> {
+    let root = rt.sandbox.policy().workspace_root.clone();
+    let store_root = rt
+        .store
+        .session_dir(&rt.session_id)
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+        let root = root.canonicalize()?;
+        let store = store_root
+            .and_then(|path| path.canonicalize().ok())
+            .filter(|path| path != &root && path.starts_with(&root));
+        fingerprint(&root, store.as_deref())
+    })
+    .await?
 }
 
 impl Verification {
+    pub fn require_recheck(&mut self) {
+        if self.command.is_some() || self.browser.is_some() {
+            self.dirty = true;
+            self.verified = false;
+        }
+    }
     pub async fn begin(rt: &LiziRuntime, opts: &TurnOptions) -> Result<Self> {
         let command = opts
             .verify_command
@@ -81,6 +109,10 @@ impl Verification {
             .map(str::to_owned);
         let mut state = Self {
             command,
+            browser: rt
+                .browser_check
+                .clone()
+                .filter(|_| opts.execution_mode != ExecutionMode::Plan && rt.depth == 0),
             ..Default::default()
         };
         state.observe(rt).await?;
@@ -88,8 +120,8 @@ impl Verification {
     }
 
     pub async fn observe(&mut self, rt: &LiziRuntime) -> Result<()> {
-        if self.command.is_some() {
-            let current = stamp(rt.sandbox.policy().workspace_root.clone()).await?;
+        if self.command.is_some() || self.browser.is_some() {
+            let current = stamp(rt).await?;
             if self
                 .observed
                 .replace(current)
@@ -113,8 +145,14 @@ impl Verification {
     }
 
     pub async fn finish(&mut self, rt: &mut LiziRuntime, ctrl: &RunControl) -> Result<Action> {
-        let Some(command) = self.command.clone() else {
+        if self.command.is_none() && self.browser.is_none() {
             return Ok(Action::Finish);
+        }
+        let limit = rt.autonomy.verification_attempts();
+        let command = match (self.command.as_deref(), self.browser.as_ref()) {
+            (Some(cmd), Some(_)) => format!("{cmd} + 浏览器验收"),
+            (Some(cmd), None) => cmd.to_owned(),
+            _ => "浏览器验收".to_owned(),
         };
         let root = &rt.sandbox.policy().workspace_root;
         // Let short background commands publish their writes. Long-lived servers
@@ -135,7 +173,7 @@ impl Verification {
             }
             return Ok(Action::Finish);
         }
-        if self.attempts >= 2 {
+        if self.attempts >= limit {
             self.failure
                 .get_or_insert_with(|| "文件已再次变更，已达到验证次数上限。".into());
             return Ok(Action::Finish);
@@ -149,21 +187,66 @@ impl Verification {
             command: command.clone(),
             attempt,
         })?;
-        let result = tokio::select! {
-            biased;
-            _ = ctrl.wait_abort() => return Ok(Action::Abort),
-            output = rt.sandbox.exec(&command, Some(60)) => output,
+        let (mut passed, mut output) = if let Some(cmd) = self.command.as_deref() {
+            let result = tokio::select! {
+                biased;
+                _ = ctrl.wait_abort() => return Ok(Action::Abort),
+                output = rt.sandbox.exec_check(cmd, Some(60)) => output,
+            };
+            match result {
+                Ok(exec) => (
+                    exec.exit_code == 0 && !exec.timed_out,
+                    format_verifier_output(&exec),
+                ),
+                Err(e) => (
+                    false,
+                    truncate_chars(&format!("Verifier command error: {e}"), 3000),
+                ),
+            }
+        } else {
+            (true, String::new())
         };
-        let (mut passed, mut output) = match result {
-            Ok(exec) => (
-                exec.exit_code == 0 && !exec.timed_out,
-                format_verifier_output(&exec),
-            ),
-            Err(e) => (
-                false,
-                truncate_chars(&format!("Verifier command error: {e}"), 3000),
-            ),
-        };
+        if let Some(request) = self.browser.as_ref() {
+            use lizi_tools::browser::{run_browser, BrowserAction, BrowserReport};
+            let configured = request.url.is_none()
+                && request.path.is_some()
+                && request.steps.iter().any(|s| {
+                    matches!(
+                        s.action,
+                        BrowserAction::AssertText | BrowserAction::AssertVisible
+                    )
+                });
+            let report = if configured {
+                tokio::select! {
+                    biased;
+                    _ = ctrl.wait_abort() => return Ok(Action::Abort),
+                    result = run_browser(rt.sandbox.policy(), &rt.store, &rt.session_id, request.clone()) =>
+                        result.unwrap_or_else(|e|BrowserReport { error:Some(format!("{e:#}")), ..Default::default() })
+                }
+            } else {
+                BrowserReport {
+                    error: Some("自动验收需要项目内的页面和至少一个可见性或文字断言。".into()),
+                    ..Default::default()
+                }
+            };
+            passed &= report.ok;
+            let message = if report.ok {
+                format!("浏览器验收通过，共 {} 步。", report.steps.len())
+            } else {
+                format!(
+                    "浏览器验收失败：{}",
+                    report.error.as_deref().unwrap_or("请核对失败步骤和截图。")
+                )
+            };
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&message);
+            rt.emit(EventKind::BrowserChecked {
+                report: serde_json::to_value(&report)?,
+                automatic: true,
+            })?;
+        }
         self.observe(rt).await?;
         if passed && self.dirty {
             passed = false;
@@ -187,14 +270,23 @@ impl Verification {
         if passed {
             self.verified = true;
             self.failure = None;
+            rt.context.set_verification_feedback(None);
             return Ok(Action::Finish);
         }
         self.failure = Some(output.clone());
-        if attempt >= 2 {
+        if self.last_failure.as_ref() == Some(&output) {
+            self.repeated_failure += 1;
+        } else {
+            self.repeated_failure = 1;
+            self.last_failure = Some(output.clone());
+        }
+        if attempt >= limit
+            || (rt.autonomy.adaptive() && self.repeated_failure >= rt.autonomy.repeated_failures())
+        {
             return Ok(Action::Finish);
         }
-        rt.context.push_message(Message::user(format!(
-            "[Autonomous Verifier Failed (attempt {attempt}/2)] Command \x60{command}\x60 failed with:\n{output}\nPlease diagnose and fix the issue, then finish."
+        rt.context.set_verification_feedback(Some(format!(
+            "[Autonomous Verifier Failed (attempt {attempt}/{limit})] Command \x60{command}\x60 failed with:\n{output}\nPlease diagnose using the failure evidence, change the approach if necessary, then finish after a concrete repair."
         )));
         Ok(Action::Retry)
     }
@@ -207,18 +299,18 @@ mod tests {
     fn workspace_ignores_bookkeeping_and_detects_nested_file_changes() {
         let root = std::env::temp_dir().join(lizi_protocol::new_id("verification"));
         fs::create_dir(&root).unwrap();
-        let initial = fingerprint(&root).unwrap();
+        let initial = fingerprint(&root, None).unwrap();
         for dir in [".git", ".lizi", "target", "node_modules"] {
             fs::create_dir(root.join(dir)).unwrap();
             fs::write(root.join(dir).join("log"), b"ignored").unwrap();
         }
-        assert_eq!(initial, fingerprint(&root).unwrap());
+        assert_eq!(initial, fingerprint(&root, None).unwrap());
         fs::create_dir(root.join("有 空格")).unwrap();
         let file = root.join("有 空格/a");
         fs::write(&file, b"ok").unwrap();
-        assert_ne!(initial, fingerprint(&root).unwrap());
+        assert_ne!(initial, fingerprint(&root, None).unwrap());
         fs::remove_file(file).unwrap();
-        assert_eq!(initial, fingerprint(&root).unwrap());
+        assert_eq!(initial, fingerprint(&root, None).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 }

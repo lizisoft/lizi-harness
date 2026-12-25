@@ -41,8 +41,12 @@ impl TestWorkspace {
         AppState {
             instance_id: "test-instance".into(),
             root_store: EventStore::new(self.0.join("store")).unwrap(),
+            jobs: Arc::new(crate::jobs::JobStore::open(self.0.join("store/jobs.json"))),
+            channels: crate::channels::ChannelStore::new(self.0.join("store/channels.json")),
             general_workspace: self.0.clone(),
             active_workspace: Arc::new(RwLock::new(None)),
+            project_lease: Arc::new(tokio::sync::RwLock::new(())),
+            trusted_workspace: Arc::new(RwLock::new(None)),
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             processes: Arc::new(ProcessManager::new()),
             mcp_pool: Arc::new(AsyncMutex::new(McpPool::default())),
@@ -62,6 +66,7 @@ fn chat_done_reports_every_terminal_status_and_failure_details() {
         (TurnStatus::Verified, "verified", true),
         (TurnStatus::Unverified, "unverified", true),
         (TurnStatus::VerificationFailed, "verification_failed", false),
+        (TurnStatus::Partial, "partial", false),
         (TurnStatus::BudgetExhausted, "budget_exhausted", false),
         (TurnStatus::Aborted, "aborted", false),
         (TurnStatus::Error, "error", false),
@@ -207,7 +212,13 @@ async fn rewind_web_endpoint_blocks_active_runs_and_appends_audited_restore() {
     assert_eq!(fs::read_to_string(&file).unwrap(), "before edit");
     let events = state.root_store.load_events(&session_id).unwrap();
     let recorded = events.last().unwrap();
-    assert_eq!(recorded.parent_id.as_ref(), Some(&snapshot.event_id));
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[1].parent_id.as_ref(), Some(&snapshot.event_id));
+    assert!(
+        matches!(&events[1].kind,EventKind::CheckpointCreated{checkpoint_id:new_id,path,reason}
+        if new_id!=&checkpoint_id && path=="document.txt" && reason==&format!("recovery: {checkpoint_id}"))
+    );
+    assert_eq!(recorded.parent_id.as_ref(), Some(&events[1].event_id));
     assert!(matches!(&recorded.kind, EventKind::CheckpointRewound {
         checkpoint_id: id, restored_files: 1,
     } if id == &checkpoint_id));
@@ -301,6 +312,8 @@ fn loopback_host_and_origin_guards_reject_external_domains() {
     assert!(is_loopback_host("[::1]:7860"));
     assert!(!is_loopback_host("evil.com:7860"));
     assert!(!is_loopback_host("127.0.0.1.evil.com"));
+    assert!(!is_loopback_host("localhost:not-a-port"));
+    assert!(!is_loopback_host("[::1].invalid"));
 
     assert!(is_loopback_origin("http://127.0.0.1:7860"));
     assert!(is_loopback_origin("http://localhost:7860"));
@@ -396,6 +409,7 @@ async fn health_is_loopback_only_and_contains_the_instance_identity() {
     for (name, value) in [
         ("host", "external.invalid"),
         ("origin", "https://external.invalid"),
+        ("origin", "http://localhost:7881"),
         ("sec-fetch-site", "cross-site"),
     ] {
         let mut req = request(Method::GET, "/api/health", None);
@@ -670,7 +684,11 @@ async fn git_diff_omits_private_store_files_and_hard_links_from_working_tree_and
     for file in files {
         fs::write(workspace.join(file), "synthetic-start\n").unwrap();
     }
-    fs::hard_link(workspace.join(files[2]), workspace.join("private-alias.json")).unwrap();
+    fs::hard_link(
+        workspace.join(files[2]),
+        workspace.join("private-alias.json"),
+    )
+    .unwrap();
     git(&["add", "--force", "--", "."]);
     git(&[
         "-c",
