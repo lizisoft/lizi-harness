@@ -216,11 +216,23 @@ fn platform_arguments(
     let mut profile = String::from(
         "(version 1)(deny default)(allow process-fork)(allow process-exec)(allow sysctl-read)\
          (allow process-info* (target same-sandbox))(allow signal (target same-sandbox))\
-         (allow file-read-metadata (literal \"/\") (literal \"/usr\") (literal \"/dev\"))\
-         (allow file-read* (literal \"/private/var/select/sh\"))",
+         (allow file-read* (literal \"/\") (literal \"/private/var/select/sh\")\
+               (literal \"/dev/urandom\") (literal \"/dev/random\") (literal \"/dev/zero\"))\
+         (allow file-read-metadata (literal \"/usr\") (literal \"/dev\") (literal \"/private\")\
+               (literal \"/etc\") (literal \"/tmp\") (literal \"/var\") (literal \"/private/etc/localtime\"))\
+         (allow file-read-data file-write-data (subpath \"/dev/fd\"))\
+         (allow system-mac-syscall (mac-policy-name \"vnguard\"))\
+         (allow system-mac-syscall (require-all (mac-policy-name \"Sandbox\") (mac-syscall-number 67)))\
+         (allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\")\
+               (global-name \"com.apple.system.opendirectoryd.membership\")\
+               (global-name \"com.apple.secinitd\") (global-name \"com.apple.bsd.dirhelper\"))",
     );
     for allowed in [
         "/System",
+        "/private/var/db/dyld",
+        "/private/var/db/timezone",
+        "/usr/share/locale",
+        "/usr/libexec",
         "/usr/lib",
         "/usr/bin",
         "/usr/sbin",
@@ -342,11 +354,15 @@ pub(crate) async fn capture_shell(
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    let (code, timed_out) = tokio::select! {
-        _ = abort => (-1, false),
+    use std::os::unix::process::ExitStatusExt;
+    let (code, timed_out, signal) = tokio::select! {
+        _ = abort => (-1, false, None),
         status = tokio::time::timeout(timeout, child.process.wait()) => match status {
-            Ok(result) => (result?.code().unwrap_or(-1), false),
-            Err(_) => (-1, true),
+            Ok(result) => {
+                let status=result?;
+                (status.code().unwrap_or(-1), false,status.signal())
+            },
+            Err(_) => (-1, true, None),
         }
     };
     child.stop_tree();
@@ -382,6 +398,11 @@ pub(crate) async fn capture_shell(
     .await
     .context("strict Unix publication worker failed")??;
     let mut stderr = String::from_utf8_lossy(&stderr).to_string();
+    if let Some(signal) = signal {
+        stderr.push_str(&format!(
+            "\nIsolated process exited on signal {signal}. No changes were published."
+        ));
+    }
     if timed_out {
         stderr.push_str("\nstrict isolated command timed out; project changes discarded");
     }
@@ -464,4 +485,36 @@ pub(crate) async fn background(
         log("macOS isolation uses a disposable project copy; its changes are not published".into());
     }
     Ok(code)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn macos_shell_reads_only_the_project_copy_and_cannot_publish() {
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(lizi_protocol::new_id("macos-boundary"));
+    let project = base.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("input.txt"), "fixture-input\n").unwrap();
+    std::fs::write(base.join("outside.txt"), "not-for-child").unwrap();
+    let outside = base
+        .join("outside.txt")
+        .to_string_lossy()
+        .replace('\'', "'\\''");
+    let command=format!("set -e; /bin/cat input.txt; if /bin/cat '{outside}' 2>/dev/null; then exit 31; fi; printf revised > input.txt; printf sandbox-ok");
+    let result = capture_shell(
+        &project,
+        &command,
+        Duration::from_secs(15),
+        Arc::new(AtomicBool::new(false)),
+        CommandPublication::Legacy,
+    )
+    .await
+    .unwrap();
+    let original = std::fs::read_to_string(project.join("input.txt")).unwrap();
+    std::fs::remove_dir_all(&base).unwrap();
+    assert_eq!(result.exit_code, 0, "{result:?}");
+    assert_eq!(result.stdout, "fixture-input\nsandbox-ok");
+    assert_eq!(original, "fixture-input\n");
 }
