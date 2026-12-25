@@ -124,7 +124,7 @@ function createTimeline({
       $('timeline').innerHTML = `
         <div class="welcome">
           <h1>${greeting}，有什么可以帮你？</h1>
-          <p>直接提问、查网页或发图片；想改代码时，点左侧「+」选择本地文件夹。</p>
+          <p>拖入文档或图片，直接说你的需求。要修改本地文件，先在工作空间打开文件夹。</p>
           <div class="quick-prompts">
             <button class="quick-chip" data-p="帮我联网检索今天 AI 领域最值得关注的几条动态并简要总结。">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
@@ -184,6 +184,7 @@ function createTimeline({
     foot.innerHTML = `
       <button class="mf-btn" data-act="copy" title="复制回复">复制</button>
       <button class="mf-btn" data-act="fork" title="从此对话分叉出新分支">分叉</button>
+      ${parts.length ? '<button class="mf-btn" data-act="usage" type="button" aria-expanded="false">用量</button>' : ''}
     `;
 
     if (parts.length) {
@@ -191,6 +192,11 @@ function createTimeline({
       stats.className = 'mf-stat';
       stats.textContent = parts.join(' · ');
       foot.appendChild(stats);
+      const toggle=foot.querySelector('[data-act="usage"]');
+      toggle.addEventListener('click',()=>{
+        const open=foot.classList.toggle('show-usage');
+        toggle.setAttribute('aria-expanded',String(open));
+      });
     }
 
     foot.querySelector('[data-act="copy"]').addEventListener('click', () => {
@@ -672,7 +678,10 @@ function createTimeline({
     }
     card.className = `turn-status turn-status-${presentation.style}`;
     const label = document.createElement('strong');
-    label.textContent = presentation.label;
+    const ordinary = status==='unverified'&&!result.error&&!reason&&!result.verification_failure;
+    card.dataset.outcome=status;
+    card.dataset.conversation=String(ordinary&&!getActiveProject?.());
+    label.textContent = ordinary && getActiveProject?.() ? '尚未整体验收' : presentation.label;
     card.replaceChildren(label);
     const details = new Set([result.error || reason, result.verification_failure]);
     for (const text of details) {
@@ -701,6 +710,19 @@ function createTimeline({
   function createHistoricalUserMessage(message) {
     const bubble = document.createElement('div');
     bubble.className = 'msg-user';
+    const originalContent = message.content || '';
+    const marker = '\n\n[用户上传的附件]\n';
+    const offset = originalContent.lastIndexOf(marker);
+    let attached = null;
+    if (offset >= 0) {
+      try {
+        const material = JSON.parse(originalContent.slice(offset + marker.length));
+        if (material?.kind === 'untrusted_documents' && Array.isArray(material.files)
+            && material.files.every(file => typeof file?.name === 'string')) attached = material;
+      } catch {
+        // Legacy text and unrecognized formats are displayed verbatim.
+      }
+    }
     if (Array.isArray(message.attachments)) {
       const names = message.attachments.map((attachment) => attachment?.name)
         .filter((name) => typeof name === 'string' && name.trim());
@@ -716,9 +738,30 @@ function createTimeline({
         bubble.appendChild(list);
       }
     }
+    if (attached?.files.length) {
+      const files = document.createElement('div');
+      files.className = 'msg-user-attachments';
+      for (const file of attached.files) {
+        const item = document.createElement('span');
+        item.textContent = file.name;
+        files.appendChild(item);
+      }
+      bubble.appendChild(files);
+    }
     const text = document.createElement('div');
-    text.textContent = message.content || '';
+    text.textContent = attached ? originalContent.slice(0, offset) : originalContent;
     bubble.appendChild(text);
+    if (attached) {
+      const details = document.createElement('details');
+      details.className = 'msg-user-attachment-details';
+      const summary = document.createElement('summary');
+      summary.textContent = '查看当时发送的附件资料';
+      const raw = document.createElement('pre');
+      raw.textContent = originalContent.slice(offset);
+      details.appendChild(summary);
+      details.appendChild(raw);
+      bubble.appendChild(details);
+    }
     return bubble;
   }
 

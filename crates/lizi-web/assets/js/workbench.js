@@ -4,7 +4,7 @@ globalThis.LiziWorkbench = (() => {
     open: '打开页面', inspect: '查看页面', click: '点击元素', fill: '输入内容',
     wait_for: '等待出现', assert_text: '检查文字', assert_visible: '检查可见', screenshot: '保存截图',
   };
-  const observed = new Set(['browser_checked','worker_workspace_prepared','worker_merge_preview','worker_merge_completed','turn_resumed','command_directory_changed','inference_configured','autonomy_budget_extended']);
+  const observed = new Set(['browser_checked','worker_workspace_prepared','worker_merge_preview','worker_merge_completed','turn_resumed','command_directory_changed','inference_configured','autonomy_budget_extended','automatic_check_completed']);
   const node = (tag, cls = '', text = '') => {
     const e = document.createElement(tag);
     if (cls) e.className = cls;
@@ -46,12 +46,12 @@ globalThis.LiziWorkbench = (() => {
   }
 
   // Always display the original recorded result, never infer success from a screenshot alone.
-  function checkCard(report, sid, automatic) {
+  function checkCard(report, sid, automatic, quick) {
     const box=node('div','lz-evidence lz-card');
     const title=node('div','lz-topline');
     const hasAssertions=report.steps?.some(s=>s.action==='assert_visible'||s.action==='assert_text');
-    const state=report.ok?(hasAssertions?'检查通过':'已完成操作'):'未通过';
-    title.append(node('strong','', automatic?'自动页面验收':'浏览器操作'),node('span','lz-status '+(report.ok?'ok':'bad'),state));
+    const state=report.ok?(quick?'页面主体可见':hasAssertions?'检查通过':'已完成操作'):'未通过';
+    title.append(node('strong','', quick?'快速检查 · '+quick:automatic?'自动页面验收':'浏览器操作'),node('span','lz-status '+(report.ok?'ok':'bad'),state));
     box.append(title);
     if (report.error) box.append(node('div','lz-error',report.error));
     const preview=(id, parent, small=false)=>{
@@ -102,10 +102,26 @@ globalThis.LiziWorkbench = (() => {
     host.append(details);
   }
   function draw(host,k,sid) {
+    if(k.type==='automatic_check_completed'){
+      const report=k.report||{}, check=node('details','v2-runtime file-evidence');
+      const labels={passed:'通过',failed:'发现问题',incomplete:'部分未确认',stale:'结果失效'};
+      const entries=report.checks||[];
+      check.dataset.result=report.status||'';
+      check.open=report.status==='failed'||report.status==='stale';
+      check.append(node('summary','','文件检查 · '+(labels[report.status]||'未确认')+' · '+entries.length+' 项'));
+      check.append(info('检查本次记录到的改动。完整运行和使用效果还需单独验证。'));
+      for(const item of entries)check.append(info((labels[item.status]||'未确认')+' · '+item.path+'　'+item.detail));
+      host.append(check);return;
+    }
     if(k.type==='inference_configured'){
       const model=node('details','v2-runtime'),mode=k.mode==='Adaptive'?'自适应执行':'基础执行';
-      model.append(node('summary','',mode+' · '+k.model),
-        info('接口 '+k.api+'　输入预算 '+Number(k.context_tokens).toLocaleString()+' Token　步数上限 '+k.step_limit+(k.worker_model?'　子任务 '+k.worker_model:'')));
+      const s=k.selection, method={auto:'自动',deep:'深入',fast:'快速',manual:'手动'};
+      model.append(node('summary','',(method[s?.preference]||mode)+' · '+k.model));
+      if(s){
+        model.append(info([s.route,s.effort_reason,s.tuning_reason].filter(Boolean).join(' · ')));
+        if(s.effort && s.effort!=='off')model.append(info('思考强度 · '+(EFFORT_DISPLAY[s.effort]||s.effort)));
+      }
+      model.append(info('接口 '+k.api+'　输入预算 '+Number(k.context_tokens).toLocaleString()+' Token　步数上限 '+k.step_limit+(k.worker_model?'　子任务 '+k.worker_model:'')));
       host.append(model);return;
     }
     if(k.type==='autonomy_budget_extended'){
@@ -160,15 +176,15 @@ globalThis.LiziWorkbench = (() => {
       return;
     }
     const id=project.id;
-    const actions=node('div','lz-topline'), tabs=node('div','lz-tabs');
+    const actions=node('div','lz-topline project-tools-heading'), tabs=node('div','lz-tabs');
     const view=node('div','lz-stack'), browser=btn('页面验收',()=>tab(false),''), parallel=btn('并行开发',()=>tab(true),'');
     tabs.append(browser,parallel);
-    const name=info(project.name);name.title=cleanPathDisplay(project.path);
-    const links=node('div','lz-actions v2-jumps');
-    for(const [label,tabName] of [['工程分析','engineering'],['办公文档','office'],['知识库','library'],['插件与角色','extensions']]){
+    const name=node('strong','project-tools-name',project.name);name.title=cleanPathDisplay(project.path);
+    const links=node('div','lz-actions v2-jumps project-tools-links');
+    for(const [label,tabName] of [['工程分析','engineering'],['办公文档','office'],['知识库','library'],['插件与角色','plugins']]){
       links.append(btn(label,()=>switchSettingsTab(tabName),'btn-outline btn-xs'));
     }
-    actions.append(tabs,name);root.append(actions,links,view);
+    actions.append(name,tabs);root.append(actions,view,links);
     const checks=node('div','lz-stack lz-checks'), workers=node('div','lz-stack lz-workers');
     buildBrowser(checks,id);buildWorkers(workers,id);view.append(checks,workers);
     function tab(showWorkers){
@@ -178,7 +194,27 @@ globalThis.LiziWorkbench = (() => {
     tab(false);
   }
 
+  function taskDraft(projectId, prefix, title, description, placeholder, label, buildPrompt) {
+    const panel=node('div','lz-stack project-task');
+    const text=node('textarea');text.id=prefix+'Task';text.rows=3;text.placeholder=placeholder;
+    text.setAttribute('aria-label',title);
+    const issue=node('div','lz-error');issue.hidden=true;issue.setAttribute('role','status');
+    const submit=btn(label,()=>{
+      note(issue,'');
+      if(projectId!==activeProjectId){note(issue,'项目已切换，请重新打开面板。',true);return;}
+      const task=text.value.trim();
+      if(!task){note(issue,'请先填写你想完成的任务。',true);text.focus();return;}
+      insertDraft(buildPrompt(task));
+    },'btn-solid');submit.id=prefix+'Draft';
+    const controls=node('div','lz-actions project-task-actions');
+    controls.append(submit,info('填入对话，核对后发送。'));
+    panel.append(field(title,text),info(description),controls,issue);
+    return panel;
+  }
+
   function buildBrowser(el,id) {
+    const task=taskDraft(id,'browser','告诉栗子要验收什么','栗子会根据当前项目寻找入口、确定检查步骤，并记录实测结果。','例如：检查报价页面的搜索、保存和手机上的布局。','生成验收草稿',request=>
+      '请验收当前项目。先根据现有项目查找实际可用的页面入口，再根据我的需求自主确定检查步骤和具体断言，使用可用的浏览器工具实测并记录结果和截图。根据当前项目权限，操作需要确认时请走正常确认流程。请区分实际通过、实际失败和未能验证的内容。\n\n我的验收需求：\n'+request);
     const saved=config.browser_checks?.[id];
     const entry=input(saved?.path||'index.html','项目相对路径或本机 HTTP 预览地址','入口页面');
     entry.id='checkEntry';
@@ -189,6 +225,12 @@ globalThis.LiziWorkbench = (() => {
     const tools=node('div','lz-topline');
     const status=node('p','lz-help'), issue=node('div','lz-error'), result=node('div');
     issue.hidden=true; issue.setAttribute('role','status');
+    const quick=node('section','lz-stack project-quick');
+    const quickPage=node('select');quickPage.id='quickCheckEntry';quickPage.setAttribute('aria-label','快速检查入口');
+    quickPage.add(new Option('正在查找入口页面…',''));
+    const quickIssue=node('div','lz-help','正在查找项目根目录中的 HTML 页面…');quickIssue.setAttribute('role','status');
+    const quickResult=node('div');
+    let quickPages=[],running=false;
     const rows=[];
     const header=node('div','lz-topline');
     header.append(node('strong','','操作步骤'),btn('添加步骤',()=>add({action:'assert_text'}),'btn-outline btn-xs'));
@@ -250,18 +292,35 @@ globalThis.LiziWorkbench = (() => {
       note(issue,'');let req;
       try{req=request();}catch(e){note(issue,e.message,true);return;}
       if(req.url&&!confirm('将访问本机预览服务并执行列出的操作，表单可能改变服务数据。确认访问 '+req.url+' 吗？'))return;
-      run.disabled=true;run.textContent='正在检查…';result.replaceChildren();
-      try {
-        const data=await api('/api/browser/run',{request:req,confirmed_preview:!!req.url,project_id:id});
-        if (id!==activeProjectId) return;
-        const card=checkCard(data.report,data.session_id,false);
-        result.replaceChildren(card);card.scrollIntoView({block:'nearest'});
-        await loadSessions();
-      }catch(e){note(issue,e.message,true);}finally{run.disabled=false;run.textContent='立即运行';}
+      await runCheck(req,issue,result);
     },'btn-solid');
     run.id='runBrowserCheck';
+    const quickRun=btn('检查页面',async()=>{
+      if(id!==activeProjectId){note(quickIssue,'项目已切换，请重新打开面板。',true);return;}
+      const page=quickPage.value;
+      if(!quickPages.includes(page))return;
+      const req={path:page,width:1280,height:800,steps:[{action:'assert_visible',selector:'body'}]};
+      await runCheck(req,quickIssue,quickResult,page);
+    });quickRun.id='quickBrowserCheck';
+    quickRun.disabled=true;quickPage.disabled=true;
+    async function runCheck(req,feedback,output,quickPath){
+      if(running)return;
+      note(feedback,'');running=true;run.disabled=true;quickRun.disabled=true;quickPage.disabled=true;
+      const button=quickPath?quickRun:run, original=button.textContent;
+      button.textContent='正在检查…';output.replaceChildren();
+      try {
+        const data=await api('/api/browser/run',{request:req,confirmed_preview:!!req.url,project_id:id});
+        if (id!==activeProjectId||!el.isConnected) return;
+        const card=checkCard(data.report,data.session_id,false,quickPath);
+        output.replaceChildren(card);card.scrollIntoView({block:'nearest'});
+        await loadSessions();
+      }catch(e){note(feedback,e.message,true);}finally{
+        running=false;run.disabled=false;quickRun.disabled=!quickPages.length;quickPage.disabled=!quickPages.length;button.textContent=original;
+      }
+    }
     async function save(enabled) {
       try {
+        if(id!==activeProjectId)throw new Error('项目已切换，请重新打开面板。');
         const checks={...(config.browser_checks||{})};
         if(enabled) {
           const req=request();
@@ -270,6 +329,7 @@ globalThis.LiziWorkbench = (() => {
         }else delete checks[id];
         await saveConfigToServer({...config,browser_checks:checks});
         status.textContent=enabled?'已开启自动验收。修改项目文件后会运行已保存的步骤。':'自动验收已关闭。手动运行仍然可用。';
+        advancedSummary.textContent='手动操作与自动验收设置'+(enabled?'（已开启自动验收）':'');
         disable.hidden=!enabled;note(issue,enabled?'验收方案已保存。':'已关闭自动验收。');
       } catch(e){note(issue,e.message,true);}
     }
@@ -280,10 +340,29 @@ globalThis.LiziWorkbench = (() => {
     tools.append(run,controls);
     const tips=node('details','lz-suggestions');
     tips.hidden=true;
-    el.append(info('使用独立浏览器检查本地页面，保留操作结果和截图。请勿输入真实密码或敏感信息。'),setup,tips,header,list,tools,status,issue,result);
+    const quickFields=node('div','project-quick-fields');
+    quickFields.append(quickPage,quickRun);
+    quick.append(node('strong','','一键检查页面'),info('打开本地 HTML，检查页面主体可见并记录截图（桌面尺寸）。'),quickFields,quickIssue,quickResult);
+    const advanced=node('details','project-advanced');advanced.id='browserAdvanced';
+    const advancedSummary=node('summary','','手动操作与自动验收设置'+(saved?'（已开启自动验收）':''));
+    const advancedBody=node('div','lz-stack project-advanced-body');
+    advancedBody.append(info('使用独立浏览器检查本地页面，保留操作结果和截图。请勿输入真实密码或敏感信息。'),setup,tips,header,list,tools,status,issue,result);
+    advanced.append(advancedSummary,advancedBody);
+    el.append(task,quick,advanced);
     api('/api/projects/'+encodeURIComponent(id)+'/checks').then(data=>{
-      if(!el.isConnected||activeProjectId!==id||data.project_id!==id)return;
+      if(!el.isConnected||activeProjectId!==id)return;
+      if(data.project_id!==id)throw new Error('项目已切换。');
       const pages=data.pages||[],commands=data.commands||[];
+      quickPages=pages;
+      quickPage.replaceChildren();
+      for(const p of pages)quickPage.add(new Option(p,p));
+      if(pages.includes(saved?.path))quickPage.value=saved.path;
+      quickPage.disabled=quickRun.disabled=running||!pages.length;
+      if(pages.length)quickIssue.hidden=true;
+      else {
+        quickPage.add(new Option('暂无 HTML 入口',''));
+        quickIssue.textContent='项目根目录暂未找到 HTML 页面。可在上方交代需求，或展开下方设置手动填写入口。';
+      }
       if(!pages.length&&!commands.length)return;
       tips.hidden=false;
       tips.append(node('summary','','本项目可选检查'));
@@ -308,9 +387,17 @@ globalThis.LiziWorkbench = (() => {
         content.append(node('strong','','按项目文件推测的测试命令'),node('code','',commands.join('  /  ')),
           info('这些命令尚未运行。先核对项目脚本和所需工具链，确认可信后再使用。'));
       }
-    }).catch(()=>{});
+    }).catch(()=>{
+      if(el.isConnected&&activeProjectId===id){
+        quickPages=[];quickPage.disabled=quickRun.disabled=true;
+        quickPage.replaceChildren(new Option('无法读取入口页面',''));
+        note(quickIssue,'暂时无法读取项目页面。可展开下方设置，手动填写入口页面。',true);
+      }
+    });
   }
   function buildWorkers(el,id) {
+    const task=taskDraft(id,'parallel','告诉栗子要完成什么','栗子会评估任务能否独立分工，并自主安排。调用子任务可能增加模型费用，合并时按项目权限处理。','例如：增加批量报价、核对表单校验，并完成测试。','生成分工草稿',request=>
+      '请在当前项目完成以下任务。先了解现有项目和约束，自主决定是直接处理还是并行分工；仅在子任务可独立推进且收益明确时分派，规划可写范围以避免互相覆盖。合理安排角色、推理强度和步数，遵守现有预算、审批和合并确认。最后整合实际改动、未合并的方案和验收结果。\n\n我的任务：\n'+request);
     const rows=[],list=node('div','lz-list'), controls=node('div','lz-topline'),error=node('div','lz-error');
     error.hidden=true;error.setAttribute('role','alert');
     const update=()=>{
@@ -352,7 +439,7 @@ globalThis.LiziWorkbench = (() => {
         if(config.execution_mode==='plan')throw new Error('当前是只读计划模式，请先在输入框下方选择“每次确认”再开始。');
         const tasks=rows.map(r=>r.get());
         const ap=activeProfile();
-        if(!profileReady(ap))throw new Error('请先在模型设置中选择可用模型。');
+        if(!profileReady(ap))throw new Error('请先在模型管理中连接可用模型。');
         if(isMockProfile(ap))throw new Error('离线体验只模拟对话。请配置支持工具调用的模型后开始并行开发。');
         const prompt='并行开发 '+tasks.length+' 项工作\n'+tasks.map((t,i)=>(i+1)+'. '+t.task+(t.writable_paths.length?'（限 '+t.writable_paths.join('、')+'）':'')).join('\n')+
           '\n子任务已分派，请汇总实际改动、未合并方案和验收结果。不要重复执行或覆盖未接受的方案。';
@@ -362,7 +449,11 @@ globalThis.LiziWorkbench = (() => {
     },'btn-solid');
     go.id='startParallel';
     add();add();controls.append(addBtn,go);
-    el.append(info('每个任务使用独立临时副本，可读写文本，不运行命令。分工会分别调用当前模型，可能产生多次费用。合并到原项目时逐个文件确认。'),list,controls,error);
+    const advanced=node('details','project-advanced');advanced.id='parallelAdvanced';
+    const advancedBody=node('div','lz-stack project-advanced-body');
+    advancedBody.append(info('每个任务使用独立临时副本，可读写文本，不运行命令。分工会分别调用当前模型，可能产生多次费用。合并到原项目时逐个文件确认。'),list,controls,error);
+    advanced.append(node('summary','','手工分派任务与配置角色'),advancedBody);
+    el.append(task,advanced);
   }
 
   async function guard(){

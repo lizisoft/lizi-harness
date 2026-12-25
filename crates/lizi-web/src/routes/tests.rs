@@ -124,6 +124,65 @@ fn chat_done_reports_every_terminal_status_and_failure_details() {
 }
 
 #[tokio::test]
+async fn stale_model_destinations_and_invalid_uploads_are_rejected_before_start() {
+    let temp = TestWorkspace::new();
+    let state = temp.app_state();
+    let cfg = HarnessConfig::default();
+    state.root_store.save_config(&cfg).unwrap();
+    let profile = cfg.active_profile();
+    let binding = policy::binding(&cfg, &profile);
+    let mut changed = cfg.clone();
+    changed
+        .profiles
+        .iter_mut()
+        .find(|p| p.id == profile.id)
+        .unwrap()
+        .api_key = "new synthetic credential".into();
+    policy::validate(&mut changed, &cfg).unwrap();
+    assert_ne!(
+        policy::binding(&changed, &changed.active_profile()),
+        binding
+    );
+    state.root_store.save_config(&changed).unwrap();
+    for (payload, status) in [
+        (
+            json!({"model_binding":binding, "prompt":"expired"}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"prompt":"a","attachments":[{"name":"f","content":"x".repeat(512*1024+1)}]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"attachments":[{"name":"e","saved_path":".lizi/uploads/up_../../config.json"}]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"attachments":vec![json!({"name":"f","content":"x"});33]}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let req = serde_json::from_value(payload).unwrap();
+        assert_eq!(
+            chat_stream(State(state.clone()), Json(req)).await.status(),
+            status
+        );
+    }
+    let stale = serde_json::from_value(
+        json!({"project_id":"other","name":"hello.txt","content_base64":"eA=="}),
+    )
+    .unwrap();
+    assert_eq!(
+        upload_file(State(state.clone()), Json(stale))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(state.root_store.list_sessions().unwrap().is_empty());
+    assert!(!state.general_workspace.join(".lizi/uploads").exists());
+}
+
+#[tokio::test]
 async fn general_chat_stream_skips_configured_mcp_and_reports_its_terminal_status() {
     let temp = TestWorkspace::new();
     let state = temp.app_state();

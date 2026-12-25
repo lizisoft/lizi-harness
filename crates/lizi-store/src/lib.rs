@@ -74,6 +74,41 @@ pub struct ModelPolicy {
     pub overrides: HashMap<String, serde_json::Value>,
     pub routing: ModelRouting,
     pub chat_fallback: bool,
+    /// Only explicitly authorized candidates on this profile can be selected.
+    pub auto_models: Vec<String>,
+    /// Opaque revision, rotated when credentials change. Never derived from a key.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub credential_revision: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelPreference {
+    #[default]
+    Auto,
+    Fast,
+    Deep,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyLanguage {
+    #[default]
+    Auto,
+    Chinese,
+    TraditionalChinese,
+    English,
+}
+impl ReplyLanguage {
+    pub fn instruction(self) -> &'static str {
+        match self {
+            Self::Auto => "",
+            Self::Chinese => "\nUse Simplified Chinese for replies by default, unless the user specifies otherwise.",
+            Self::TraditionalChinese => "\nUse Traditional Chinese for replies by default, unless the user specifies otherwise.",
+            Self::English => "\nUse English for replies by default, unless the user specifies otherwise.",
+        }
+    }
 }
 
 fn default_spending_limit() -> f64 {
@@ -86,6 +121,14 @@ fn new_step_limit() -> usize {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarnessConfig {
     pub active_profile_id: String,
+    #[serde(default)]
+    pub model_preference: ModelPreference,
+    #[serde(default)]
+    pub manual_autonomy: bool,
+    #[serde(default)]
+    pub reply_language: ReplyLanguage,
+    #[serde(default)]
+    pub reopen_recent: bool,
     #[serde(default = "new_step_limit")]
     pub max_steps: usize,
     #[serde(default = "default_spending_limit")]
@@ -129,6 +172,10 @@ impl Default for HarnessConfig {
     fn default() -> Self {
         Self {
             active_profile_id: "mock".into(),
+            model_preference: ModelPreference::Auto,
+            manual_autonomy: false,
+            reply_language: ReplyLanguage::Auto,
+            reopen_recent: false,
             max_steps: new_step_limit(),
             max_cost_usd: default_spending_limit(),
             autonomy: serde_json::Value::Null,
@@ -386,6 +433,23 @@ impl EventStore {
         let path = self.config_path();
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<HarnessConfig>(&raw) {
+                // 2.0 saved no preference flags. Retain previous explicit effort,
+                // nonstandard tuning and Basic mode without rewriting the file.
+                let legacy: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                if legacy.get("model_preference").is_none()
+                    && cfg.reasoning_effort != ReasoningEffort::Off
+                {
+                    cfg.model_preference = ModelPreference::Manual;
+                }
+                if legacy.get("manual_autonomy").is_none() {
+                    let defaults = serde_json::json!({"mode":"adaptive","initial_steps":8,"step_extension":4,
+                        "max_repeated_failures":4,"max_verification_attempts":5,"max_parallel_workers":8,
+                        "max_subagent_depth":2,"planning_enabled":true,"semantic_compaction":true});
+                    cfg.manual_autonomy = cfg
+                        .autonomy
+                        .as_object()
+                        .is_some_and(|o| o.iter().any(|(k, v)| defaults.get(k) != Some(v)));
+                }
                 cfg.hydrate_defaults();
                 return cfg;
             }
@@ -652,6 +716,51 @@ mod tests {
     use super::*;
     use lizi_protocol::TurnStatus;
     use std::env;
+
+    #[test]
+    fn studio_21_legacy_preferences_are_migrated_without_touching_the_source() {
+        let tmp = env::temp_dir().join(new_id("lizi_old"));
+        let store = EventStore::new(&tmp).unwrap();
+        let mut legacy = serde_json::to_value(HarnessConfig::default()).unwrap();
+        for field in [
+            "model_preference",
+            "manual_autonomy",
+            "reply_language",
+            "reopen_recent",
+        ] {
+            legacy.as_object_mut().unwrap().remove(field);
+        }
+        legacy["extra_field"] = serde_json::json!({"custom":true});
+        let path = store.config_path();
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let initial = store.load_config();
+        assert_eq!(initial.model_preference, ModelPreference::Auto);
+        assert!(!initial.manual_autonomy && !initial.reopen_recent);
+        legacy["reasoning_effort"] = serde_json::json!("high");
+        legacy["max_cost_usd"] = serde_json::json!(0.75);
+        legacy["autonomy"] = serde_json::json!({"max_parallel_workers":2,"planning_enabled":false});
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut old = store.load_config();
+        assert_eq!(old.model_preference, ModelPreference::Manual);
+        assert!(old.manual_autonomy);
+        assert_eq!(old.reasoning_effort, ReasoningEffort::High);
+        assert_eq!(old.max_cost_usd, 0.75);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        old.model_preference = ModelPreference::Auto;
+        old.manual_autonomy = false;
+        old.reopen_recent = true;
+        old.reply_language = ReplyLanguage::English;
+        store.save_config(&old).unwrap();
+        let saved = store.load_config();
+        assert_eq!(saved.model_preference, ModelPreference::Auto);
+        assert!(!saved.manual_autonomy && saved.reopen_recent);
+        assert_eq!(saved.reply_language, ReplyLanguage::English);
+        assert_eq!(saved.autonomy, old.autonomy);
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(raw["extra_field"], legacy["extra_field"]);
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn append_load_and_fork_session() {

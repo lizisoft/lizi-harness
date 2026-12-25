@@ -2,7 +2,7 @@
   "name": "lizi-engineering",
   "displayName": "栗子工程助手",
   "description": "在 VS Code 中连接本机栗子工作台，查询项目符号、语言服务、选区草稿和差异。",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "publisher": "lizi-harness",
   "license": "MIT",
   "engines": { "vscode": "^1.85.0" },

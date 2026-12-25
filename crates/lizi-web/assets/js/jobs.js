@@ -253,7 +253,7 @@
         model.value = data.config.active_profile_id;
         if (model.selectedIndex < 0 && model.options.length) model.selectedIndex = 0;
         configured = !!model.value; create.disabled = !configured;
-        if (!configured) { formError.textContent = '请先在模型设置中配置可用模型。'; formError.hidden = false; }
+        if (!configured) { formError.textContent = '请先在模型管理中连接可用模型。'; formError.hidden = false; }
       } catch (error) { if (alive) { formError.textContent = error.message; formError.hidden = false; } }
       try {
         const data = await api('/api/channels');

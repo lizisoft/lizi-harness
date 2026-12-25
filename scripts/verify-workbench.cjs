@@ -83,6 +83,7 @@ async function run(){
     projects:[{id:'fixture',name:'报价演示',path:project}],active_project_id:'fixture'
   }));
   const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>/^(Path|SystemRoot|SystemDrive|TEMP|TMP|HOME|UserProfile|ComSpec|WINDIR|ProgramFiles|ProgramFiles\(x86\)|ProgramW6432|PATHEXT|APPDATA|LOCALAPPDATA)$/i.test(k)));
+  for(const key of ['HOME','USERPROFILE','LOCALAPPDATA','APPDATA'])env[key]=root;
   app=spawn(exe,['--workspace',root,'ui','--port','0'],{cwd:root,windowsHide:true,stdio:'ignore',env});
   for(let i=0;i<160;i++){
     try{
@@ -92,7 +93,8 @@ async function run(){
     }catch{}
     await nap(80);
   }
-  assert((await api('/api/health')).data.ok);
+  const health=(await api('/api/health')).data;
+  assert(health.ok);assert.equal(health.version,'2.1.0');
   browser=await chromium.launch({headless:true,executablePath:process.env.LIZI_TEST_BROWSER||undefined});
   page=await browser.newPage({viewport:{width:1310,height:865}});
   page.setDefaultTimeout(20000);
@@ -101,10 +103,40 @@ async function run(){
   await page.goto(origin);await page.locator('#btnProjectTools').waitFor();
   const open=()=>page.locator('#btnProjectTools').click();
   const close=()=>page.locator('#btnCloseSettings').click();
-  const tab=t=>page.locator('[data-stab="'+t+'"]').click();
+  const tab=async t=>{await page.locator('.modal-nav .mnav-btn[data-stab="'+t+'"]').click();await page.locator('#stab-'+t).waitFor();};
   const byText=(container,text)=>page.locator(container).getByRole('button',{name:text,exact:true});
   const activeApproval=page.locator('.approval-card:not(.resolved):not(.denied) [data-decision="allow_once"]').first();
   await open();
+  // The simplified default path prepares reviewable drafts without calling a model.
+  const beforeDraft=requests.length;
+  await page.locator('#browserTask').fill('核对报价页面保存按钮');
+  await page.locator('#browserDraft').click();
+  await page.locator('#settingsModal').waitFor({state:'hidden'});
+  assert((await page.locator('#promptInput').inputValue()).includes('核对报价页面保存按钮'));
+  assert.equal(requests.length,beforeDraft);
+  await page.locator('#promptInput').fill('');
+  await open();
+  await byText('#projectToolsRoot','并行开发').click();
+  await page.locator('#parallelTask').fill('分析报价和订单的边界');
+  await page.locator('#parallelDraft').click();
+  await page.locator('#settingsModal').waitFor({state:'hidden'});
+  assert((await page.locator('#promptInput').inputValue()).includes('分析报价和订单的边界'));
+  assert.equal(requests.length,beforeDraft);
+  await page.locator('#promptInput').fill('');
+  await open();
+  assert.equal(await page.locator('#browserAdvanced').evaluate(e=>e.open),false);
+  await page.locator('#quickCheckEntry').selectOption('index.html');
+  await page.locator('#quickBrowserCheck').click();
+  const quick=page.locator('#projectToolsRoot .project-quick .lz-evidence');
+  await quick.waitFor({timeout:120000});
+  assert((await quick.innerText()).includes('页面主体可见'),await quick.innerText());
+  await quick.locator('img').scrollIntoViewIfNeeded();
+  await page.waitForFunction(()=>document.querySelector('#projectToolsRoot .project-quick .lz-evidence img')?.naturalWidth>0);
+  assert.equal(requests.length,beforeDraft);
+  assert(!(await api('/api/config')).data.config.browser_checks?.fixture);
+  await shot('check-quick');
+  console.log('PASS browser and parallel task drafts without model calls, quick page check with screenshot and no automatic check changes');
+  await page.locator('#browserAdvanced > summary').click();
   const tips=page.locator('.lz-suggestions');
   await tips.locator('summary').click();
   assert.equal(await tips.locator('select').inputValue(),'index.html');
@@ -130,11 +162,11 @@ async function run(){
   await page.locator('#saveBrowserCheck').click();
   await page.locator('#projectToolsRoot .lz-ok').filter({hasText:'验收方案已保存'}).waitFor();
   await page.locator('#runBrowserCheck').click();
-  const manual=page.locator('#projectToolsRoot .lz-evidence');
+  const manual=page.locator('#browserAdvanced .lz-evidence');
   await manual.waitFor({timeout:120000});
   assert((await manual.innerText()).includes('检查通过'),await manual.innerText());
   await manual.locator('img').scrollIntoViewIfNeeded();
-  await page.waitForFunction(()=>document.querySelector('#projectToolsRoot .lz-evidence img')?.naturalWidth>0);
+  await page.waitForFunction(()=>document.querySelector('#browserAdvanced .lz-evidence img')?.naturalWidth>0);
   await shot('check-result');
   await page.setViewportSize({width:390,height:800});
   await page.locator('#checkEntry').scrollIntoViewIfNeeded();
@@ -143,6 +175,8 @@ async function run(){
   await page.locator('#projectToolsRoot .lz-ok').filter({hasText:'已关闭'}).waitFor();
   await page.setViewportSize({width:1310,height:865});
   await byText('#projectToolsRoot','并行开发').click();
+  assert.equal(await page.locator('#parallelAdvanced').evaluate(e=>e.open),false);
+  await page.locator('#parallelAdvanced > summary').click();
   const workers=page.locator('.lz-workers .lz-list>.lz-panel');
   await workers.nth(0).locator('textarea').fill('分工测试甲 修改单价');
   await workers.nth(0).locator('input[aria-label="可写文件或目录"]').fill('甲.txt');
@@ -187,7 +221,7 @@ async function run(){
   assert.equal(fs.readFileSync(a,'utf8'),original);
   assert.equal(fs.readFileSync(b,'utf8'),'保留');
   console.log('PASS complete change preview and selective restore from conversation');
-  await page.locator('#btnOpenSettings').click();await tab('general');
+  await page.locator('#btnOpenSettings').click();await tab('security');
   await page.locator('#toggleSandbox').waitFor();
   assert.equal((await api('/api/execution')).data.mode,'os_native');
   assert.equal((await api('/api/execution',{mode:'trusted_local',project_id:'fixture'})).status,400);
@@ -216,11 +250,15 @@ async function run(){
   await page.locator('#promptInput').fill('');
   await page.locator('#btnOpenSettings').click();
   console.log('PASS reviewed skill reaches the composer and is not sent without instruction');
-  await tab('channels');
+  await tab('extensions');
+  await page.locator('#stab-extensions [data-stab=channels]').click();
+  await page.locator('#stab-channels').waitFor();
   await byText('#channelRoot','添加渠道').click();
   await page.locator('#channelRoot').getByLabel('接入方向').count();
   await shot('channel-form');
-  await tab('jobs');
+  await close();
+  await page.locator('#btnOpenJobs').click();
+  await page.locator('#stab-jobs').waitFor();
   await page.locator('#jobRoot form input').first().fill('一次本机验收');
   await page.locator('#jobRoot textarea').first().fill('只读检查当前文件');
   await page.locator('#jobRoot form select').first().selectOption('once');

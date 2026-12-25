@@ -60,6 +60,18 @@ globalThis.LiziPolicy=(()=>{
     const grid=el('div','lz-grid');
     for(const [key,label,fallback,min,max] of controls)grid.append(field(label,number('tune-'+key,a[key]??fallback,min,max)));
     tune.content.append(grid,flag('tunePlan',a.planning_enabled!==false,'允许模型按需制订和修订计划'),flag('tuneSemantic',a.semantic_compaction!==false,'空间不足时允许当前模型概括旧消息'));
+    const custom=flag('manualAutonomy',!!config.manual_autonomy,'固定以下执行参数');
+    const toggle=custom.querySelector('input');
+    const noteAuto=el('div','lz-help');
+    const updateAuto=()=>{
+      noteAuto.textContent=toggle.checked?'已固定使用下列参数。取消勾选可恢复自动调整。':'由栗子按任务自动分配。修改下面的参数后会切换为手动。';
+    };
+    tune.content.prepend(custom,noteAuto);
+    tune.content.addEventListener('input',event=>{
+      if(event.target!==toggle)toggle.checked=true;
+      updateAuto();
+    });
+    updateAuto();
     const modeChanged=()=>{
       tune.n.hidden=mode.value==='basic';
       blurb.textContent=tune.n.hidden?'固定步数预算，最多验收两次。用于重现旧版行为和对照测试。':
@@ -132,7 +144,7 @@ globalThis.LiziPolicy=(()=>{
     }
     routeGrid.append(field('长输入阈值（字符）',number('routeLength',routing.long_threshold??8000,1,100000000)));
     routes.content.append(flag('routeEnabled',!!routing.enabled,'允许按任务选择模型'),list,routeGrid,
-      el('div','lz-help','仅在本配置的服务地址内切换，优先匹配图片、长输入、项目、简短新对话。分工另有独立设置。不同型号计价可能不同。'));
+      el('div','lz-help','启用后优先使用这里的规则。手动固定模型时暂停自动选择。分工使用单独设置的模型，费用可能不同。'));
     if(!isMock&&names.length){panel.append(capabilities.n,routes.n);fillEditor();}
     else panel.append(el('p','lz-help','连接模型后，可在这里读取上下文窗口、推理档位，并为不同任务选择同一服务商下的模型。'));
     const save=button('保存策略',async()=>{
@@ -148,7 +160,7 @@ globalThis.LiziPolicy=(()=>{
           for(const [key] of routeFields)r[key]=$('route-'+key).value.trim();
           policy.routing=r;policy.chat_fallback=!!$('fallbackChat')?.checked;policies[p.id]=policy;
         }
-        await saveConfigToServer({...config,autonomy:a2,max_steps:Number(cap.value),max_cost_usd:Number(cost.value),model_policies:policies});
+        await saveConfigToServer({...config,manual_autonomy:toggle.checked,autonomy:a2,max_steps:Number(cap.value),max_cost_usd:Number(cost.value),model_policies:policies});
         note('已保存，下次任务生效。');showToast('模型策略已保存');
       }catch(e){note(e.message,true);}finally{save.disabled=false;}
     },true);save.id='savePolicy';

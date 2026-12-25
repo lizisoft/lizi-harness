@@ -168,6 +168,11 @@ pub(crate) async fn print_events(
                     approval_unavailable = true;
                 }
             }
+            EventKind::AutomaticCheckCompleted { report, .. } => {
+                if let Some(message) = report.get("summary").and_then(|v| v.as_str()) {
+                    eprintln!("检查结果 · {message}");
+                }
+            }
             EventKind::ToolCallStarted { call } => {
                 println!("  [TOOL ->] {} {}", call.name, call.arguments);
             }

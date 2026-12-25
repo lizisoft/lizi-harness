@@ -47,10 +47,13 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/></svg>
           <span id="archiveNavLabel">已归档对话</span>
         </button>
-        <button id="btnOpenJobs" type="button" class="nav-item" title="定时任务与运行记录">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-          <span>定时任务</span>
-        </button>
+        <section class="sb-tools" aria-label="我的工具">
+          <div class="sb-section-head">我的工具</div>
+          <button type="button" id="btnOpenLibrary" class="nav-item"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v16M9 4v16M14 5l5 15M2 20h20"/></svg><span>知识库</span></button>
+          <button type="button" id="btnOpenOffice" class="nav-item"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h10l4 4v14H5zM14 3v6h5M8 13h8M8 17h5"/></svg><span>办公文档</span></button>
+          <button type="button" id="btnOpenJobs" class="nav-item"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>定时任务</span></button>
+          <button type="button" id="btnOpenExtensions" class="nav-item"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 17.5h7M17.5 14v7"/></svg><span>扩展中心</span></button>
+        </section>
         <div class="sb-search">
           <span class="sb-search-icon" aria-hidden="true">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -181,7 +184,7 @@
             <div id="onboardingStatus" class="model-onboarding-status hidden" role="status" aria-live="polite" aria-atomic="true"></div>
             <div class="model-onboarding-actions">
               <button type="button" class="model-onboarding-offline">先离线体验一下</button>
-              <button type="button" class="btn-outline model-onboarding-settings hidden">打开模型设置</button>
+              <button type="button" class="btn-outline model-onboarding-settings hidden">打开模型管理</button>
               <button type="submit" class="btn-solid model-onboarding-submit">测试并开始</button>
             </div>
           </form>
@@ -202,12 +205,12 @@
             <textarea
               id="promptInput"
               rows="1"
-              placeholder="问点什么，或点 + 添加附件…"
+              placeholder="说说想做什么，也可以拖入文档或图片…"
             ></textarea>
 
             <div class="composer-bar">
               <div class="cb-left">
-                <button id="btnAttachFile" class="cb-icon-btn" title="上传文件或图片">
+                <button id="btnAttachFile" class="cb-icon-btn" title="添加文档、图片或其他附件">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                 </button>
 
@@ -270,7 +273,11 @@
                       <div id="popModelList" class="pop-model-list"></div>
                     </div>
                     <div class="pop-divider"></div>
-                    <div id="popEffortSection" class="pop-section">
+                    <div class="pop-section">
+                      <div class="pop-label">思考方式</div>
+                      <div class="easy-method" id="popMethod" role="group" aria-label="思考方式"></div>
+                    </div>
+                    <div id="popEffortSection" class="pop-section hidden">
                       <div class="pop-label">
                         <span>思考强度</span>
                         <span id="popEffortValue" class="pop-effort-value" data-tier="off">关闭</span>
@@ -323,67 +330,24 @@
     </main>
   </div>
 
-  <!-- Unified Settings Modal (All configuration cleanly in ONE place) -->
-  <div id="settingsModal" class="modal-backdrop hidden">
-    <div class="modal">
+    <!-- Settings and workspace tools share the frame, with independent navigation. -->
+    <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsHeading">
+      <div class="modal">
       <div class="modal-nav">
         <div class="modal-nav-title">设置</div>
-        <button class="mnav-btn active" data-stab="models">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a4 4 0 0 0-4 4v2H6a2 2 0 0 0-2 2v8a4 4 0 0 0 4 4h8a4 4 0 0 0 4-4v-8a2 2 0 0 0-2-2h-2V6a4 4 0 0 0-4-4Z"/><circle cx="9.5" cy="14" r="1"/><circle cx="14.5" cy="14" r="1"/></svg>
-          <span>模型设置</span>
-        </button>
-        <button type="button" class="mnav-btn" data-stab="policy">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 17h16M8 4v6M16 14v6"/></svg><span>模型策略</span>
-        </button>
-        <button class="mnav-btn" data-stab="appearance">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
-          <span>外观与显示</span>
-        </button>
-        <button class="mnav-btn" data-stab="general">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
-          <span>通用设置</span>
-        </button>
-        <button class="mnav-btn" data-stab="memories">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>
-          <span>偏好与记忆</span>
-        </button>
-        <button type="button" class="mnav-btn" data-stab="library">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v16M9 4v16M14 5l5 15M2 20h20"/></svg><span>知识库</span>
-        </button>
-        <button class="mnav-btn" data-stab="mcp">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>
-          <span>扩展工具</span>
-        </button>
-        <button type="button" class="mnav-btn" data-stab="extensions">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 17.5h7M17.5 14v7"/></svg><span>插件与角色</span>
-        </button>
-        <button type="button" class="mnav-btn" data-stab="project">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="17" rx="3"/><path d="M3 8h18M9 14l2 2 4-5"/></svg><span>项目工具</span>
-        </button>
-        <button type="button" class="mnav-btn" data-stab="engineering">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l-7 7 7 7M15 5l7 7-7 7M14 3l-4 18"/></svg><span>工程分析</span>
-        </button>
-        <button type="button" class="mnav-btn" data-stab="office">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h10l4 4v14H5zM14 3v6h5M8 13h8M8 17h5"/></svg><span>办公文档</span>
-        </button>
-        <button type="button" class="mnav-btn" data-stab="jobs">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>定时任务</span>
-        </button>
-        <button type="button" class="mnav-btn" data-stab="channels">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10a7 7 0 1 1 14 0c0 6 2 6 2 7H3c0-1 2-1 2-7M10 21h4"/></svg><span>消息渠道</span>
-        </button>
-        <button type="button" class="mnav-btn" data-stab="remote">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v12H4zM12 16v4M8 20h8M8 8l3 2-3 2M13 12h3"/></svg><span>远程任务</span>
-        </button>
-        <button type="button" class="mnav-btn" data-stab="evals">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18M8 16v-5M13 16V6M18 16V9"/></svg><span>对照评测</span>
-        </button>
-        <div class="modal-nav-foot">栗子 Harness 2.0</div>
+        <button type="button" class="mnav-btn active" data-stab="general"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg><span>通用设置</span></button>
+        <button type="button" class="mnav-btn" data-stab="models"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a4 4 0 0 0-4 4v2H6a2 2 0 0 0-2 2v8a4 4 0 0 0 4 4h8a4 4 0 0 0 4-4v-8a2 2 0 0 0-2-2h-2V6a4 4 0 0 0-4-4Z"/><circle cx="9.5" cy="14" r="1"/><circle cx="14.5" cy="14" r="1"/></svg><span>模型管理</span></button>
+        <button type="button" class="mnav-btn" data-stab="memories"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg><span>个性化</span></button>
+        <button type="button" class="mnav-btn" data-stab="extensions"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 17.5h7M17.5 14v7"/></svg><span>扩展中心</span></button>
+        <button type="button" class="mnav-btn" data-stab="security"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3 4 6v5q0 7 8 11 8-4 8-11V6z"/><path d="m8.5 12 2.4 2.4 4.6-5"/></svg><span>安全与权限</span></button>
+        <button type="button" class="mnav-btn" data-stab="advanced"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 17h16M8 4v6M16 14v6"/></svg><span>高级设置</span></button>
+        <div class="modal-nav-foot">栗子 Harness 2.1</div>
       </div>
 
       <div class="modal-content">
         <div class="modal-top">
-          <h2 id="settingsHeading">模型设置</h2>
+          <button type="button" id="settingsBack" class="icon-btn hidden" aria-label="返回上一级" title="返回上一级"><svg width="17" height="17" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H4m7-7-7 7 7 7"/></svg></button>
+          <h2 id="settingsHeading">通用设置</h2>
           <button id="btnCloseSettings" class="icon-btn" title="关闭">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
@@ -391,16 +355,16 @@
 
         <div id="stab-policy" class="stab-panel hidden v2-panel"><div id="policyRoot" class="lz-stack"></div></div>
         <div id="stab-library" class="stab-panel hidden v2-panel"><div id="libraryRoot" class="lz-stack"></div></div>
-        <div id="stab-extensions" class="stab-panel hidden v2-panel"><div id="extensionsRoot" class="lz-stack"></div></div>
+        <div id="stab-plugins" class="stab-panel hidden v2-panel"><div id="extensionsRoot" class="lz-stack"></div></div>
         <div id="stab-engineering" class="stab-panel hidden v2-panel"><div id="engineeringRoot" class="lz-stack"></div></div>
         <div id="stab-office" class="stab-panel hidden v2-panel"><div id="officeRoot" class="lz-stack"></div></div>
         <div id="stab-remote" class="stab-panel hidden v2-panel"><div id="remoteRoot" class="lz-stack"></div></div>
         <div id="stab-evals" class="stab-panel hidden v2-panel"><div id="evalsRoot" class="lz-stack"></div></div>
-        <!-- TAB 1: MODELS & API KEYS -->
+          <!-- Workspace tools -->
         <div id="stab-project" class="stab-panel hidden"><div id="projectToolsRoot" class="lz-stack"></div></div>
         <div id="stab-jobs" class="stab-panel hidden"><div id="jobRoot" class="lz-stack"></div></div>
         <div id="stab-channels" class="stab-panel hidden"><div id="channelRoot" class="lz-stack"></div></div>
-        <div id="stab-models" class="stab-panel stab-models-panel">
+          <div id="stab-connections" class="stab-panel hidden stab-models-panel">
           <div class="models-layout">
             <div class="provider-col">
               <div id="profileList" class="provider-list"></div>
@@ -414,6 +378,8 @@
                 离线体验模式无需填写密钥，仅用于试用界面操作。日常使用请在左侧选一个常用大模型（如 DeepSeek、OpenAI、Claude 等）并填入密钥。
               </div>
 
+                <details class="easy-more" id="connectionDetails">
+                  <summary>服务地址和接口格式</summary>
               <div class="field-row">
                 <div class="field">
                   <label>服务商名称</label>
@@ -430,12 +396,12 @@
                 </div>
               </div>
 
-              <div id="realApiFields">
                 <div class="field">
                   <label>服务地址</label>
                   <input type="text" id="editApiBase" placeholder="https://api.deepseek.com/v1" />
                 </div>
-
+                </details>
+                <div id="realApiFields">
                 <div class="field">
                   <label>访问密钥 (API Key)</label>
                   <div class="inline-group">
@@ -450,7 +416,7 @@
                     <button type="button" id="btnFetchModels" class="link-action">自动获取模型列表</button>
                   </div>
                   <div class="inline-group">
-                    <input type="text" id="editModel" placeholder="输入模型名称，或点右上角「自动获取模型列表」" />
+                    <input type="text" id="editModel" placeholder="留空自动选择，也可以填写模型名称" />
                     <select id="fetchedModelPicker" class="hidden" style="max-width:210px"></select>
                   </div>
                   <div id="availModelsHint" class="field-note"></div>
@@ -503,9 +469,7 @@
 
         <!-- TAB 3: LONG-TERM MEMORIES -->
         <div id="stab-memories" class="stab-panel hidden">
-          <div class="info-banner">
-            <strong>偏好与记忆</strong> 会自动带入后续对话，让 Lizi 记住你的回答风格、常用习惯或项目规范，不用每次重复交代。
-          </div>
+            <div class="easy-mem-head"><div><b>偏好与记忆</b><div class="sr-desc">比如希望回答更短，或记住项目里的约定。</div></div><button id="openSkills" type="button" class="btn-outline">经验与技能</button></div>
 
           <div class="mem-add-card">
             <div class="mcp-add-title">新增一条记忆</div>
@@ -533,25 +497,21 @@
               <label>记住的内容</label>
               <input type="text" id="memContent" placeholder="例如：回复尽量简短直接、优先用中文表格整理结论" autocomplete="off" />
             </div>
-            <div class="field">
-              <label>标签（可选，逗号分隔）</label>
-              <div class="inline-group">
-                <input type="text" id="memTags" placeholder="例如 风格, 习惯" autocomplete="off" />
-                <button type="button" id="btnAddMemory" class="btn-solid btn-nowrap">添加</button>
-              </div>
-            </div>
+                <div class="easy-mem-row">
+                  <details class="easy-more"><summary>标签（可选）</summary><input type="text" id="memTags" placeholder="多个标签用逗号分隔" autocomplete="off" /></details>
+                  <button type="button" id="btnAddMemory" class="btn-solid">添加记忆</button>
+                </div>
           </div>
 
           <div id="memoryList" class="mem-list"></div>
           <div id="knowledgeDerive"></div>
         </div>
 
-        <!-- TAB 4: APPEARANCE & DISPLAY -->
-        <div id="stab-appearance" class="stab-panel hidden">
+          <div id="stab-general" class="stab-panel easy-panel">
           <div class="setting-row">
             <div>
               <div class="sr-title">界面主题</div>
-              <div class="sr-desc">自由切换清爽浅色或护眼深色模式，立刻生效。</div>
+              <div class="sr-desc">选择你看着舒服的颜色。</div>
             </div>
             <div class="theme-cards">
               <button class="theme-card" data-set-theme="light">
@@ -567,47 +527,96 @@
 
           <div class="setting-row setting-row-stack">
             <div>
-              <div class="sr-title">回答与过程详细度</div>
-              <div class="sr-desc">控制 Lizi 的回答篇幅，以及对话中「思考过程、操作步骤、耗时统计」的展开程度。也可在输入框右下角随时切换。</div>
+              <div class="sr-title">回答详略</div>
+              <div class="sr-desc">对话中也可以随时调整。</div>
             </div>
             <div class="detail-cards" id="settingsDetailCards">
               <button type="button" class="detail-card" data-set-detail="concise">
                 <div class="dc-title">简洁</div>
-                <div class="dc-desc">回答精炼直达重点；折叠思考与操作明细，隐藏技术统计</div>
+                <div class="dc-desc">只看重点和结果</div>
               </button>
               <button type="button" class="detail-card" data-set-detail="balanced">
                 <div class="dc-title">标准</div>
-                <div class="dc-desc">详略得当；思考自动收起，关键步骤用通俗摘要展示</div>
+                <div class="dc-desc">结果和关键步骤</div>
               </button>
               <button type="button" class="detail-card" data-set-detail="detailed">
                 <div class="dc-title">详细</div>
-                <div class="dc-desc">展开完整思考、原始命令输出与 Token/费用明细（适合调试）</div>
+                <div class="dc-desc">展开过程和用量明细</div>
               </button>
             </div>
           </div>
-        </div>
+            <div class="setting-row">
+              <div><label class="sr-title" for="replyLanguage">回复语言</label><div class="sr-desc">对话里指定语言时，优先听你的。</div></div>
+              <select class="easy-select" id="replyLanguage"><option value="auto">跟随对话</option><option value="chinese">简体中文</option><option value="traditional_chinese">繁體中文</option><option value="english">English</option></select>
+            </div>
+            <div class="setting-row">
+              <div><label class="sr-title" for="startupPage">启动时打开</label><div class="sr-desc">只会恢复当前工作空间的对话。</div></div>
+              <select class="easy-select" id="startupPage"><option value="new">新聊天</option><option value="recent">最近一次对话</option></select>
+            </div>
+          </div>
+          <div id="stab-models" class="stab-panel hidden easy-panel">
+            <div class="easy-current">
+              <div><span class="sr-desc" id="easyProfile"></span><b id="easyModel"></b></div>
+              <button type="button" data-stab="connections" id="manageConnections" class="btn-outline">连接或更换模型</button>
+            </div>
+            <div class="setting-row setting-row-stack">
+              <div class="sr-title">思考方式</div>
+              <div class="easy-method" id="modelPreference" role="group" aria-label="思考方式"></div>
+              <div class="sr-desc" id="methodHint"></div>
+              <label class="easy-manual hidden" id="manualEffortLabel">思考强度 <select id="manualEffort" class="easy-select"></select></label>
+            </div>
+            <div class="setting-row">
+              <div><label class="sr-title" for="easyCost">会话费用上限（美元，估算）</label><div class="sr-desc">同一对话累计计算。达到上限后停止后续请求，实际扣费以服务商为准。</div></div>
+              <input type="number" id="easyCost" class="setting-input setting-number" min="0.000001" max="1000000" step="any" required />
+            </div>
+            <details id="autoModels" class="easy-more"><summary>允许自动切换的模型</summary>
+              <div class="sr-desc" id="candidateHint"></div>
+              <div id="candidateList"></div>
+            </details>
+            <div class="easy-save"><span id="modelResult" role="status" class="sr-desc"></span><button type="button" id="saveModelSettings" class="btn-solid">保存偏好</button></div>
+          </div>
 
-        <!-- TAB 5: GENERAL -->
-        <div id="stab-general" class="stab-panel hidden">
+          <div id="stab-extensions" class="stab-panel hidden easy-panel">
+            <button class="easy-link" type="button" data-stab="plugins"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 17.5h7M17.5 14v7"/></svg><span><b>插件与角色</b><small>为当前项目添加能力，或选择专门的工作角色。</small></span><i aria-hidden="true">›</i></button>
+            <button class="easy-link" type="button" data-stab="mcp"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg><span><b>外部工具</b><small>连接本机或第三方工具服务（MCP）。</small></span><i aria-hidden="true">›</i></button>
+            <button class="easy-link" type="button" data-stab="channels"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10a7 7 0 1 1 14 0c0 6 2 6 2 7H3c0-1 2-1 2-7M10 21h4"/></svg><span><b>消息渠道</b><small>将消息平台接入栗子，管理接收和发送规则。</small></span><i aria-hidden="true">›</i></button>
+          </div>
+
+          <div id="stab-security" class="stab-panel hidden easy-panel">
           <div class="setting-row">
             <div style="min-width:0">
-              <div class="sr-title">当前打开的文件夹</div>
+              <div class="sr-title">当前工作范围</div>
               <div class="sr-desc workspace-path-text" id="settingsWorkspacePath"></div>
             </div>
           </div>
-          <div class="setting-row">
-            <div>
-              <div class="sr-title">单次任务步数上限</div>
-              <div class="sr-desc">防止复杂任务一直重复执行，达到上限会自动停下汇报。</div>
+            <div class="setting-row"><div><label class="sr-title" for="easyMode">执行权限</label><div class="sr-desc" id="easyModeHint"></div></div>
+              <select id="easyMode" class="easy-select"><option value="plan">只看不改</option><option value="ask">每次确认</option><option value="auto">自动执行</option></select>
             </div>
-            <input type="number" id="editMaxSteps" class="setting-input setting-number" min="1" max="1000000" value="60" />
-          </div>
           <div class="setting-row setting-row-stack" id="executionGuard">
             <div>
               <div class="sr-title">命令运行保护</div>
               <div id="commandProtectionDesc" class="sr-desc">默认使用隔离环境执行命令。无法建立隔离时停止，不自动放开权限。</div>
             </div>
             <div id="executionControls" class="lz-actions"></div>
+          </div>
+            <div class="setting-row"><div><div class="sr-title">联网和资料发送</div><div class="sr-desc">模型请求会发往你选定的服务。网页搜索、外部工具和消息渠道各自使用网络，命令隔离只限制本地命令。</div></div></div>
+            <button class="easy-link" type="button" data-stab="remote"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v12H4zM12 16v4M8 20h8M8 8l3 2-3 2M13 12h3"/></svg><span><b>远程任务与设备</b><small>管理远程连接、授权和任务记录。</small></span><i aria-hidden="true">›</i></button>
+          </div>
+
+          <div id="stab-advanced" class="stab-panel hidden easy-panel">
+            <p class="easy-intro">默认由栗子按任务调整。需要限制费用、固定规则或排查问题时，再来这里修改。</p>
+            <button class="easy-link" type="button" data-stab="policy"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 17h16M8 4v6M16 14v6"/></svg><span><b>模型与任务策略</b><small>查看模型能力，指定分工、模型选择和预算。</small></span><i aria-hidden="true">›</i></button>
+            <button class="easy-link" type="button" data-stab="runtime"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="17" rx="3"/><path d="M3 8h18M9 14l2 2 4-5"/></svg><span><b>项目执行与检查</b><small>调整步数上限、代码索引和验收命令。</small></span><i aria-hidden="true">›</i></button>
+            <button class="easy-link" type="button" data-stab="evals"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18M8 16v-5M13 16V6M18 16V9"/></svg><span><b>对照评测</b><small>导入评测结果，比较不同执行方式的表现。</small></span><i aria-hidden="true">›</i></button>
+          </div>
+
+          <div id="stab-runtime" class="stab-panel hidden easy-panel">
+          <div class="setting-row">
+            <div>
+              <div class="sr-title">单次任务步数上限</div>
+              <div class="sr-desc">防止复杂任务一直重复执行，达到上限会自动停下汇报。</div>
+            </div>
+            <input type="number" id="editMaxSteps" class="setting-input setting-number" min="1" max="1000000" value="60" />
           </div>
           <div class="setting-row">
             <div>
@@ -618,8 +627,8 @@
           </div>
           <div class="setting-row setting-row-stack">
             <div>
-              <div class="sr-title">改完文件后自动检查（可选）</div>
-              <div class="sr-desc">对所有项目生效。请使用当前命令环境支持的语法。失败后由模型诊断，重试次数受模型策略和总预算限制。</div>
+              <div class="sr-title">指定验收命令（可选）</div>
+              <div class="sr-desc">留空时，自适应模式会检查已记录的文件改动。指定命令后会对所有项目运行，请只填写信任的命令。</div>
             </div>
             <input type="text" id="editAutoVerifyCmd" class="setting-input-full" placeholder="检查命令，可留空" autocomplete="off" />
             <button id="openBrowserChecks" type="button" class="link-action">为当前项目设置浏览器验收</button>
@@ -627,7 +636,7 @@
           <div style="margin-top:16px;text-align:right">
             <button id="btnSaveGeneral" class="btn-solid">保存设置</button>
           </div>
-        </div>
+          </div>
       </div>
     </div>
   </div>

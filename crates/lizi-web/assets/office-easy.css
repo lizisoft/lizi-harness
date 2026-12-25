@@ -1,0 +1,38 @@
+#officeRoot .office-form { gap: 16px; }
+#officeRoot .office-picker {
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-elev);
+}
+#officeRoot .office-picker > summary { padding: 12px 14px; }
+#officeRoot .office-picker-body { padding: 0 12px 12px; }
+#officeRoot .office-folder { color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
+#officeRoot .office-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  max-height: 260px;
+  overflow: auto;
+}
+#officeRoot button.office-file {
+  width: 100%;
+  max-width: 100%;
+  flex: none;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  justify-content: flex-start;
+  padding: 8px 10px;
+}
+#officeRoot button.office-file[aria-pressed=true] {
+  color: var(--blue);
+  border-color: var(--blue);
+}
+#officeRoot .office-row-action button { white-space: nowrap; }
+#officeRoot #officeOutput + button { margin-top: 7px; }
+@media (max-width: 500px) {
+  #officeRoot .office-picker-body { padding-inline: 8px; }
+  #officeRoot .v2-table { max-height: 360px; }
+  #officeRoot .office-form .lz-actions > button { flex: 1 1 auto; }
+}

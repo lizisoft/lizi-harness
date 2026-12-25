@@ -1,0 +1,94 @@
+/* Everyday tools are reachable without opening Settings. */
+.sb-tools {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1px 0;margin:3px 0 5px;}
+.sb-tools .sb-section-head {grid-column:1/-1;margin:0 0 1px;}
+.sb-tools .nav-item {gap:7px;padding:7px 9px;font-size:13px;min-width:0;}
+.sb-tools .nav-item svg {width:15px;height:15px;flex:none;color:var(--text-2);}
+#settingsModal.tool-view .modal-nav {display:none;}
+#settingsModal.tool-view .modal {grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);}
+.modal .modal-top {gap:10px;}
+.modal .modal-top h2 {flex:1;}
+.modal .mnav-btn {gap:11px;}
+.modal .mnav-btn svg {width:17px;height:17px;}
+.modal .modal-nav-foot {margin-top:auto;}
+.modal .setting-row>div,.modal .easy-current>div {min-width:0;}
+.modal .easy-panel .setting-row {padding:18px 0;}
+.modal .easy-panel .setting-row:first-child {padding-top:4px;}
+.modal .easy-panel .sr-desc {line-height:1.6;max-width:64em;text-wrap:pretty;}
+html:not([data-detail=detailed]) .msg-footer:not(.show-usage) .mf-stat,
+html:not([data-detail=detailed]) .turn-status[data-conversation=true],
+html[data-detail=detailed] .msg-footer [data-act=usage],
+html[data-detail=concise] .v2-runtime:not(.file-evidence) {display:none;}
+html:not([data-detail=detailed]) .msg-footer.show-usage .mf-stat {display:block;flex-basis:100%;overflow-wrap:anywhere;}
+html:not([data-detail=detailed]) :has(> .msg-footer.show-usage) + .turn-status[data-conversation=true] {display:block;border:none;margin-top:-18px;padding:0;}
+html:not([data-detail=detailed]) .turn-status[data-conversation=true] strong {display:none;}
+html[data-detail=concise] .turn-status[data-outcome=aborted] {display:block;}
+html[data-detail=balanced] .v2-runtime:not(.file-evidence) {margin-block:0 -10px;}
+html[data-detail=balanced] .turn-status[data-outcome=unverified]:not([data-conversation=true]) .usage-summary {display:none;}
+.easy-current,.easy-save,.easy-mem-head,.easy-mem-row {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}
+.easy-current,.easy-mem-head {background:var(--bg-sidebar);border:1px solid var(--border);padding:16px 18px;border-radius:12px;}
+.easy-current b {display:block;margin-top:3px;font-size:15px;overflow-wrap:anywhere;}
+.easy-current>div,.easy-mem-head>div {flex:1 1 160px;min-width:0;}
+.easy-mem-head {font-size:14px;margin-bottom:14px;}
+.easy-mem-row .easy-more {flex:1;min-width:120px;}
+.easy-intro,.easy-link small,.easy-more,.easy-mem-head .sr-desc {color:var(--text-2);font-size:13px;line-height:1.65;font-weight:400;}
+.easy-intro {margin:0 0 14px;}
+.easy-panel .easy-link {width:100%;border:0;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:16px;text-align:left;background:none;color:var(--text);padding:18px 10px;cursor:pointer;font:inherit;}
+.easy-panel .easy-link:hover,.easy-panel .easy-link:focus-visible {background:var(--bg-sidebar);border-radius:9px;}
+.easy-link svg {color:var(--text-2);width:21px;height:21px;flex:none;}
+.easy-link b {font-size:14px;font-weight:600;}
+.easy-link small {display:block;margin-top:5px;}
+.easy-link i {margin-left:auto;font:22px/1 system-ui;color:var(--text-3);}
+.easy-more {margin:6px 0 14px;}
+.easy-more summary {cursor:pointer;font-weight:550;color:var(--text);padding:8px 0;}
+.easy-more[open] summary {margin-bottom:6px;}
+#connectionDetails {margin-top:0;}
+#connectionDetails .field-row {margin-top:4px;}
+.easy-save {margin-top:18px;}
+.easy-save .btn-solid {margin-left:auto;}
+.easy-select {max-width:100%;min-width:138px;flex:none;font:inherit;font-size:13px;padding:9px 28px 9px 12px;background-color:var(--bg);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;}
+.easy-manual {display:flex;align-items:center;gap:12px;font-size:13px;color:var(--text-2);}
+.easy-method {padding:3px;background-color:var(--bg-soft);border-radius:10px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));width:100%;gap:3px;}
+.easy-method button {border:0;background:none;padding:8px 3px;cursor:pointer;line-height:1.5;font-size:13px;border-radius:8px;color:var(--text-2);}
+.easy-method button:hover {color:var(--text);}
+.easy-method button[aria-pressed=true] {color:var(--text);font-weight:600;background:var(--bg-elev);box-shadow:0 1px 4px #0002,0 0 0 1px var(--border);}
+#popMethod button {padding-block:5px;font-size:12px;}
+#candidateList {display:grid;gap:5px;margin-top:8px;max-height:180px;overflow-y:auto;}
+#candidateList label {display:flex;align-items:center;gap:9px;overflow-wrap:anywhere;padding:4px;}
+#candidateList input {flex:none;width:16px;height:16px;accent-color:var(--blue);}
+#candidateList[inert] {opacity:.65;}
+.file-evidence[data-result=passed] summary {color:var(--green);}
+.file-evidence:is([data-result=failed],[data-result=stale]) summary {color:var(--red);}
+@media (max-width:790px) {
+  #settingsModal .modal-nav {grid-template-columns:repeat(3,minmax(0,1fr));padding:7px;gap:4px;}
+  #settingsModal .modal-nav .mnav-btn {font-size:13px;gap:4px;min-height:32px;padding:5px 1px;white-space:nowrap;}
+  .modal .easy-panel .setting-row {padding-block:14px;}
+  .modal .easy-panel .detail-cards {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:100%;gap:6px;}
+  .modal .easy-panel .detail-card {min-width:0;padding:10px;}
+  .modal .easy-panel .dc-desc {font-size:12px;}
+  .modal .easy-panel .theme-card {min-width:0;}
+}
+@media (max-width:560px) {
+  .sidebar .sb-nav {grid-template-columns:repeat(2,minmax(0,1fr));}
+  .sb-tools {grid-column:1/-1;grid-template-columns:repeat(4,minmax(0,1fr));margin:0;}
+  .sb-tools .sb-section-head {display:none;}
+  .sb-tools .nav-item {font-size:12px;gap:4px;}
+  .sb-tools .nav-item svg {width:13px;height:13px;}
+  .modal .easy-panel .setting-row:not(.setting-row-stack) {align-items:center;}
+  .modal .easy-panel .setting-row-stack {align-items:stretch;}
+  .easy-panel .setting-row:not(.setting-row-stack)>div:first-child {flex:1 1 135px;}
+  .easy-select {font-size:12px;min-width:108px;padding-inline:7px 22px;}
+  .easy-current,.easy-mem-head {padding:13px 12px;gap:9px;}
+  .easy-current>div,.easy-mem-head>div {flex-basis:125px;}
+  .easy-panel .easy-link {gap:12px;padding:14px 4px;}
+  .easy-link small {font-size:12px;}
+}
+@media (max-width:360px) {
+  .sb-tools .nav-item svg {display:none;}
+  #settingsModal .modal-nav .mnav-btn {font-size:12px;}
+}
+@media (max-height:670px) and (min-width:561px) {
+  .sidebar {overflow-y:auto;}
+  .sb-sessions {min-height:72px;}
+  .sb-tools {margin-block:1px;}
+  .sb-tools .nav-item {padding-block:4px;}
+}

@@ -300,7 +300,7 @@ async fn main() -> Result<ExitCode> {
             } else {
                 lizi_protocol::SandboxMode::OsNative
             };
-            let instruction=Some(format!("{}\nShell: {}. Use its syntax and relative paths. Sandbox: {sandbox_mode:?}. Use apply_patch for tracked edits.", lizi_runtime::DEFAULT_SYSTEM_PROMPT,lizi_sandbox::sandbox_shell_name(sandbox_mode)));
+            let instruction=Some(format!("{}\nShell: {}. Use its syntax and relative paths. Sandbox: {sandbox_mode:?}. Use apply_patch for tracked edits.{}", lizi_runtime::DEFAULT_SYSTEM_PROMPT,lizi_sandbox::sandbox_shell_name(sandbox_mode),cfg.reply_language.instruction()));
             let instruction =
                 instruction.map(|text| text + &preset.map(|p| p.prompt()).unwrap_or_default());
             let llm = build_provider(

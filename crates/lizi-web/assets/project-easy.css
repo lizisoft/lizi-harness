@@ -1,0 +1,32 @@
+/* Start project work from a description or a quick, local page check. */
+#projectToolsRoot { gap:16px; }
+#projectToolsRoot .project-tools-heading { align-items:center; }
+#projectToolsRoot .project-tools-name { color:var(--text); font-size:14px; overflow-wrap:anywhere; }
+#projectToolsRoot .project-tools-links { border-top:1px solid var(--border); padding-top:12px; }
+#projectToolsRoot .project-task,
+#projectToolsRoot .project-quick {
+  border:1px solid var(--border); border-radius:12px; padding:16px;
+  background:var(--bg-sidebar); gap:10px;
+}
+#projectToolsRoot .project-task .field label,
+#projectToolsRoot .project-quick > strong { font-size:14px; font-weight:600; color:var(--text); }
+#projectToolsRoot .project-task textarea { min-height:90px; }
+#projectToolsRoot .project-task-actions { gap:10px; }
+#projectToolsRoot .project-quick-fields {
+  display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:8px;
+}
+#projectToolsRoot .project-quick-fields button { min-height:37px; }
+#projectToolsRoot .project-quick > div:empty { display:none; }
+#projectToolsRoot .project-advanced { border:1px solid var(--border); border-radius:10px; }
+#projectToolsRoot .project-advanced > summary { color:var(--text); padding:12px 14px; overflow-wrap:anywhere; }
+#projectToolsRoot .project-advanced[open] > summary { border-bottom:1px solid var(--border); }
+#projectToolsRoot .project-advanced-body { padding:14px; }
+@media (max-width:560px) {
+  #projectToolsRoot .project-tools-heading { gap:8px; }
+  #projectToolsRoot .project-tools-name { width:100%; }
+  #projectToolsRoot .project-task,
+  #projectToolsRoot .project-quick { padding:12px; }
+  #projectToolsRoot .project-advanced-body { padding:10px; }
+  #projectToolsRoot .project-quick-fields { grid-template-columns:minmax(0,1fr); }
+  #projectToolsRoot .project-quick-fields button { justify-self:start; }
+}

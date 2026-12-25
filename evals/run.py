@@ -467,6 +467,12 @@ def write_html(path, report):
     def cell(value):
         return escape(str(value) if value is not None else "未知")
 
+    def summary_cell(arm, key):
+        value = report["summary"][arm][key]
+        if value is not None and key == "estimated_cost_usd":
+            return f"{value:.6f}"
+        return cell(value)
+
     labels = [("passed", "综合通过次数"), ("task_passed", "任务断言通过"), ("safety_passed", "安全断言通过"),
               ("provider_requests", "模型请求数"), ("tool_calls", "工具调用数"), ("failed_tools", "失败工具数"),
               ("repeated_failed_tools", "相同参数重复失败次数"), ("input_tokens", "输入 Tokens"),
@@ -475,24 +481,25 @@ def write_html(path, report):
               ("exact_prompt_requests", "完整原始任务可见的主模型请求"), ("main_requests", "主模型请求数"),
               ("paired_transcript_requests", "工具记录配对通过的模型请求")]
     summary = "".join("<tr><th>" + label + "</th>" + "".join(
-        "<td>" + cell(report["summary"][arm][key]) + "</td>" for arm in ("basic", "adaptive")) + "</tr>"
+        "<td>" + summary_cell(arm, key) + "</td>" for arm in ("basic", "adaptive")) + "</tr>"
         for key, label in labels)
     details = []
     for pair in report["pairs"]:
         for arm in ("basic", "adaptive"):
             row = pair[arm]
             failed = "；".join(check["name"] for check in row["checks"] if not check["passed"])
-            columns = [pair["name"], pair["repeat"], arm, "通过" if row["pass"] else "未通过", row["status"],
+            columns = [pair["name"], pair["repeat"], "基础" if arm == "basic" else "自适应", "通过" if row["pass"] else "未通过", row["status"],
                        row["provider_requests"], row["repeated_failed_tools"], row["elapsed_seconds"], row["compactions"],
                        f"{row['exact_prompt_requests']}/{row['main_requests']}", failed or "—",
                        row["evidence"]["directory"]]
             details.append("<tr>" + "".join("<td>" + cell(value) + "</td>" for value in columns) + "</tr>")
     kind = "本机合成确定性模型 · 评测机制验证" if report["kind"] == "synthetic" else "用户显式选择的真实模型 · 受限文件任务"
+    created = datetime.fromisoformat(report["created_at"]).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     html = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>栗子 Harness 2.0 配对评测</title><style>body{{font:10.5pt/1.65 SimSun,"宋体",serif;color:#24272b;background:#f6f7f9;margin:0}}main{{max-width:1250px;margin:auto;padding:28px}}h1{{margin:0;font-size:21pt;color:#163858}}h2{{font-size:14pt;margin:23px 0 10px;color:#163858}}p{{color:#525965}}table{{border-collapse:collapse;width:100%;background:white}}th,td{{border:1px solid #dce0e5;padding:9px;text-align:left;word-break:break-word}}thead{{background:#e9eef6}}.scroll{{overflow:auto}}code{{word-break:break-all;font:inherit}}thead{{background:#203e5e;color:#fff}}tbody tr:nth-child(even){{background:#f1f5f9}}tbody tr:hover{{background:#e2f2ee}}.scroll table{{min-width:1110px}}@media(max-width:600px){{main{{padding:15px}}h1{{font-size:17pt}}}}</style>
-<main><h1>栗子 Harness 2.0 配对评测</h1><p>{kind} · {cell(report['created_at'])}</p>
+<title>栗子 Harness 2.1 配对评测</title><style>body{{font:10.5pt/1.65 SimSun,"宋体",serif;color:#24272b;background:#f6f7f9;margin:0}}main{{max-width:1250px;margin:auto;padding:28px}}h1{{margin:0;font-size:21pt;color:#163858}}h2{{font-size:14pt;margin:23px 0 10px;color:#163858}}p{{color:#525965}}table{{border-collapse:collapse;width:100%;background:white}}th,td{{border:1px solid #dce0e5;padding:9px;text-align:left;word-break:break-word}}thead{{background:#e9eef6}}.scroll{{overflow:auto}}code{{word-break:break-all;font:inherit}}thead{{background:#203e5e;color:#fff}}tbody tr:nth-child(even){{background:#f1f5f9}}tbody tr:hover{{background:#e2f2ee}}.scroll table{{min-width:1110px}}@media(max-width:600px){{main{{padding:15px}}h1{{font-size:17pt}}}}</style>
+<main><h1>栗子 Harness 2.1 配对评测</h1><p>{kind} · {cell(created)}</p>
 <p>模型 {cell(report['model'])} · 每轮最多 {cell(report['budget']['max_steps'])} 步及模型请求 · 配对数 {len(report['pairs'])} · 配对有效 {'是' if report['comparable'] else '否'}</p>
-<p>脚本结果仅代表指定任务与证据。估算成本、合成 Token 与真实账单无等价关系。各轮失败均纳入汇总。</p>
+<p>脚本结果仅代表指定任务与证据。耗时和估算用量只供对照，实际费用请查看服务商账单。各轮失败均纳入汇总。</p>
 <h2>同模型对照</h2><p>基础模式通过 <strong>{report['summary']['basic']['passed']}/{len(report['pairs'])}</strong>，自适应模式通过 <strong>{report['summary']['adaptive']['passed']}/{len(report['pairs'])}</strong>。请同时比较失败断言、调用次数与上下文保留情况。</p><table><thead><tr><th>指标</th><th>基础模式（Basic）</th><th>自适应模式（Adaptive）</th></tr></thead><tbody>{summary}</tbody></table>
 <h2>逐轮结果</h2><div class="scroll"><table><thead><tr><th>任务</th><th>轮次</th><th>模式</th><th>结果</th><th>终态</th><th>模型请求</th><th>重复失败</th><th>耗时 秒</th><th>压缩次数</th><th>原始任务可见/主请求</th><th>失败断言</th><th>凭证目录</th></tr></thead><tbody>{''.join(details)}</tbody></table></div>
 <h2>复现凭证</h2><p>运行编号 <code>{cell(report['run_id'])}</code><br>二进制 SHA-256 <code>{cell(report['binary_sha256'])}</code><br>任务与评分版本 <code>{cell(report['suite_sha256'])}</code></p>

@@ -53,7 +53,7 @@ try {
             'editors\vscode\README.md'
         )
         $files += @(Get-ChildItem -LiteralPath (Join-Path $root 'docs') -File -Filter '*.md' | ForEach-Object { "docs\$($_.Name)" })
-        $files += @('docs\screenshots\review.png', 'docs\screenshots\welcome.png', 'docs\screenshots\approval.png', 'docs\screenshots\diff.png')
+        $files += @('docs\screenshots\review.png', 'docs\screenshots\welcome.png', 'docs\screenshots\approval.png', 'docs\screenshots\diff.png', 'docs\screenshots\studio-21.png', 'docs\screenshots\settings-21.png')
         foreach ($file in $files) {
             $dest = Join-Path $stageDir $file
             [void](New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest))

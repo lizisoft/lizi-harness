@@ -391,6 +391,8 @@ pub enum EventKind {
         context_tokens: usize,
         step_limit: usize,
         worker_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<Value>,
     },
     AutonomyBudgetExtended {
         previous_limit: usize,
@@ -481,6 +483,14 @@ pub enum EventKind {
         message: String,
         #[serde(default)]
         uncertain: bool,
+    },
+    /// A scoped structural check. It cannot certify a complete product workflow.
+    AutomaticCheckStarted {
+        attempt: usize,
+    },
+    AutomaticCheckCompleted {
+        attempt: usize,
+        report: Value,
     },
     VerifierStarted {
         command: String,

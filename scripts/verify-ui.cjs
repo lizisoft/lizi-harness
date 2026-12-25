@@ -27,6 +27,7 @@ async function main() {
     const port=n.address().port; await new Promise(r=>n.close(r));
     const host='http://127.0.0.1:'+port;
     const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>/^(Path|SYSTEMROOT|SystemDrive|TEMP|TMP|HOME|UserProfile|ComSpec|WINDIR|ProgramFiles|PATHEXT)$/i.test(k)));
+    for(const key of ['HOME','USERPROFILE','LOCALAPPDATA','APPDATA'])env[key]=root;
     srv=spawn(bin,['--workspace',root,'ui','--port',String(port)],{cwd:root,windowsHide:true,stdio:'ignore',env});
     let ready=false;
     for(let i=0;i<100;i++){
@@ -34,6 +35,7 @@ async function main() {
       await new Promise(r=>setTimeout(r,100));
     }
     assert(ready,'local test server did not start');
+    assert.equal((await (await fetch(host+'/api/health')).json()).version,'2.1.0');
     browser=await chromium.launch({headless:true,executablePath:process.env.LIZI_TEST_BROWSER||undefined});
     page=await browser.newPage({viewport:{width:1366,height:850}});
     page.setDefaultTimeout(12000);
@@ -66,6 +68,11 @@ async function main() {
     assert.equal(fs.readFileSync(bug,'utf8'),before);
     console.log('PASS session replay and checkpoint rewind');
     await page.locator('#btnOpenSettings').click();
+    await page.locator('#stab-general').waitFor();
+    assert.deepEqual(await page.locator('.modal-nav .mnav-btn[data-stab]').evaluateAll(e=>e.map(b=>b.dataset.stab)),['general','models','memories','extensions','security','advanced']);
+    await page.locator('.modal-nav .mnav-btn[data-stab=models]').click();
+    await page.locator('#stab-models [data-stab=connections]').click();
+    await page.locator('#stab-connections').waitFor();
     await page.locator('#btnCloseSettings').click();
     await page.locator('#btnExitProject').click();
     await page.locator('#btnExitProject').waitFor({state:'hidden'});

@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 #[derive(Serialize)]
 pub(super) struct ConfigResponse {
+    model_binding: String,
     workspace: String,
     has_project: bool,
     config: HarnessConfig,
@@ -157,6 +158,7 @@ pub(super) async fn get_config(State(state): State<AppState>) -> Json<ConfigResp
     cfg.autonomy = json!(autonomy(&cfg));
     let has_project = state.current_project_workspace().is_some();
     Json(ConfigResponse {
+        model_binding: super::policy::binding(&cfg, &cfg.active_profile()),
         workspace: state.current_workspace_display(),
         has_project,
         config: redact_config(&cfg),
@@ -177,6 +179,10 @@ pub(super) async fn save_config(
         );
     }
     cfg.projects.clone_from(&existing.projects);
+    // Compare actual credential identity while validating model candidate authorizations.
+    if let Err(error) = restore_masked_keys(&mut cfg, &existing) {
+        return api_error(StatusCode::BAD_REQUEST, error.to_string());
+    }
     if let Err(error) = super::policy::validate(&mut cfg, &existing) {
         return api_error(StatusCode::BAD_REQUEST, error.to_string());
     }
@@ -189,9 +195,6 @@ pub(super) async fn save_config(
             return api_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
         }
     }
-    if let Err(error) = restore_masked_keys(&mut cfg, &existing) {
-        return api_error(StatusCode::BAD_REQUEST, error.to_string());
-    }
     let mcp_changed =
         existing.mcp_servers != cfg.mcp_servers || existing.sandbox_mode != cfg.sandbox_mode;
 
@@ -201,7 +204,7 @@ pub(super) async fn save_config(
                 state.mcp_pool.lock().await.invalidate();
             }
             let saved = state.root_store.load_config();
-            Json(json!({ "ok": true, "config": redact_config(&saved) })).into_response()
+            Json(json!({ "ok": true, "config": redact_config(&saved),"model_binding":super::policy::binding(&saved,&saved.active_profile()) })).into_response()
         }
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }

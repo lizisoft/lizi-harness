@@ -6,15 +6,19 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use lizi_sandbox::SandboxPolicy;
+use lizi_sandbox::{has_multiple_links, SandboxPolicy, WorkspaceSearchPolicy};
 use lizi_store::{EventStore, LibraryEmbeddingConfig};
 use serde::Deserialize;
 use serde_json::json;
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Component, Path as FsPath, PathBuf},
+};
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/library", get(list))
+        .route("/api/library/browse", get(browse))
         .route("/api/library/import", post(import))
         .route("/api/library/search", post(search))
         .route("/api/library/citation", get(citation))
@@ -96,6 +100,175 @@ async fn list(State(state): State<AppState>, Query(req): Query<ProjectQuery>) ->
             "skills": store.evolved_skills()?,
         }))
     })())
+}
+
+#[derive(Deserialize)]
+struct BrowseRequest {
+    project_id: String,
+    #[serde(default)]
+    path: String,
+}
+
+const MAX_BROWSE_ENTRIES: usize = 2000;
+const MAX_BROWSE_RESULTS: usize = 250;
+
+fn browse_name_allowed(name: &str) -> bool {
+    let normalized = name.to_ascii_lowercase();
+    let stem = normalized.split('.').next().unwrap_or_default();
+    !name.starts_with('.')
+        && !name.ends_with(['.', ' '])
+        && !name.contains([':', '\\'])
+        && !name.chars().any(char::is_control)
+        && !matches!(
+            stem,
+            "password"
+                | "passwords"
+                | "credentials"
+                | "credential"
+                | "secret"
+                | "secrets"
+                | "private"
+        )
+        && !matches!(
+            normalized.as_str(),
+            "target" | "node_modules" | "__pycache__"
+        )
+}
+
+fn browse_metadata_allowed(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Hidden, system and reparse-point entries are unavailable in the picker.
+        if meta.file_attributes() & 0x406 != 0 {
+            return false;
+        }
+    }
+    meta.is_dir() || meta.is_file()
+}
+
+fn browse_candidate(
+    root: &FsPath,
+    relative: &FsPath,
+    search: &WorkspaceSearchPolicy,
+) -> anyhow::Result<PathBuf> {
+    let mut path = root.to_owned();
+    for component in relative.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(name) if name.to_str().is_some_and(browse_name_allowed) => {
+                path.push(name);
+                anyhow::ensure!(
+                    browse_metadata_allowed(&fs::symlink_metadata(&path)?),
+                    "不允许浏览该资料路径。"
+                );
+            }
+            _ => anyhow::bail!("不允许浏览该资料路径。"),
+        }
+    }
+    let resolved = search.resolve_path(&path)?;
+    anyhow::ensure!(
+        resolved == path && resolved.starts_with(root),
+        "资料路径已变化或超出项目范围。"
+    );
+    anyhow::ensure!(!has_multiple_links(&resolved)?, "不允许浏览硬链接文件。");
+    Ok(resolved)
+}
+
+fn document_extension(path: &FsPath) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "rst"
+            | "adoc"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "jsonl"
+            | "yml"
+            | "yaml"
+            | "xml"
+            | "toml"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "pdf"
+    )
+}
+
+fn browse_relative(path: &FsPath) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    if text.is_empty() {
+        ".".into()
+    } else {
+        text
+    }
+}
+
+fn browse_directory(root: &FsPath, req: &BrowseRequest) -> anyhow::Result<serde_json::Value> {
+    let policy = SandboxPolicy::default_for_workspace(root)?;
+    let search = policy.workspace_search_policy()?;
+    let directory = browse_candidate(root, FsPath::new(&req.path), &search)
+        .map_err(|_| anyhow::anyhow!("资料目录不可用或超出项目范围。"))?;
+    anyhow::ensure!(directory.is_dir(), "请选择项目内的文件夹。");
+    let relative = directory.strip_prefix(root)?;
+    let mut entries = Vec::new();
+    let mut limited = false;
+    for (index, entry) in fs::read_dir(&directory)?.enumerate() {
+        if index >= MAX_BROWSE_ENTRIES {
+            limited = true;
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| browse_name_allowed(name)) else {
+            continue;
+        };
+        let child = relative.join(name);
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !browse_metadata_allowed(&meta) || (!meta.is_dir() && !document_extension(&child)) {
+            continue;
+        }
+        if browse_candidate(root, &child, &search).is_err() {
+            continue;
+        }
+        entries.push((!meta.is_dir(), name.to_owned(), browse_relative(&child)));
+    }
+    entries.sort();
+    limited |= entries.len() > MAX_BROWSE_RESULTS;
+    let entries: Vec<_> = entries.into_iter().take(MAX_BROWSE_RESULTS).map(|(file, name, path)| {
+        json!({"name": name, "path": path, "kind": if file { "document" } else { "directory" }})
+    }).collect();
+    Ok(json!({
+        "project_id": req.project_id,
+        "path": browse_relative(relative),
+        "parent": relative.parent().map(browse_relative),
+        "entries": entries,
+        "limit_reached": limited,
+    }))
+}
+
+async fn browse(State(state): State<AppState>, Query(req): Query<BrowseRequest>) -> Response {
+    let _lease = state.project_lease.read().await;
+    let (_, root) = match project_store(&state, &req.project_id) {
+        Ok(scope) => scope,
+        Err((status, message)) => return api_error(status, message),
+    };
+    match tokio::task::spawn_blocking(move || browse_directory(&root, &req)).await {
+        Ok(result) => response(result),
+        Err(_) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "无法读取项目资料。"),
+    }
 }
 
 #[derive(Deserialize)]

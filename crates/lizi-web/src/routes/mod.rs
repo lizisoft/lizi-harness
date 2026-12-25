@@ -1,3 +1,4 @@
+mod attachments;
 mod channels;
 mod chat;
 pub(crate) mod config;
@@ -60,7 +61,15 @@ const STYLES_CSS: &str = concat!(
     "\n",
     include_str!("../../assets/evals.css"),
     "\n",
-    include_str!("../../assets/studio-v2.css")
+    include_str!("../../assets/studio-v2.css"),
+    "\n",
+    include_str!("../../assets/attachments.css"),
+    "\n",
+    include_str!("../../assets/office-easy.css"),
+    "\n",
+    include_str!("../../assets/project-easy.css"),
+    "\n",
+    include_str!("../../assets/studio-v21.css")
 );
 const APP_JS: &str = concat!(
     "(() => {\n",
@@ -96,6 +105,8 @@ const APP_JS: &str = concat!(
     "\n",
     include_str!("../../assets/js/office.js"),
     "\n",
+    include_str!("../../assets/js/easy.js"),
+    "\n",
     include_str!("../../assets/app.js"),
     "\n})();\n",
 );
@@ -124,6 +135,7 @@ pub(super) fn build_router(state: AppState) -> Router {
         .route("/api/config/test", post(test_model_connection))
         .route("/api/config/models", post(fetch_models_endpoint))
         .route("/api/config/capabilities", post(lookup_model))
+        .merge(attachments::routes())
         .merge(engineering::routes())
         .merge(library::routes())
         .merge(extensions::routes())
@@ -170,8 +182,14 @@ pub(super) fn build_router(state: AppState) -> Router {
             "/api/sessions/{id}/recovery/preview",
             post(preview_recovery),
         )
-        .route("/api/uploads", post(upload_file))
-        .route("/api/chat/stream", post(chat_stream))
+        .route(
+            "/api/uploads",
+            post(upload_file).layer(axum::extract::DefaultBodyLimit::max(18 * 1024 * 1024)),
+        )
+        .route(
+            "/api/chat/stream",
+            post(chat_stream).layer(axum::extract::DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             public_session_only,

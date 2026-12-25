@@ -5,6 +5,7 @@
   const session = { id: null, title: '新聊天', events: [], showArchived: false, searchQuery: '' };
   let lastGitDiffData = { is_git_repo: false, files: [], diff: '' };
   let editingProfileId = null;
+  let modelBinding;
   let isPickingProject = false;
   const ONBOARDING_DISMISS_KEY = 'lizi:model-onboarding:offline';
   let onboardingDismissed = false;
@@ -468,7 +469,7 @@
       submit.classList.toggle('hidden', !service.canUse);
       settings.classList.toggle('hidden', service.canUse);
       if (!service.canUse) {
-        hint.textContent = '这项服务使用自定义配置，可在模型设置中测试并启用。';
+        hint.textContent = '这项服务使用自定义配置，可在模型管理中测试并启用。';
       } else if (service.local) {
         hint.textContent = '请先启动本机 Ollama，并下载至少一个模型。连接本机无需填写密钥。';
       } else if (service.stored?.api_key) {
@@ -481,7 +482,7 @@
 
     provider.addEventListener('change', updateProvider);
     key.addEventListener('input', resetModels);
-    settings.addEventListener('click', () => openSettingsModal('models', provider.value));
+    settings.addEventListener('click', () => openSettingsModal('connections',provider.value));
     offline.addEventListener('click', async () => {
       setBusy(true);
       try {
@@ -531,7 +532,7 @@
               .filter((value) => value && isOnboardingChatModel(value)))]
             : [];
           if (available.length === 0) {
-            failureNote = '服务已连接，但没有找到可对话的模型。请在模型设置中检查可用型号。';
+            failureNote = '服务已连接，但没有找到可对话的模型。请在模型管理中检查可用型号。';
             throw new Error(failureNote);
           }
           for (const name of available) {
@@ -595,6 +596,7 @@
     const data = await res.json();
     workspace = cleanPathDisplay(data.workspace || '');
     config = data.config;
+    modelBinding = data.model_binding;
     if (!config.mcp_servers) config.mcp_servers = [];
     if (!config.projects) config.projects = [];
     $('settingsWorkspacePath').textContent = workspace || '当前为通用对话（未打开本地文件夹）';
@@ -612,6 +614,7 @@
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '保存失败');
     config = data.config;
+    modelBinding = data.model_binding;
     if (!config.mcp_servers) config.mcp_servers = [];
     if (!config.projects) config.projects = [];
     applyTheme(config.theme || 'light');
@@ -623,9 +626,11 @@
     if (!config) return;
     const ap = activeProfile();
     const modelName = isMockProfile(ap) ? '离线体验' : (ap?.model || ap?.label || '未配置模型');
-    $('composerModelText').textContent = config.model_policies?.[ap?.id]?.routing?.enabled ? '自动 · '+modelName : modelName;
+    $('composerModelText').textContent = modelName;
+    $('btnModelPicker').title=studioPreferences.usesRouting()?'按任务选用已授权的模型':'切换模型或思考方式';
     const eff = config.reasoning_effort || 'off';
     syncEffortControl(eff);
+    studioPreferences.composer();
     applyOutputDetail(config.output_detail || 'balanced');
 
     const mode = Object.hasOwn(MODE_META, config.execution_mode) ? config.execution_mode : 'ask';
@@ -643,6 +648,7 @@
   }
 
   function renderModelPopover() {
+    studioPreferences.popover();
     const list = $('popModelList');
     list.innerHTML = '';
 
@@ -673,12 +679,14 @@
         ${isCurrent ? `<span style="color:var(--blue);display:inline-flex">${ICONS.check}</span>` : ''}
       `;
       btn.addEventListener('click', async () => {
-        ap.model = m;
-        const route=config.model_policies?.[ap.id]?.routing;
-        if(route)route.enabled=false;
-        await saveConfigToServer();
-        $('modelPopover').classList.add('hidden');
-        showToast(`已切换模型：${m}`);
+        // Explicit picks pause automatic switching without losing saved routes.
+        const preference=studioPreferences.usesRouting()?'manual':studioPreferences.current();
+        try {
+          await saveConfigToServer({...config,model_preference:preference,
+            profiles:config.profiles.map(p=>p.id===ap.id?{...p,model:m}:p)});
+          $('modelPopover').classList.add('hidden');
+          showToast('已切换模型 · '+m);
+        } catch(e) {showToast(e.message);}
       });
       list.appendChild(btn);
     }
@@ -719,14 +727,14 @@
       if (gitBtn) gitBtn.classList.remove('hidden');
       if (modeAnchor) modeAnchor.classList.remove('hidden');
       if (promptInput) {
-        promptInput.placeholder = `在「${active.name}」中工作…（支持拖拽、粘贴图片或点 + 上传文件）`;
+        promptInput.placeholder = `在「${active.name}」中工作… 可以拖入文档或图片`;
       }
     } else {
       badge.classList.add('hidden');
       if (gitBtn) gitBtn.classList.add('hidden');
       if (modeAnchor) modeAnchor.classList.add('hidden');
       if (promptInput) {
-        promptInput.placeholder = '问点什么，或点 + 添加附件…';
+        promptInput.placeholder = '说说想做什么，也可以拖入文档或图片…';
       }
     }
   }
@@ -1054,45 +1062,77 @@
     $('editRepoMap').checked = config.repo_map_enabled !== false;
   }
 
-  function switchSettingsTab(tab) {
-    const titles = {
-      models: '模型设置',
-      mcp: '扩展工具',
-      memories: '偏好与记忆',
-      appearance: '外观与显示',
-      general: '通用设置',
-      project: '项目工具',
-      channels: '消息渠道',
-      jobs: '定时任务',
-      policy:'模型策略', library:'知识库', extensions:'插件与角色', engineering:'工程分析', office:'办公文档', remote:'远程任务', evals:'对照评测',
-    };
-    $('settingsHeading').textContent = titles[tab] || '设置';
-    const activePanel=$('stab-'+tab);
-    if(activePanel)activePanel.scrollTop=0;
+  const settingsTitles={
+    general:'通用设置',models:'模型管理',memories:'个性化',extensions:'扩展中心',
+    security:'安全与权限',advanced:'高级设置',connections:'模型连接',plugins:'插件与角色',
+    mcp:'外部工具',channels:'消息渠道',remote:'远程任务与设备',runtime:'项目执行与检查',
+    policy:'模型与任务策略',evals:'对照评测',project:'项目工具',engineering:'工程分析',
+    library:'知识库',jobs:'定时任务',office:'办公文档',
+  };
+  const parentTab={connections:'models',plugins:'extensions',mcp:'extensions',channels:'extensions',
+    remote:'security',policy:'advanced',runtime:'advanced',evals:'advanced'};
+  let currentPanel=null, currentSection=null, settingsOpener=null;
+  function closeSettings() {
+    $('settingsModal').classList.add('hidden');
+    $('remoteRoot')?._liziRemoteCleanup?.();
+    $('jobRoot')?._liziJobsCleanup?.();
+    currentPanel=currentSection=null;
+    $('editApiKey').value='';
+    settingsOpener?.focus?.({preventScroll:true});
+    settingsOpener=null;
+  }
+  async function pickForTool() {
+    const tab=currentPanel, section=currentSection;
+    await pickLocalProjectFolder();
+    if(currentPanel!==tab)return;
+    if(activeProjectId) switchSettingsTab(tab,section);
+    else if(!$('addProjectForm').classList.contains('hidden')){
+      closeSettings();
+      $('btnExpandSidebar').click();
+      $('inputProjectPath').focus();
+    }
+  }
+  function switchSettingsTab(tab,section=null) {
+    const panel=$('stab-'+tab);
+    if(!panel)return;
+    const modal=$('settingsModal');
+    const primary=parentTab[tab]||tab;
+    const independent=['jobs','library','project','engineering','office'].includes(tab);
+    modal.classList.toggle('tool-view',independent);
+    const back=$('settingsBack');
+    const fromProject=currentPanel==='project'&&['plugins','engineering','office','library'].includes(tab);
+    const backTab=fromProject?'project':section==='skills'?'memories':parentTab[tab]||(tab==='project'&&currentPanel==='runtime'?'runtime':null);
+    back.classList.toggle('hidden',!backTab);
+    back.onclick=()=>backTab&&switchSettingsTab(backTab);
+    currentPanel=tab;
+    currentSection=section;
+    $('settingsHeading').textContent=section==='skills'?'经验与技能':settingsTitles[tab];
     if(tab!=='jobs')$('jobRoot')?._liziJobsCleanup?.();
     if(tab!=='remote')$('remoteRoot')?._liziRemoteCleanup?.();
-    document.querySelectorAll('.mnav-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.stab === tab);
+    document.querySelectorAll('.mnav-btn').forEach(b=>{
+      const active=b.dataset.stab===primary;
+      b.classList.toggle('active',active);
+      if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');
     });
-    document.querySelectorAll('.stab-panel').forEach((p) => {
-      p.classList.toggle('hidden', p.id !== `stab-${tab}`);
-    });
-    if (tab === 'mcp') renderMcpList();
-    if (tab === 'memories') loadMemories();
-    if (tab === 'general') {
-      syncGeneralFields();
-      window.LiziWorkbench?.guard();
-    }
-    if (tab === 'jobs') window.LiziJobs.mount($('jobRoot'), showToast);
-    if (tab === 'channels') window.LiziChannels.mount($('channelRoot'), showToast);
-    if (tab === 'project') window.LiziWorkbench.mount($('projectToolsRoot'));
-    if (tab==='policy') globalThis.LiziPolicy.mount($('policyRoot'));
-    if (tab==='library') globalThis.LiziLibrary.mount($('libraryRoot'));
-    if (tab==='extensions') globalThis.LiziExtensions.mount($('extensionsRoot'),{projectId:activeProjectId});
-    if (tab==='engineering') globalThis.LiziEngineering.mount($('engineeringRoot'),{projectId:activeProjectId,onDraft:insertDraft});
-    if (tab==='remote') globalThis.LiziRemote.mount($('remoteRoot'));
-    if (tab==='evals') globalThis.LiziEvals.mount($('evalsRoot'));
-    if (tab==='office') globalThis.LiziOffice.mount($('officeRoot'),{projectId:activeProjectId,onDraft:insertDraft});
+    document.querySelectorAll('.stab-panel').forEach(p=>p.classList.toggle('hidden',p!==panel));
+    panel.scrollTop=0;
+    if(tab==='general'||tab==='security')studioPreferences.sync();
+    if(tab==='security')window.LiziWorkbench?.guard();
+    if(tab==='models')studioPreferences.models();
+    if(tab==='connections')renderProfileEditor();
+    if(tab==='runtime')syncGeneralFields();
+    if(tab==='mcp')renderMcpList();
+    if(tab==='memories')loadMemories();
+    if(tab==='jobs')window.LiziJobs.mount($('jobRoot'),showToast);
+    if(tab==='channels')window.LiziChannels.mount($('channelRoot'),showToast);
+    if(tab==='project')window.LiziWorkbench.mount($('projectToolsRoot'));
+    if(tab==='policy')globalThis.LiziPolicy.mount($('policyRoot'));
+    if(tab==='library')globalThis.LiziLibrary.mount($('libraryRoot'),{projectId:activeProjectId,section:section||'documents',onPickProject:pickForTool});
+    if(tab==='plugins')globalThis.LiziExtensions.mount($('extensionsRoot'),{projectId:activeProjectId});
+    if(tab==='engineering')globalThis.LiziEngineering.mount($('engineeringRoot'),{projectId:activeProjectId,onDraft:insertDraft});
+    if(tab==='remote')globalThis.LiziRemote.mount($('remoteRoot'));
+    if(tab==='evals')globalThis.LiziEvals.mount($('evalsRoot'));
+    if(tab==='office')globalThis.LiziOffice.mount($('officeRoot'),{projectId:activeProjectId,onDraft:insertDraft,onPickProject:pickForTool,onClose:closeSettings});
   }
 
   function insertDraft(prompt) {
@@ -1100,12 +1140,16 @@
     const input=$('promptInput');
     input.value=(input.value.trim()?input.value.trimEnd()+'\n\n':'')+prompt;
     input.dispatchEvent(new Event('input',{bubbles:true}));
-    $('settingsModal').classList.add('hidden');
+    closeSettings();
     input.focus(); input.setSelectionRange(input.value.length,input.value.length);
     showToast('已填入草稿，核对后再发送。');
   }
 
-  function openSettingsModal(tab = 'models', preferredProfileId = null) {
+  function openSettingsModal(tab='general',preferredProfileId=null) {
+    settingsOpener=document.activeElement;
+    currentPanel=null;
+    editorProfiles=structuredClone(config.profiles);
+    editorCapabilities=new Map();
     if (preferredProfileId && config.profiles.some((p) => p.id === preferredProfileId)) {
       editingProfileId = preferredProfileId;
     } else if (config.active_profile_id === 'mock') {
@@ -1114,11 +1158,9 @@
     } else {
       editingProfileId = config.active_profile_id;
     }
-    renderProfileEditor();
-    renderMcpList();
-    syncGeneralFields();
     switchSettingsTab(tab);
     $('settingsModal').classList.remove('hidden');
+    $('btnCloseSettings').focus({preventScroll:true});
   }
 
   function updateMockFields() {
@@ -1127,11 +1169,12 @@
     $('realApiFields').classList.toggle('hidden', isMock);
   }
 
+  let editorProfiles=[], editorCapabilities=new Map();
   function renderProfileEditor() {
     const list = $('profileList');
     list.innerHTML = '';
     // Put real AI providers first and place offline demo mode cleanly at the bottom
-    const ordered = [...config.profiles].sort((a, b) => {
+    const ordered = [...editorProfiles].sort((a,b)=>{
       const aMock = a.provider === 'mock' ? 1 : 0;
       const bMock = b.provider === 'mock' ? 1 : 0;
       return aMock - bMock;
@@ -1158,9 +1201,10 @@
       list.appendChild(btn);
     }
 
-    const p = config.profiles.find((x) => x.id === editingProfileId) || config.profiles[0];
+    const p=editorProfiles.find(x=>x.id===editingProfileId)||editorProfiles[0];
     if (!p) return;
-    $('editLabel').value = p.label;
+    $('connectionDetails').open=p.id.startsWith('custom_') || !Object.hasOwn(MODEL_ONBOARDING,p.id)&&p.provider!=='mock';
+    $('editLabel').value=p.label;
     $('editProvider').value = p.provider;
     $('editApiBase').value = p.api_base;
     $('editApiKey').value = p.api_key;
@@ -1173,15 +1217,20 @@
     $('availModelsHint').textContent =
       p.available_models && p.available_models.length > 0
         ? `已同步 ${p.available_models.length} 个模型：${p.available_models.slice(0, 5).join(', ')}${p.available_models.length > 5 ? ' …' : ''}`
-        : '填入 API Key 后点击右上角「同步最新模型列表」，即可自动获取官方当前全部可用型号。';
+        : '填入密钥后可直接保存。未指定模型时，栗子会从服务商返回的列表中选择。';
     $('btnDeleteProfile').classList.toggle('hidden', p.id === 'mock');
     updateMockFields();
   }
 
   function readEditorIntoProfile() {
-    const p = config.profiles.find((x) => x.id === editingProfileId);
+    const p=editorProfiles.find(x=>x.id===editingProfileId);
     if (!p) return null;
-    p.label = $('editLabel').value.trim() || p.id;
+    if(p.api_base!==$('editApiBase').value.trim() || p.provider!==$('editProvider').value ||
+       p.api_key!==$('editApiKey').value.trim()){
+      p.available_models=[];
+      editorCapabilities.delete(p.id);
+    }
+    p.label=$('editLabel').value.trim()||p.id;
     p.provider = $('editProvider').value;
     p.api_base = $('editApiBase').value.trim();
     p.api_key = $('editApiKey').value.trim();
@@ -1190,7 +1239,6 @@
     if (p.model && !p.available_models.includes(p.model)) {
       p.available_models.unshift(p.model);
     }
-    config.max_steps = Math.max(1, Number($('editMaxSteps').value) || 20);
     return p;
   }
 
@@ -1460,15 +1508,14 @@
       });
     });
 
-    $('btnOpenSettings').addEventListener('click', () => openSettingsModal('models'));
-    $('btnOpenJobs')?.addEventListener('click', () => openSettingsModal('jobs'));
-    $('btnProjectTools')?.addEventListener('click', () => openSettingsModal('project'));
-    $('openBrowserChecks')?.addEventListener('click', () => switchSettingsTab('project'));
-    const closeSettings = () => {
-      $('settingsModal').classList.add('hidden');
-      $('remoteRoot')?._liziRemoteCleanup?.();
-      $('jobRoot')?._liziJobsCleanup?.();
-    };
+    studioPreferences.bind();
+    $('btnOpenSettings').addEventListener('click',()=>openSettingsModal());
+    for(const tab of ['library','office','jobs','extensions']){
+      $('btnOpen'+tab[0].toUpperCase()+tab.slice(1)).addEventListener('click',()=>openSettingsModal(tab));
+    }
+    $('openSkills').addEventListener('click',()=>switchSettingsTab('library','skills'));
+    $('btnProjectTools')?.addEventListener('click',()=>openSettingsModal('project'));
+    $('openBrowserChecks')?.addEventListener('click',()=>switchSettingsTab('project'));
     $('btnCloseSettings').addEventListener('click', closeSettings);
     $('settingsModal').addEventListener('click', (e) => {
       if (e.target === $('settingsModal')) closeSettings();
@@ -1480,11 +1527,11 @@
     });
     $('btnPopOpenSettings').addEventListener('click', () => {
       $('modelPopover').classList.add('hidden');
-      openSettingsModal('models');
+      openSettingsModal('connections');
     });
 
-    document.querySelectorAll('.mnav-btn').forEach((b) => {
-      b.addEventListener('click', () => switchSettingsTab(b.dataset.stab));
+    document.querySelectorAll('#settingsModal [data-stab]').forEach(b=>{
+      b.addEventListener('click',()=>switchSettingsTab(b.dataset.stab));
     });
 
     // 3-Way Execution Mode Popover
@@ -1498,8 +1545,8 @@
     document.querySelectorAll('#modePopover .pop-mode-item').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const nextMode = btn.dataset.mode;
-        config.execution_mode = nextMode;
-        await saveConfigToServer();
+        if(nextMode==='auto'&&config.execution_mode!=='auto'&&!confirm('开启后，栗子可以在已授权范围内直接修改项目文件和执行命令。确认开启自动执行？'))return;
+        try{await saveConfigToServer({...config,execution_mode:nextMode});}catch(e){return showToast(e.message);}
         $('modePopover').classList.add('hidden');
         showToast(`已切换：${MODE_META[nextMode]?.full || nextMode}`);
       });
@@ -1542,9 +1589,8 @@
         if (spec.levels.length === 0) return;
         const idx = Math.min(spec.levels.length - 1, Math.max(0, Number(e.target.value) || 0));
         const nextEffort = spec.levels[idx];
-        config.reasoning_effort = nextEffort;
-        syncEffortControl(nextEffort);
-        await saveConfigToServer();
+        try{await saveConfigToServer({...config,reasoning_effort:nextEffort,model_preference:'manual'});}
+        catch(e){syncComposerHeader();return showToast(e.message);}
         showToast(`思考强度：${EFFORT_DISPLAY[nextEffort] || nextEffort}`);
       });
     }
@@ -1622,7 +1668,7 @@
 
     $('btnAddCustomProfile').addEventListener('click', () => {
       const id = 'custom_' + Date.now().toString(36);
-      config.profiles.push({
+      editorProfiles.push({
         id,
         label: '自定义接口',
         provider: 'openai',
@@ -1636,13 +1682,34 @@
     });
 
     $('btnDeleteProfile').addEventListener('click', async () => {
-      config.profiles = config.profiles.filter((p) => p.id !== editingProfileId);
-      if (config.active_profile_id === editingProfileId) config.active_profile_id = 'mock';
-      editingProfileId = config.active_profile_id;
-      await saveConfigToServer();
+      const deleted=editingProfileId;
+      if(!confirm('移除此连接和它的模型配置？'))return;
+      if(config.profiles.some(p=>p.id===deleted)){
+        const profiles=config.profiles.filter(p=>p.id!==deleted);
+        const model_policies={...config.model_policies};
+        delete model_policies[deleted];
+        try {await saveConfigToServer({...config,profiles,model_policies,
+          active_profile_id:config.active_profile_id===deleted?'mock':config.active_profile_id});}
+        catch(e){return showToast(e.message);}
+      }
+      editorProfiles=editorProfiles.filter(p=>p.id!==deleted);
+      editingProfileId=config.active_profile_id;
       renderProfileEditor();
-      showToast('已删除');
+      showToast('已移除连接');
     });
+
+    async function discoverModels(p){
+      const data=await onboardingRequest('/api/config/models',{
+        profile_id:p.id,provider:p.provider,api_base:p.api_base,api_key:p.api_key,
+      },'无法获取模型列表，请检查连接或直接填写模型名称。');
+      const list=[...new Set((data.models||[]).filter(m=>typeof m==='string'&&m.trim()))];
+      const chosen=selectOnboardingModel(list,MODEL_ONBOARDING[p.id]?.preferred||[],p.model);
+      if(!chosen)throw Error('未找到可对话的模型，请手动填写模型名称。');
+      p.available_models=list;
+      if(data.capabilities)editorCapabilities.set(p.id,data.capabilities);
+      p.model=chosen;
+      return list;
+    }
 
     $('btnFetchModels').addEventListener('click', async () => {
       const p = readEditorIntoProfile();
@@ -1650,23 +1717,9 @@
       const btn = $('btnFetchModels');
       btn.textContent = '同步中…';
       try {
-        const res = await fetch('/api/config/models', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            profile_id: p.id,
-            provider: p.provider,
-            api_base: p.api_base,
-            api_key: p.api_key,
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || '同步失败');
-        const list = data.models || [];
-        if (list.length === 0) throw new Error('接口未返回可用模型');
-        p.available_models = list;
-        if(data.capabilities)globalThis.LiziPolicy?.remember(p,data.capabilities);
-        if (!p.model) p.model = list[0];
+        btn.disabled=true;
+        const list=await discoverModels(p);
+        if(editingProfileId!==p.id||currentPanel!=='connections')return;
         $('editModel').value = p.model;
         const picker = $('fetchedModelPicker');
         picker.innerHTML = '';
@@ -1684,7 +1737,8 @@
       } catch (e) {
         showToast(e.message);
       } finally {
-        btn.textContent = '同步最新模型列表';
+        btn.disabled=false;
+        btn.textContent='自动获取模型列表';
       }
     });
 
@@ -1711,18 +1765,35 @@
       }
     });
 
-    $('btnSaveConfig').addEventListener('click', async () => {
-      const p = readEditorIntoProfile();
-      if (!p) return;
-      if (p.provider !== 'mock' && !p.model) {
-        return showToast('请先填写默认模型，或点「同步最新模型列表」选择');
+    $('btnSaveConfig').addEventListener('click',async()=>{
+      const p=readEditorIntoProfile();
+      if(!p)return;
+      const btn=$('btnSaveConfig'), view=$('stab-connections');
+      try {
+        btn.disabled=true;
+        view.inert=true;
+        if(p.provider!=='mock'&&!p.model){
+          btn.textContent='正在选择…';
+          await discoverModels(p);
+          if(currentPanel!=='connections'||!editorProfiles.includes(p)||editingProfileId!==p.id)return;
+          $('editModel').value=p.model;
+        }
+        const profiles=config.profiles.some(item=>item.id===p.id)
+          ?config.profiles.map(item=>item.id===p.id?p:item):[...config.profiles,p];
+        const next={...config,profiles,active_profile_id:p.id};
+        const discovered=editorCapabilities.get(p.id);
+        if(discovered)next.model_policies={...config.model_policies,[p.id]:{...config.model_policies?.[p.id],discovered}};
+        await saveConfigToServer(next);
+        rememberOnboardingDismissal(isMockProfile(p));
+        syncWelcomeOnboarding();
+        closeSettings();
+        showToast('已启用 '+p.label+' · '+p.model);
+      }catch(e){
+        $('testResultBox').className='test-box err';
+        $('testResultBox').textContent=e.message;
+      }finally{
+        btn.disabled=false;view.inert=false;btn.textContent='保存并使用';
       }
-      config.active_profile_id = p.id;
-      await saveConfigToServer();
-      rememberOnboardingDismissal(isMockProfile(p));
-      syncWelcomeOnboarding();
-      $('settingsModal').classList.add('hidden');
-      showToast(`已启用 ${p.label} · ${p.model}`);
     });
 
     // MCP Servers Tab Actions
@@ -1775,16 +1846,20 @@
   const sessions = createSessions({
     $, session, ICONS, escapeHtml, showToast, renderTimeline, loadGitDiff,
     isStreaming:()=>conversation.isStreaming(),
+    onScopeChange:()=>conversation.clearDraft(),
   });
   const { loadSessions, renderSessionList, resetToNewChat, syncCheckpointsHeader } = sessions;
   const conversation = createConversation({
     $, session, ICONS, timeline, showToast, escapeHtml, renderMarkdown, wireCopyButtons,
     activeProfile, profileReady, openSettingsModal, loadSessions, loadGitDiff, syncCheckpointsHeader,
+    getModelDestinationKey:studioPreferences.destination,
     runSettings: () => ({
-      project_id: activeProjectId || '',
-      use_routing: Boolean(config.model_policies?.[config.active_profile_id]?.routing?.enabled),
-      profile_id: config.active_profile_id,
-      reasoning_effort: clampEffortForSpec(config.reasoning_effort || 'off', resolveModelEffortSpec(activeProfile())) || 'off',
+      project_id:activeProjectId||'',
+      use_routing:studioPreferences.usesRouting(),
+      profile_id:config.active_profile_id,
+      model_preference:studioPreferences.current(),
+      model_binding:modelBinding,
+      reasoning_effort:studioPreferences.current()==='manual' ? config.reasoning_effort||'off' : undefined,
       execution_mode: Object.hasOwn(MODE_META, config.execution_mode) ? config.execution_mode : 'ask',
       output_detail: currentOutputDetail(),
     }),
@@ -1808,11 +1883,13 @@
     compact.addEventListener('change', minimizeSidebar);
     await loadConfig();
     await loadProjects();
-    await loadSessions();
+    const recent=await loadSessions();
     if (activeProjectId) loadGitDiff();
     renderTimeline();
     syncCheckpointsHeader();
     if(typeof location!=='undefined'&&location.search?.includes('liziDraft=')){
       await globalThis.LiziEngineering?.takeDraft({projectId:activeProjectId,onDraft:insertDraft,onError:showToast});
+    } else if(config.reopen_recent && recent && !session.id && !$('promptInput').value && !isStreaming()) {
+      await sessions.openSession(recent.session_id,recent.title);
     }
   })();

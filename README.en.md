@@ -1,19 +1,29 @@
-<h1 align="center">🌰 Lizi Harness 2.0</h1>
+<h1 align="center">🌰 Lizi Harness 2.1</h1>
 
 <p align="center"><strong>Ask a question, edit a file, and review the change in one window.</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 <p align="center"><a href="https://github.com/lizisoft/lizi-harness/releases">Published versions</a> · <a href="LICENSE">MIT license</a></p>
 
-This branch contains **2.0.0**. Check the version on the Releases page before downloading. If the matching binary is unavailable, follow the build instructions below. Earlier screenshots show the 1.1 offline example.
+This branch contains **2.1.0**. Check the version on the Releases page before downloading. If the matching binary is unavailable, follow the build instructions below. Earlier screenshots show the 1.1 offline example.
 
-## What changed in 2.0
+## Start with 2.1
+
+Describe your task or drop DOCX, XLSX, PPTX or text-based PDF files into the composer. Extraction runs locally. Review the extracted content before sending it to your chosen provider. Open a project folder to create or edit files.
+
+![Studio 2.1 home screen with direct access to documents, knowledge and scheduled tasks](docs/screenshots/studio-21.png)
+
+Settings now groups controls into General, Models, Personalization, Extensions, Security and Advanced. The default adapts reasoning effort to the task. Switching to another model requires a saved rule or an authorized candidate on the same connection. Previously saved manual preferences, permissions and spending limits remain available.
+
+Adaptive runs check recorded file changes locally where possible. Format and integrity checks alone do not establish that an application works. Review test results and browser evidence separately.
+
+## Features
 
 - **Model policy** (模型策略) lets you use native Responses, compatible Chat Completions and Anthropic Messages, inspect provider metadata and set per-model overrides. Optional routing stays within the configured provider. Adaptive execution lets the model plan and delegate when helpful. Step limits and estimated spending limits still apply.
 - **Project tools** (项目工具) include isolated parallel edits and browser checks for local HTML or approved loopback previews. **Engineering** (工程分析) shows syntax-based definitions, references, calls and possible impact. The [VS Code extension](editors/vscode/README.md) uses the editor's language services.
 - **Office documents** (办公文档) supports local DOCX, XLSX and PPTX creation, review, copy editing and aggregation. Text extraction from PDFs is limited. Office writes require separate confirmation. Spreadsheet formulas are stored without evaluation.
 - **Knowledge** (知识库) supports explicit per-document access, source citations, local search, optional local embeddings and reviewed skill revisions. **Extensions** (插件与角色) accepts versioned manifests and project role presets. Existing MCP controls remain available.
 - **Remote tasks** (远程任务) uses an optional self-hosted relay for approved, read-only jobs and messages. Free-form instructions require local review. Remote access starts disabled. **Paired evaluations** (对照评测) displays imported Basic and Adaptive results. Local scripted cases test harness behavior. They cannot establish the quality of a live model.
-- The portable ZIP includes the core desktop app. The optional evaluation and relay scripts use Python 3.10 or later. See [the 2.0 guide](README.md) for detailed module references.
+- The portable ZIP includes the core desktop app. The optional evaluation and relay scripts use Python 3.10 or later. See [the 2.1 guide](README.md) for detailed module references.
 
 ![Lizi Studio showing an approved edit and the file snapshot menu in the top right](docs/screenshots/review.png)
 
@@ -29,7 +39,7 @@ In the screenshot, we asked Lizi to change an order’s status while keeping the
 | Explore an unfamiliar project without changing it | Choose 只看不改 (Read only). Ask “How do I run this project? Which file contains the home page?” |
 | Change one line without copying code between a chat and an editor | Keep 每次确认 (Ask each time) on. Check the file name and approve just that edit. |
 | Skip the running commentary | Choose 简洁 (Concise) to fold the steps into one line. Approval requests and failures stay visible. |
-| Try a different model | Add a provider in 设置 (Settings), then switch models below the message box. You can also connect to Ollama running on your computer. |
+| Try a different model | Connect a provider in 设置 → 模型管理 (Settings → Models), then switch models below the message box. You can also connect to Ollama running on your computer. |
 
 ## Open Lizi for the first time
 

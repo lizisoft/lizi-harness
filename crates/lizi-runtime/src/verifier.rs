@@ -27,6 +27,7 @@ pub(super) struct Verification {
     last_failure: Option<String>,
     repeated_failure: usize,
     pub failure: Option<String>,
+    automatic: Option<super::automatic_check::AutomaticCheck>,
 }
 
 fn fingerprint(root: &Path, excluded_store: Option<&Path>) -> Result<u64> {
@@ -115,6 +116,15 @@ impl Verification {
                 .filter(|_| opts.execution_mode != ExecutionMode::Plan && rt.depth == 0),
             ..Default::default()
         };
+        if state.command.is_none()
+            && state.browser.is_none()
+            && rt.autonomy.adaptive()
+            && opts.execution_mode != ExecutionMode::Plan
+            && rt.tools.is_project()
+            && !rt.isolated_worker
+        {
+            state.automatic = Some(Default::default());
+        }
         state.observe(rt).await?;
         Ok(state)
     }
@@ -144,7 +154,16 @@ impl Verification {
         }
     }
 
+    pub fn automatic_summary(&self) -> Option<&str> {
+        self.automatic.as_ref()?.summary.as_deref()
+    }
+
     pub async fn finish(&mut self, rt: &mut LiziRuntime, ctrl: &RunControl) -> Result<Action> {
+        if let Some(automatic) = &mut self.automatic {
+            let action = automatic.finish(rt, ctrl).await?;
+            self.failure = automatic.failure.clone();
+            return Ok(action);
+        }
         if self.command.is_none() && self.browser.is_none() {
             return Ok(Action::Finish);
         }

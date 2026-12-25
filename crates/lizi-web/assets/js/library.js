@@ -49,11 +49,23 @@ globalThis.LiziLibrary = (() => {
     error: '任务出错', partial: '部分完成', unverified: '未验证',
   };
 
-  function hitCard(hit) {
+  async function copyText(text, notify) {
+    try {
+      await navigator.clipboard.writeText(text);
+      notify('已复制到剪贴板。');
+    } catch (_) {
+      notify('无法自动复制，请选中引用或来源文字手动复制。', true);
+    }
+  }
+
+  function hitCard(hit, notify) {
     const card = el('article', 'lib-card');
     card.append(el('strong', '', hit.source + ' · 提取文本第 ' + hit.start_line + '–' + hit.end_line + ' 行'));
     const citation = el('code', 'lib-cite', hit.citation);
-    card.append(citation, el('pre', 'lib-excerpt', hit.text || ''));
+    card.append(citation, el('pre', 'lib-excerpt', hit.text || ''), row(
+      button('复制引用', () => copyText(hit.citation, notify)),
+      button('复制带来源的片段', () => copyText(
+        hit.source + ' · 提取文本第 ' + hit.start_line + '–' + hit.end_line + ' 行\n' + hit.citation + '\n' + (hit.text || ''), notify))));
     const details = el('details', 'lib-meta');
     details.append(el('summary', '', '引用详情'), el('div', '', '文档 SHA-256 ' + hit.source_sha256),
       el('div', '', '导入时间 ' + date(hit.imported_at)));
@@ -61,7 +73,7 @@ globalThis.LiziLibrary = (() => {
     return card;
   }
 
-  async function mount(root) {
+  async function mount(root, options = {}) {
     if (!root) return;
     const generation = String((Number(root.dataset.libraryMount || 0) + 1));
     root.dataset.libraryMount = generation;
@@ -86,6 +98,17 @@ globalThis.LiziLibrary = (() => {
       projectId = projects.active_project_id;
       if (!projectId || !projects.has_project) {
         notify('打开项目后可导入文档、检索知识和审阅技能。');
+        const pick = options.onPickProject || (typeof pickLocalProjectFolder === 'function' ? pickLocalProjectFolder : null);
+        if (pick) shell.append(button('选择项目文件夹', async () => {
+          try {
+            await pick();
+            if (alive()) await mount(root, {...options, projectId: undefined});
+          } catch (error) { notify(error.message, true); }
+        }, true));
+        return;
+      }
+      if (options.projectId != null && options.projectId !== projectId) {
+        notify('当前项目已变化，请重新打开知识库。', true);
         return;
       }
       const docs = el('div', 'lib-list');
@@ -93,6 +116,48 @@ globalThis.LiziLibrary = (() => {
       const searchResults = el('div', 'lib-list');
       const importReport = el('div', 'lib-list');
       const path = input('例如 docs/合同说明.md 或 docs/');
+      path.setAttribute('aria-label', '选择的资料路径，也可手动输入');
+      const picker = el('div', 'lib-picker');
+      picker.hidden = true;
+      let browseGeneration = 0;
+      const choose = selected => {
+        path.value = selected;
+        picker.hidden = true;
+        notify('已选择 ' + selected + '，点击导入或刷新索引开始导入。');
+      };
+      async function browse(directory = '.') {
+        const current = ++browseGeneration;
+        picker.hidden = false;
+        picker.replaceChildren(el('p', 'lib-meta', '正在读取项目文件夹…'));
+        try {
+          const data = await request('/api/library/browse?' + new URLSearchParams({project_id: projectId, path: directory}));
+          if (!alive() || current !== browseGeneration || data.project_id !== projectId) return;
+          const heading = el('strong', 'lib-path', data.path === '.' ? '项目根目录' : data.path);
+          const controls = row(heading);
+          if (data.parent !== null) {
+            controls.append(button('返回上级', () => browse(data.parent)), button('选择当前文件夹', () => choose(data.path), true));
+          }
+          controls.append(button('关闭选择器', () => { picker.hidden = true; ++browseGeneration; }));
+          const entries = el('div', 'lib-picker-list');
+          for (const entry of data.entries) {
+            const line = el('div', 'lib-picker-entry');
+            const isDirectory = entry.kind === 'directory';
+            const label = el('span', '', entry.name);
+            label.title = entry.path;
+            line.append(el('span', 'lib-meta', isDirectory ? '文件夹' : '文档'), label,
+              isDirectory ? button('打开', () => browse(entry.path)) : button('选择', () => choose(entry.path)));
+            if (isDirectory) line.append(button('选择', () => choose(entry.path)));
+            entries.append(line);
+          }
+          if (!data.entries.length) entries.append(el('p', 'lib-meta', '这里暂无可导入文档或子文件夹。'));
+          picker.replaceChildren(controls, entries);
+          if (data.limit_reached) picker.append(el('p', 'lib-meta', '当前目录条目较多，仅展示部分资料。可以手动填写已知的项目内相对路径。'));
+        } catch (error) {
+          if (!alive() || current !== browseGeneration) return;
+          picker.replaceChildren(el('p', 'lib-error', error.message), row(button('返回根目录', () => browse('.')), button('关闭选择器', () => { picker.hidden = true; })));
+          notify(error.message, true);
+        }
+      }
       const modelAccess = el('input');
       modelAccess.type = 'checkbox';
       const permit = el('label', 'lib-checkbox');
@@ -108,6 +173,12 @@ globalThis.LiziLibrary = (() => {
           const changed = report.imported.filter(item => item.changed).length;
           notify('已更新 ' + changed + ' 项，未变化 ' + (report.imported.length - changed) + ' 项，跳过 ' + report.skipped_entries + ' 项，失败 ' + report.failures.length + ' 项。');
           if (report.limit_reached) importReport.append(el('p', 'lib-meta', '达到本次文件扫描上限。可分次导入子文件夹。'));
+          if (report.imported.length) {
+            const imported = el('details', 'lib-meta');
+            imported.append(el('summary', '', '查看本次导入文档（' + report.imported.length + '）'));
+            for (const item of report.imported) imported.append(el('p', '', item.document.source + ' · ' + (item.changed ? '已更新' : '未变化')));
+            importReport.append(imported);
+          }
           for (const item of report.imported) {
             if (item.embedding_warning) importReport.append(el('p', 'lib-meta', item.document.source + ' · ' + item.embedding_warning));
           }
@@ -116,8 +187,10 @@ globalThis.LiziLibrary = (() => {
         } catch (error) { notify(error.message, true); }
       }, true);
       const importSection = el('section', 'lib-section');
-      importSection.append(el('h3','', '导入项目资料'), row(path, importButton), permit,
-        el('p', 'lib-meta', '支持 TXT、Markdown、CSV、常见文本格式，以及 DOCX、XLSX、PPTX、PDF 的文本提取。隐藏文件、链接与疑似含有凭据的文档不会导入。再次导入将按当前勾选状态更新文档授权。'),
+      importSection.append(el('h3','', '导入项目资料'),
+        row(button('选择项目资料', () => browse('.'), true), el('span', 'lib-meta', '选择文档或整个子文件夹')),
+        picker, el('p', 'lib-meta', '选中的资料或手动填写项目内相对路径'), row(path, importButton), permit,
+        el('p', 'lib-meta', '支持常见文本、Word、Excel、PPT 和 PDF。导入时检测隐藏文件、链接与疑似含有凭据的文档。默认仅供本地检索，再次导入会按当前勾选状态更新模型授权。'),
         importReport);
 
       const query = input('输入关键词或问题');
@@ -128,9 +201,12 @@ globalThis.LiziLibrary = (() => {
           const result = await post('/api/library/search', {query: query.value.trim(), limit: 12});
           if (!alive()) return;
           searchResults.replaceChildren();
-          searchResults.append(el('p','lib-meta', result.hits.length + ' 个片段 · ' + (result.dense_used ? '语义向量、稀疏向量和关键词' : '稀疏向量和关键词') + (result.embedding_warning ? ' · ' + result.embedding_warning : '')));
-          for (const hit of result.hits) searchResults.append(hitCard(hit));
-          notify('检索完成。');
+          searchResults.append(el('p','lib-meta', result.hits.length ? '找到 ' + result.hits.length + ' 个片段' : '暂无匹配片段，试试其他关键词。'));
+          const method = el('details', 'lib-meta');
+          method.append(el('summary', '', '检索详情'), el('p', '', (result.dense_used ? '语义向量、稀疏向量和关键词' : '稀疏向量和关键词') + (result.embedding_warning ? ' · ' + result.embedding_warning : '')));
+          searchResults.append(method);
+          for (const hit of result.hits) searchResults.append(hitCard(hit, notify));
+          notify('检索完成，找到 ' + result.hits.length + ' 个片段。');
         } catch (error) { notify(error.message, true); }
       }, true);
       query.addEventListener('keydown', event => { if (event.key === 'Enter') runSearch.click(); });
@@ -141,7 +217,7 @@ globalThis.LiziLibrary = (() => {
           const params = new URLSearchParams({project_id: projectId, document_id: found[1], chunk_id: found[2]});
           const hit = await request('/api/library/citation?' + params);
           if (!alive()) return;
-          searchResults.replaceChildren(hitCard(hit));
+          searchResults.replaceChildren(hitCard(hit, notify));
           notify('已定位引用。');
         } catch (error) { notify(error.message, true); }
       });
@@ -149,7 +225,7 @@ globalThis.LiziLibrary = (() => {
       searchSection.append(el('h3','', '检索与定位引用'), row(query, runSearch), row(citationQuery, lookup), searchResults);
 
       const embedding = el('details','lib-section');
-      embedding.append(el('summary','', '本地语义向量服务'));
+      embedding.append(el('summary','', '高级设置 · 本地语义向量服务'));
       const endpoint = input('http://127.0.0.1:11434/v1/embeddings');
       const model = input('本地 embedding 模型名称');
       embedding.append(el('p','lib-meta','默认在本机完成关键词和稀疏向量检索。可显式配置回环地址的 OpenAI 兼容向量接口。启用后需重新导入文档生成语义向量。'),
@@ -178,9 +254,12 @@ globalThis.LiziLibrary = (() => {
         for (const doc of entries) {
           const item = el('article','lib-card');
           item.append(el('strong','',docTitle(doc)), el('p','lib-meta',
-            date(doc.imported_at) + ' · ' + (doc.dense_indexed ? '含语义向量' : '关键词与稀疏向量') + ' · ' +
-            (doc.model_access ? '已授权模型检索' : '仅本地面板检索')));
-          item.append(row(button(doc.model_access ? '撤销模型授权' : '授权模型检索', async () => {
+            date(doc.imported_at) + ' · ' + (doc.model_access ? '已授权模型检索' : '仅本地面板检索')));
+          const details = el('details', 'lib-meta');
+          details.append(el('summary', '', '索引详情'), el('p', '', 'SHA-256 ' + doc.source_sha256),
+            el('p', '', doc.dense_indexed ? '含语义向量' : '关键词与稀疏向量'));
+          item.append(details);
+          item.append(row(button('复制来源路径', () => copyText(doc.source, notify)), button(doc.model_access ? '撤销模型授权' : '授权模型检索', async () => {
             try {
               if (!doc.model_access && !confirm('允许对话模型检索此文档？命中片段可能发送给已配置的对话模型服务。')) return;
               await post('/api/library/documents/' + encodeURIComponent(doc.id) + '/access',
@@ -296,7 +375,22 @@ globalThis.LiziLibrary = (() => {
         endpoint.value = data.embedding?.endpoint || '';
         model.value = data.embedding?.model || '';
       }
-      shell.append(importSection,searchSection,docSection,embedding,skillSection);
+      const documentPane = el('div','lib-pane');
+      documentPane.append(importSection,searchSection,docSection,embedding);
+      const switchSection = section => {
+        const showSkills = section === 'skills';
+        documentPane.hidden = showSkills;
+        skillSection.hidden = !showSkills;
+        documentTab.classList.toggle('lib-selected', !showSkills);
+        skillTab.classList.toggle('lib-selected', showSkills);
+        documentTab.setAttribute('aria-pressed', String(!showSkills));
+        skillTab.setAttribute('aria-pressed', String(showSkills));
+      };
+      const documentTab = button('文档知识库', () => switchSection('documents'));
+      const skillTab = button('经验与技能', () => switchSection('skills'));
+      shell.prepend(row(documentTab, skillTab));
+      shell.append(documentPane, skillSection);
+      switchSection(options.section);
       await reload();
       notify('当前项目知识库');
     } catch(error) { notify(error.message, true); }

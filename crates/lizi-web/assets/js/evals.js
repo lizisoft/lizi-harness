@@ -151,7 +151,7 @@ globalThis.LiziEvals = (() => {
     const intro = el('p', 'evals-help', '在源码目录运行配对评测后，选择生成的 results.json。工作台只在当前页面读取所选文件。');
     const help = el('details', 'evals-pair');
     help.append(el('summary', '', '运行与复现方法'),
-      el('p', 'evals-help', '使用同一个已构建的 v2.0 二进制、隔离的临时项目，以及相同文件工具和请求预算分别执行 Basic 与 Adaptive。'),
+      el('p', 'evals-help', '使用同一版本的栗子程序、隔离的临时项目，以及相同文件工具和请求预算分别执行 Basic 与 Adaptive。'),
       el('pre', 'evals-command', 'python -I -B -X utf8 scripts/verify-evals.py --bin dist/lizi.exe --out eval-run-01'),
       el('p', 'evals-help', '默认运行本机合成模型；真实评测使用 docs/evals.md 中明确指定模型、端点和凭据的命令。输出目录须为新目录，建议使用多轮配对。'));
     const input = el('input', 'evals-file');

@@ -101,7 +101,7 @@ function loadApp(responses = {}) {
     };
   })();`;
   const context = {
-    document: { createElement: (tag) => new Element(tag), getElementById, querySelectorAll: () => [] },
+    document: { createElement: (tag) => new Element(tag), getElementById, querySelector: () => null, querySelectorAll: () => [] },
     fetch,
     TextDecoder,
     URL,

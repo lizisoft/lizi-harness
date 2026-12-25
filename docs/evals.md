@@ -4,7 +4,7 @@
 
 ## 本机验证
 
-使用 Python 3.10 或更高版本。无需 API Key、Python 第三方包或网络服务。命令中的 `dist/lizi.exe` 应为支持 `--autonomy basic|adaptive` 的 v2.0 二进制。
+使用 Python 3.10 或更高版本。无需 API Key、Python 第三方包或网络服务。命令中的 `dist/lizi.exe` 应为支持 `--autonomy basic|adaptive` 的 2.1 版程序。
 
 ```powershell
 python -I -B -X utf8 scripts/verify-evals.py --self-test

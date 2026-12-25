@@ -7,6 +7,7 @@ const bin=path.resolve(process.argv[2]), shots=process.argv[3];
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'lizi-first-use-'));
 const project=path.join(root,'中文目录 '+ '项目'.repeat(16));
 const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>/^(Path|SystemRoot|SystemDrive|TEMP|TMP|HOME|UserProfile|ComSpec|WINDIR|ProgramFiles|PATHEXT)$/i.test(k)));
+for(const key of ['HOME','USERPROFILE','LOCALAPPDATA','APPDATA'])env[key]=root;
 let server,browser,page;
 const errors=[];
 const delay=t=>new Promise(r=>setTimeout(r,t));
@@ -15,6 +16,27 @@ async function shot(name){
   const sizes=await page.evaluate(()=>[document.documentElement.scrollWidth,innerWidth]);
   assert(sizes[0]<=sizes[1]+1,name+' page overflow '+sizes);
   if(shots)await page.screenshot({path:path.join(shots,name+'.png')});
+}
+async function switchTheme(theme){
+  if(await page.evaluate(()=>document.documentElement.dataset.theme)===theme)return;
+  const wasCollapsed=await page.locator('#btnExpandSidebar').isVisible();
+  if(wasCollapsed)await page.locator('#btnExpandSidebar').click();
+  const saved=page.waitForResponse(r=>r.url().endsWith('/api/config')&&r.request().method()==='POST');
+  await page.locator('#btnToggleTheme').click();
+  assert((await saved).ok());
+  await page.waitForFunction(t=>document.documentElement.dataset.theme===t,theme);
+  if(wasCollapsed)await page.locator('#btnCollapseSidebar').click();
+}
+const groups={general:[],models:['connections'],memories:[],extensions:['plugins','mcp','channels'],security:['remote'],advanced:['policy','runtime','evals']};
+async function panelShot(t,w,theme){
+  const panel=page.locator('#stab-'+t);
+  await panel.waitFor();
+  assert.deepEqual(await page.locator('.stab-panel:visible').evaluateAll(p=>p.map(e=>e.id)),['stab-'+t]);
+  await shot(t+'-'+w+'-'+theme);
+  const d=await panel.evaluate(e=>e.scrollWidth-e.clientWidth);
+  assert(d<=2,t+' panel overflow '+w+' '+d);
+  const overflow=await page.locator('.modal-nav:visible').evaluateAll(nodes=>nodes.map(e=>e.scrollWidth-e.clientWidth));
+  assert(overflow.every(n=>n<=2),t+' navigation overflow '+w+' '+overflow);
 }
 async function test(){
   fs.mkdirSync(project);
@@ -28,7 +50,7 @@ async function test(){
     try{info=await (await fetch(host+'/api/health')).json(); if(info.ok)break;}catch(_){}
     await delay(90);
   }
-  assert.equal(info.service,'lizi-studio');assert.equal(info.version,'2.0.0');
+  assert.equal(info.service,'lizi-studio');assert.equal(info.version,'2.1.0');
   browser=await chromium.launch({headless:true,executablePath:process.env.LIZI_TEST_BROWSER||undefined});
   page=await browser.newPage({viewport:{width:1280,height:825}});
   page.setDefaultTimeout(6500);
@@ -62,22 +84,35 @@ async function test(){
   await select.selectOption('deepseek');
   for(const [w,theme] of [[390,'dark'],[390,'light'],[1280,'dark'],[1280,'light']]){
     await page.setViewportSize({width:w,height:w<600?780:825});
-    await page.evaluate(t=>document.documentElement.dataset.theme=t,theme);
+    if(w<600)await page.locator('#btnExpandSidebar').waitFor();
+    await switchTheme(theme);
     await shot('welcome-'+w+'-'+theme);
     if(!await page.locator('#btnOpenSettings').isVisible()) await page.locator('#btnExpandSidebar').click();
     await page.locator('#btnOpenSettings').click();
-    for(const t of ['models','policy','appearance','general','memories','library','mcp','extensions','project','engineering','office','jobs','channels','remote','evals']){
-      await page.locator('[data-stab="'+t+'"]').click();
-      const panel=page.locator('#stab-'+t);
-      await panel.waitFor();
-      await shot(t+'-'+w+'-'+theme);
-      const d=await panel.evaluate(e=>e.scrollWidth-e.clientWidth);
-      assert(d<=2,t+' panel overflow '+w+' '+d);
+    await page.locator('#stab-general').waitFor();
+    const nav=page.locator('.modal-nav .mnav-btn[data-stab]');
+    assert.deepEqual(await nav.evaluateAll(nodes=>nodes.map(e=>e.dataset.stab)),Object.keys(groups));
+    assert.equal(await page.locator('.modal-nav .mnav-btn.active').getAttribute('data-stab'),'general');
+    for(const [category,children] of Object.entries(groups)){
+      const item=page.locator('.modal-nav .mnav-btn[data-stab="'+category+'"]');
+      await item.click();
+      await panelShot(category,w,theme);
+      for(const child of children){
+        await item.click();
+        await page.locator('#stab-'+category+' [data-stab="'+child+'"]').click();
+        await panelShot(child,w,theme);
+        await page.locator('#settingsBack').click();
+        await page.locator('#stab-'+category).waitFor();
+        assert.equal(await page.locator('.modal-nav .mnav-btn.active').getAttribute('data-stab'),category);
+      }
     }
+    await page.locator('.modal-nav .mnav-btn[data-stab="general"]').click();
+    assert.equal(await page.locator('#stab-general .theme-card.active').getAttribute('data-set-theme'),theme);
+    await page.locator('#stab-general #settingsDetailCards').waitFor();
     await page.locator('#btnCloseSettings').click();
     if(w<600)await page.locator('#btnCollapseSidebar').click();
   }
-  console.log('PASS welcome provider choices + 60 light/dark narrow/desktop settings views');
+  console.log('PASS welcome provider choices + 56 light/dark narrow/desktop settings views through six top-level categories and eight subpages');
   await page.locator('.model-onboarding-offline').click();
   await select.waitFor({state:'hidden'});
   await page.reload();await page.locator('.model-onboarding-reopen').waitFor();
@@ -104,6 +139,30 @@ async function test(){
   await page.locator('#btnAddProject').click();
   await page.locator('#btnExitProject').waitFor();
   console.log('PASS project button, simulated picker cancellation and selection, real project registration');
+  // Navigate standalone workspaces through their own entry points, never through settings.
+  for(const [w,theme] of [[390,'dark'],[390,'light'],[1280,'dark'],[1280,'light']]){
+    await page.setViewportSize({width:w,height:w<600?780:825});
+    if(w<600)await page.locator('#btnExpandSidebar').waitFor();
+    await switchTheme(theme);
+    for(const [id,entry] of [['jobs','#btnOpenJobs'],['library','#btnOpenLibrary'],['office','#btnOpenOffice'],['project','#btnProjectTools']]){
+      if(!await page.locator(entry).isVisible())await page.locator('#btnExpandSidebar').click();
+      await page.locator(entry).click();
+      await panelShot(id,w,theme);
+      if(id==='project'){
+        await page.locator('#stab-project').getByRole('button',{name:'工程分析',exact:true}).click();
+        await panelShot('engineering',w,theme);
+        await page.locator('#settingsBack').click();
+        await page.locator('#stab-project').waitFor();
+      }
+      await page.locator('#btnCloseSettings').click();
+    }
+    if(!await page.locator('#btnOpenSettings').isVisible())await page.locator('#btnExpandSidebar').click();
+    await page.locator('#btnOpenSettings').click();
+    await page.locator('#stab-general').waitFor();
+    await page.locator('#btnCloseSettings').click();
+    if(w<600 && await page.locator('#btnCollapseSidebar').isVisible())await page.locator('#btnCollapseSidebar').click();
+  }
+  console.log('PASS 20 light/dark narrow/desktop standalone views and settings reopens to General');
   await page.locator('#btnModeToggle').waitFor();
   await page.locator('#promptInput').fill('Inspect bug.txt and fix the status defect.');
   await page.locator('#btnSend').click();
@@ -116,7 +175,8 @@ async function test(){
   assert.equal(await page.locator('.process-group').count(),1);
   for (const [w,theme] of [[390,'dark'],[1280,'light']]){
     await page.setViewportSize({width:w,height:810});
-    await page.evaluate(t=>document.documentElement.dataset.theme=t,theme);
+    if(w<600)await page.locator('#btnExpandSidebar').waitFor();
+    await switchTheme(theme);
     await shot('failure-'+theme);
     await page.locator('#btnGitDiff').click();await page.locator('#gitDrawer').waitFor();
     await shot('git-'+theme);

@@ -23,13 +23,14 @@
 - apply_patch 每一处都须唯一匹配。先校验整批修改和文件版本，再保存快照并原子写入。保留 UTF-8 BOM 和换行符，写入和恢复均不得覆盖未经确认的手动修改。
 - 不向工具、日志或测试暴露真实模型密钥。运行测试使用临时工作区、合成凭据和本机模拟服务。不得把个人数据目录和构建产物提交到源码库。
 
-## 2.0 模型适配与验收
+## 2.1 模型适配与验收
 
 - 新模型优先使用服务商元数据和用户显式配置。保留未声明能力的未知状态。服务地址改变时清除原绑定路由，不将同一份对话或密钥自动转交其他服务商。
 - 将计划作为可选工具。模型自主选择直接处理或并行委派，运行时记录实际进展和验收证据。用户的授权、项目边界、写入确认、硬预算和取消信号优先。
 - 使用 `--autonomy basic` 和 `--autonomy adaptive` 对照相同任务，保持模型、工具、预算、初始文件一致。合成模型只比较可复现的运行行为。对照条件和脚本见 [配对评测](docs/evals.md)。
-- 在完成全工作区检查后，除旧版脚本外对 2.0 运行 `verify-autonomy.py`、`verify-models-v2.py`、`verify-engineering.py`、`verify-extensions.py`、`verify-library.py`、`verify-office.py`、`verify-remote.py`。使用同一参数 `--bin dist/lizi.exe`。Office 回读测试需要 python-docx、openpyxl 和 python-pptx。
-- 浏览器验收运行 `node scripts/verify-v2-ui.cjs dist/lizi.exe <截图目录> <评测目录>/results.json`，同时检查 `verify-first-use.cjs` 的 15 个面板在两种主题、两种窗口宽度下的排版。扩展独立验收方法见 [工程分析](docs/engineering.md)。
+- 在完成全工作区检查后，除旧版脚本外对 2.1 运行 `verify-choices.py`、`verify-sensible-checks.py`、`verify-autonomy.py`、`verify-models-v2.py`、`verify-engineering.py`、`verify-extensions.py`、`verify-library.py`、`verify-office.py`、`verify-remote.py`。使用同一参数 `--bin dist/lizi.exe`。Office 回读测试需要 python-docx、openpyxl 和 python-pptx。
+- 2.1 首先测试配置迁移、模型与账号绑定、手动覆盖和费用限制。自动检查只核验记录到的文件，不冒充功能验收。使用隔离测试目录运行 `node scripts/verify-studio-21.cjs dist/lizi.exe <截图目录>`，同参数可运行 `verify-drop.cjs`、`verify-office-easy.cjs`、`verify-library-quick.cjs` 和 `verify-project-easy.cjs`。
+- 浏览器验收运行 `node scripts/verify-v2-ui.cjs dist/lizi.exe <截图目录> <评测目录>/results.json`，同时检查 `verify-first-use.cjs` 的六个一级入口、八个二级页面和五个工作区页面在两种主题、两种窗口宽度下的排版。扩展独立验收方法见 [工程分析](docs/engineering.md)。
 
 ## 文件与会话回归
 

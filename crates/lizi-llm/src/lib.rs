@@ -486,10 +486,8 @@ fn apply_openai_reasoning_params_with_caps(
 ) {
     let spec = resolve_reasoning_spec("openai", api_base, model);
     let fixed_on = caps.reasoning_fixed_on.unwrap_or(spec.fixed_on);
-    let clamped = clamp_reasoning_effort(
-        effort,
-        caps.reasoning_levels.as_deref().unwrap_or(spec.levels),
-    );
+    let clamped =
+        clamp_reasoning_effort(effort, caps.reasoning_levels.as_deref().unwrap_or_default());
     let base_lower = api_base.to_lowercase();
     let lower = model.to_lowercase();
     let tail = lower.rsplit('/').next().unwrap_or(lower.as_str());
@@ -1213,13 +1211,12 @@ impl LlmProvider for AnthropicProvider {
             })
             .collect();
 
-        let spec = resolve_reasoning_spec("anthropic", &self.api_base, &self.model);
         let effort = clamp_reasoning_effort(
             opts.reasoning_effort,
             self.capabilities
                 .reasoning_levels
                 .as_deref()
-                .unwrap_or(spec.levels),
+                .unwrap_or_default(),
         );
         let (mut max_tokens, mut thinking_cfg) = match effort {
             None | Some(ReasoningEffort::Off) => (4096u64, None),

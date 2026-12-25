@@ -1,4 +1,4 @@
-function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeline, loadGitDiff, isStreaming=()=>false }) {
+function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeline, loadGitDiff, isStreaming=()=>false, onScopeChange=()=>{} }) {
   let allSessions = [];
 
   // ==================== CLEAN SESSIONS SIDEBAR (Pinned / Recent / Archived) ====================
@@ -7,6 +7,7 @@ function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeli
     const data = await res.json();
     allSessions = data.sessions || [];
     renderSessionList();
+    return allSessions.reduce((latest,item)=>!latest||Date.parse(item.updated_at)>Date.parse(latest.updated_at)?item:latest,null);
   }
 
   function renderSessionList() {
@@ -118,6 +119,7 @@ function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeli
   }
 
   function resetToNewChat() {
+    onScopeChange();
     session.id = null;
     session.title = '新聊天';
     session.events = [];
@@ -128,6 +130,7 @@ function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeli
 
   async function openSession(sid, title) {
     if(isStreaming())return showToast('任务仍在运行。请先完成审批或停止任务。');
+    if (session.id !== sid) onScopeChange();
     session.id = sid;
     session.title = title || '对话';
     $('chatTitle').textContent = session.title;

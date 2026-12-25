@@ -14,8 +14,26 @@
 .library-panel .lib-cite { font-size: 12px; user-select: all; overflow-wrap: anywhere; }
 .library-panel .lib-excerpt { white-space: pre-wrap; font: inherit; line-height: 1.55; overflow-wrap: anywhere; margin: 0; max-height: 240px; overflow: auto; }
 .library-panel .lib-notice { padding: 7px 0; font-weight: 600; }
-.library-panel .lib-error { color: #b23c32; }
+.library-panel .lib-error { color: var(--red, #b23c32); }
 .library-panel summary { cursor: pointer; font-size: 13px; font-weight: 600; }
 .library-panel .lib-version { display: grid; gap: 8px; padding: 9px 0; border-top: 1px solid var(--border, #d8dde3); margin-top: 8px; min-width: 0; }
 .library-panel details:not([open]) { gap: 0; }
 .library-panel textarea { resize: vertical; }
+.library-panel .lib-pane { display: grid; gap: 14px; min-width: 0; }
+.library-panel [hidden] { display: none !important; }
+.library-panel .lib-selected { border-color: var(--accent, #5584d4); background: var(--accent, #5584d4); color: var(--accent-fg, #fff); }
+.library-panel .lib-picker { display: grid; gap: 9px; border: 1px solid var(--border, #d8dde3); border-radius: 8px; padding: 10px; min-width: 0; }
+.library-panel .lib-path { flex: 1 1 125px; overflow-wrap: anywhere; min-width: 0; }
+.library-panel .lib-picker-list { display: grid; max-height: 300px; overflow: auto; min-width: 0; }
+.library-panel .lib-picker-entry { display: flex; gap: 8px; align-items: center; padding: 7px 0; border-bottom: 1px solid var(--border, #d8dde3); min-width: 0; }
+.library-panel .lib-picker-entry:last-child { border-bottom: 0; }
+.library-panel .lib-picker-entry > .lib-meta { flex: 0 0 38px; }
+.library-panel .lib-picker-entry > span:nth-child(2) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.library-panel .lib-picker-entry button { flex: 0 0 auto; padding-inline: 9px; }
+@media (max-width: 480px) {
+  .library-panel { gap: 10px; }
+  .library-panel .lib-section, .library-panel .lib-picker { padding: 10px; }
+  .library-panel .lib-picker-entry { flex-wrap: wrap; }
+  .library-panel .lib-picker-entry > span:nth-child(2) { flex: 1 1 calc(100% - 48px); }
+  .library-panel .lib-row .lib-input { flex-basis: 100%; }
+}

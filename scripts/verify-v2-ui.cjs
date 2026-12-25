@@ -9,7 +9,26 @@ const requests=[],issues=[];
 let app,browser,page,origin,model;
 const loc=selector=>page.locator(selector);
 const btn=(container,name)=>loc(container).getByRole('button',{name,exact:true});
-const tab=async name=>{await loc('[data-stab="'+name+'"]').click();await loc('#stab-'+name).waitFor();};
+const openEntry=async id=>{
+  if(await loc('#settingsModal').isVisible())await loc('#btnCloseSettings').click();
+  if(!await loc(id).isVisible())await loc('#btnExpandSidebar').click();
+  await loc(id).click();
+};
+const tab=async name=>{
+  const section={policy:'advanced',plugins:'extensions',remote:'security',evals:'advanced'}[name];
+  const entry={engineering:'#btnProjectTools',library:'#btnOpenLibrary',office:'#btnOpenOffice'}[name];
+  if(section){
+    await openEntry('#btnOpenSettings');
+    await loc('#stab-general').waitFor();
+    await loc('.modal-nav .mnav-btn[data-stab="'+section+'"]').click();
+    await loc('#stab-'+section+' [data-stab="'+name+'"]').click();
+  }else{
+    assert(entry,name+' needs an entry point');
+    await openEntry(entry);
+    if(name==='engineering')await btn('#stab-project','工程分析').click();
+  }
+  await loc('#stab-'+name).waitFor();
+};
 const api=async (route,data,status=200)=>{
   const r=await fetch(origin+'/api/'+route,data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json',Origin:origin},body:JSON.stringify(data)});
   const payload=await r.json();assert.equal(r.status,status,route+'  '+JSON.stringify(payload).slice(0,260));return payload;
@@ -50,15 +69,15 @@ async function start(){
   for(const key of ['HOME','USERPROFILE','LOCALAPPDATA','APPDATA'])env[key]=root;
   app=spawn(bin,['--workspace',root,'ui','--port','0'],{env,cwd:root,stdio:'ignore',windowsHide:true});
   for(let i=0;i<140;i++){
-    try{const ep=JSON.parse(fs.readFileSync(path.join(root,'.lizi','studio-endpoint.json'),'utf8'));origin='http://127.0.0.1:'+ep.port;if((await api('health')).version==='2.0.0')break;}catch{}await delay(100);
+    try{const ep=JSON.parse(fs.readFileSync(path.join(root,'.lizi','studio-endpoint.json'),'utf8'));origin='http://127.0.0.1:'+ep.port;if((await api('health')).version==='2.1.0')break;}catch{}await delay(100);
   }
-  assert.equal((await api('health')).version,'2.0.0');
+  assert.equal((await api('health')).version,'2.1.0');
   browser=await chromium.launch({headless:true,executablePath:process.env.LIZI_TEST_BROWSER||undefined});
   page=await browser.newPage({viewport:{width:1360,height:900}});
   await page.route('**/*',r=>r.request().url().startsWith(origin+'/')?r.continue():r.abort());
   page.on('pageerror',err=>issues.push(String(err)));page.setDefaultTimeout(12000);
   await page.goto(origin);await loc('#btnProjectTools').waitFor();
-  await loc('#btnOpenSettings').click();await tab('policy');
+  await tab('policy');
   await btn('#policyRoot','读取服务商声明').click();
   await loc('#policyRoot .lz-help').filter({hasText:'256,000'}).waitFor();
   await loc('#capsContext').fill('360000');
@@ -75,7 +94,7 @@ async function start(){
   assert.equal(requests.length,2);assert(requests.every(r=>r.model==='engineer'));assert((await loc('.v2-runtime').textContent()).includes('fast'));
   assert((await loc('.v2-plan').textContent()).includes('核对单价'));await shot('plan');
   console.log('PASS model metadata, override, opt-in model routing, real execution settings, durable plan');
-  await loc('#btnOpenSettings').click();await tab('engineering');
+  await tab('engineering');
   await loc('.engineering-form input').fill('quote');await btn('#engineeringRoot','查询').click();
   await loc('.engineering-result').first().waitFor();assert((await loc('#engineeringRoot').innerText()).includes('quote.ts'));
   await shot('engineering');
@@ -85,7 +104,7 @@ async function start(){
   await loc('#libraryRoot input[placeholder*="关键词"]').fill('批量采购报价');await btn('#libraryRoot','检索').click();
   await loc('.lib-cite').first().waitFor();assert((await loc('#libraryRoot').innerText()).includes('两位小数'));
   await shot('library');
-  await tab('extensions');await btn('#extensionsRoot','加载 SDK 示例').click();
+  await tab('plugins');await btn('#extensionsRoot','加载 SDK 示例').click();
   await btn('#extensionsRoot','确认安装').click();await btn('#extensionsRoot','启用').first().waitFor();
   await shot('extensions');
   await tab('remote');await loc('#remoteRoot h3').filter({hasText:'新建配对'}).waitFor();await shot('remote');
@@ -121,9 +140,9 @@ async function start(){
   assert(!fs.existsSync(path.join(project,'汇总过期.xlsx')));fs.writeFileSync(file,original);
   assert.equal(requests.length,2);
   console.log('PASS local Office preview, denial, create, inspect, copy edit, rollback, composition, duplicate and manual-change protection');
-  await loc('#btnOpenSettings').click();
   await page.setViewportSize({width:390,height:800});
-  for(const id of ['policy','extensions','office','library','engineering','remote','evals']){
+  await loc('#btnExpandSidebar').waitFor();
+  for(const id of ['policy','plugins','office','library','engineering','remote','evals']){
     await tab(id);await shot(id+'-narrow');
   }
   await page.setViewportSize({width:1360,height:900});

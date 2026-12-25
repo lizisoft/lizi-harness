@@ -101,12 +101,10 @@ impl OpenAiResponsesProvider {
             "model":self.model, "instructions":ctx.immutable_prefix, "input":input,
             "stream":true, "store":false,
         });
-        let fallback = model_capabilities("openai_responses", &self.api_base, &self.model);
         let levels = self
             .capabilities
             .reasoning_levels
             .as_deref()
-            .or(fallback.reasoning_levels.as_deref())
             .unwrap_or_default();
         if let Some(effort) = clamp_reasoning_effort(opts.reasoning_effort, levels) {
             body["reasoning"] = json!({"effort":reasoning_wire_str(effort)});

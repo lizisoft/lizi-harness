@@ -130,6 +130,7 @@ impl LiziRuntime {
                 .worker_provider
                 .as_ref()
                 .map(|provider| provider.model_name().to_string()),
+            selection: self.model_selection.clone(),
         })?;
 
         let mut steps = 0usize;
@@ -393,9 +394,12 @@ impl LiziRuntime {
                 if control.steer_queue.lock().is_ok_and(|q| !q.is_empty()) {
                     continue;
                 }
-                final_answer = match &verification.failure {
-                    Some(reason) => format!("自动验证未通过，任务未验收。\n{}", reason),
-                    None => completion.content,
+                final_answer = match (&verification.failure, verification.automatic_summary()) {
+                    (Some(reason), Some(_)) => format!("自动文件检查未通过。\n{reason}"),
+                    (Some(reason), None) => format!("自动验证未通过，任务未验收。\n{reason}"),
+                    (None, Some(summary)) if completion.content.is_empty() => summary.to_owned(),
+                    // A dedicated evidence event carries the check, preserving the requested answer format.
+                    (None, _) => completion.content,
                 };
                 break;
             }
