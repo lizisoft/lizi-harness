@@ -150,7 +150,10 @@ fn verification_failure_and_budget_exhaustion_exit_nonzero() {
     let output = workspace.lizi(&["run", "fix bug.txt", "--mode", "auto"]);
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("status=VerificationFailed"));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("fixture-verifier-failed"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("fixture-verifier-failed"),
+        "the sandboxed fixture did not return its failure marker: {output:?}"
+    );
     let session = &store.list_sessions().unwrap()[0].session_id;
     let events = store.load_events(session).unwrap();
     assert_eq!(

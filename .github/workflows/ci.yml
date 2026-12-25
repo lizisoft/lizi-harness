@@ -33,7 +33,7 @@ jobs:
         run: cargo check --workspace --all-targets --locked
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Run browser module tests
         run: node --test crates/lizi-web/tests/usage-history.test.cjs

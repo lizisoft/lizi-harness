@@ -697,11 +697,17 @@ impl ProcessTree {
         // The portable ConPTY implementation starts the process immediately.
         // Gate the user script before it can start a descendant, until the job
         // is bound. A single-quoted argument preserves script text verbatim.
+        // ConPTY exchanges UTF-8, whereas Windows PowerShell inherits the
+        // machine's OEM code page. Set the encodings only in this new console
+        // so Read-Host, Console.WriteLine and native pipelines round-trip.
         let literal = command.replace('\'', "''");
         let bootstrap = format!(
             "try {{ $g = [Threading.EventWaitHandle]::OpenExisting('{gate_name}'); \
              if (-not $g.WaitOne(15000)) {{ exit 124 }} }} catch {{ exit 125 }} \
              finally {{ if ($null -ne $g) {{ $g.Dispose() }} }}; \
+             [Console]::InputEncoding = [Text.UTF8Encoding]::new($false); \
+             [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); \
+             $OutputEncoding = [Console]::OutputEncoding; \
              & ([ScriptBlock]::Create('{literal}')); if (-not $?) {{ exit 1 }}"
         );
         builder.args(["-NoLogo", "-NoProfile", "-Command", &bootstrap]);

@@ -214,7 +214,10 @@ fn platform_arguments(
     }
     let workspace = workspace.canonicalize()?;
     let mut profile = String::from(
-        "(version 1)(deny default)(allow process-fork)(allow process-exec)(allow sysctl-read)",
+        "(version 1)(deny default)(allow process-fork)(allow process-exec)(allow sysctl-read)\
+         (allow process-info* (target same-sandbox))(allow signal (target same-sandbox))\
+         (allow file-read-metadata (literal \"/\") (literal \"/usr\") (literal \"/dev\"))\
+         (allow file-read* (literal \"/private/var/select/sh\"))",
     );
     for allowed in [
         "/System",
@@ -228,13 +231,24 @@ fn platform_arguments(
         if workspace.starts_with(allowed) {
             bail!("strict isolation cannot allow an OS runtime containing the original project");
         }
-        profile.push_str(&format!("(allow file-read* (subpath {allowed:?}))"));
+        // Execution and executable mappings are distinct Seatbelt operations.
+        // Restrict system-library access to these read-only runtime directories.
+        profile.push_str(&format!(
+            "(allow file-read* file-map-executable (subpath {allowed:?}))"
+        ));
+    }
+    // The shell resolves its cwd through the temporary directory's parents.
+    // Grant traversal metadata for the exact ancestors, never their contents.
+    for parent in copy.project().ancestors().skip(1) {
+        let literal =
+            serde_json::to_string(parent.to_str().context("invalid temporary directory")?)?;
+        profile.push_str(&format!("(allow file-read-metadata (literal {literal}))"));
     }
     for path in [copy.project(), copy.scratch()] {
         let literal =
             serde_json::to_string(path.to_str().context("isolated path is not valid UTF-8")?)?;
         profile.push_str(&format!(
-            "(allow file-read* file-write* (subpath {literal}))"
+            "(allow file-read* file-write* file-map-executable (subpath {literal}))"
         ));
     }
     profile.push_str("(allow file-read* file-write* (literal \"/dev/null\"))(deny network*)");

@@ -709,7 +709,10 @@ mod tests {
         let manager = ProcessManager::new();
         let cwd = env::temp_dir();
         let command = if cfg!(windows) {
-            "$line = Read-Host 'lizi-pty-prompt'; [Console]::WriteLine('lizi-pty-result=' + $line); exit 7"
+            "[Console]::WriteLine('lizi-input-cp=' + [Console]::InputEncoding.CodePage); \
+             [Console]::WriteLine('lizi-output-cp=' + [Console]::OutputEncoding.CodePage); \
+             [Console]::WriteLine('lizi-native-cp=' + $OutputEncoding.CodePage); \
+             $line = Read-Host 'lizi-pty-prompt'; [Console]::WriteLine('lizi-pty-result=' + $line); exit 7"
         } else {
             "printf 'lizi-pty-prompt: '; IFS= read -r line; printf 'lizi-pty-result=%s\\n' \"$line\"; exit 7"
         };
@@ -744,6 +747,15 @@ mod tests {
             .unwrap();
         let snapshot = wait_for(&manager, &process.id, |snapshot| !snapshot.running).await;
         assert_eq!(snapshot.exit_code, Some(7));
+        #[cfg(windows)]
+        for stream in ["input", "output", "native"] {
+            let expected = format!("lizi-{stream}-cp=65001");
+            assert!(
+                snapshot.lines.iter().any(|line| line.contains(&expected)),
+                "expected {expected}, got {:?}",
+                snapshot.lines
+            );
+        }
         assert!(
             snapshot
                 .lines
