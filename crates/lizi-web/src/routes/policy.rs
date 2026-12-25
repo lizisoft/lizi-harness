@@ -218,6 +218,7 @@ pub(super) struct Selection {
     pub reason: &'static str,
     pub worker: Option<String>,
     pub reasoning_effort: ReasoningEffort,
+    pub recovery_effort: Option<ReasoningEffort>,
     pub effort_reason: &'static str,
     pub tuning: AutonomyConfig,
     pub tuning_reason: &'static str,
@@ -309,16 +310,23 @@ fn task_shape(
         || ["翻译", "润色", "translate ", "rewrite "]
             .iter()
             .any(|prefix| prompt.starts_with(prefix));
-    let kind = if simple_text
-        && !parallel
+    let short_standalone = !parallel
         && !has_images
         && request.attachments.is_empty()
         && request.continue_from.is_none()
         && chars <= 120
         && request.session_id.is_none()
-        && !contains_complex_intent
-    {
+        && !contains_complex_intent;
+    // A project being open does not by itself make a short explanatory question
+    // complex. Keep the regular tools and adaptive recovery available to the model.
+    let explanatory_question = prompt.ends_with(['?', '？'])
+        && ["什么是", "怎样理解", "如何理解", "what is ", "what does "]
+            .iter()
+            .any(|prefix| prompt.starts_with(prefix));
+    let kind = if simple_text && short_standalone {
         TaskKind::Simple
+    } else if explanatory_question && short_standalone {
+        TaskKind::Standard
     } else if project
         || parallel
         || has_images
@@ -462,6 +470,33 @@ fn select_effort(
     (selected.unwrap_or(ReasoningEffort::Off), why)
 }
 
+fn recovery_effort(
+    cfg: &HarnessConfig,
+    p: &ModelProfile,
+    caps: &ModelCapabilities,
+    request: &super::chat::ChatStreamReq,
+    choice: &Selection,
+) -> Option<ReasoningEffort> {
+    if choice.preference != ModelPreference::Auto
+        || choice.tuning.mode == AutonomyMode::Basic
+        || request.reasoning_effort.is_some()
+        || request
+            .model_override
+            .as_deref()
+            .is_some_and(|model| !model.trim().is_empty())
+        || caps.reasoning_fixed_on == Some(true)
+    {
+        return None;
+    }
+    // Recovery stays on the selected model and can spend at most one additional
+    // declared level. A compatible transport alone cannot establish a new level.
+    established_efforts(cfg, p, &choice.model, caps)?
+        .iter()
+        .copied()
+        .filter(|level| rank(*level) > rank(choice.reasoning_effort))
+        .min_by_key(|level| rank(*level))
+}
+
 fn select_tuning(
     cfg: &HarnessConfig,
     caps: &ModelCapabilities,
@@ -571,6 +606,7 @@ pub(super) fn choose(
         reason: "当前模型",
         worker: None,
         reasoning_effort: ReasoningEffort::Off,
+        recovery_effort: None,
         effort_reason: "",
         tuning: autonomy(cfg),
         tuning_reason: "",
@@ -649,6 +685,7 @@ pub(super) fn choose(
     (choice.reasoning_effort, choice.effort_reason) =
         select_effort(cfg, p, &choice.model, &caps, request, preference, &task);
     (choice.tuning, choice.tuning_reason) = select_tuning(cfg, &caps, &task);
+    choice.recovery_effort = recovery_effort(cfg, p, &caps, request, &choice);
     Ok(choice)
 }
 
@@ -758,6 +795,7 @@ mod tests {
         let complex = choose(&cfg, &p, &req, false, None, false).unwrap();
         assert_eq!(complex.task_kind, "complex");
         assert_eq!(complex.reasoning_effort, ReasoningEffort::High);
+        assert_eq!(complex.recovery_effort, Some(ReasoningEffort::Max));
         assert_eq!(complex.tuning.initial_steps, 16);
         assert_eq!(
             complex.tuning.max_parallel_workers,
@@ -818,6 +856,85 @@ mod tests {
                 .reasoning_effort,
             ReasoningEffort::Max
         );
+    }
+
+    #[test]
+    fn automatic_recovery_effort_uses_only_the_next_established_level() {
+        let mut cfg = HarnessConfig::default();
+        let mut p = cfg.profiles[1].clone();
+        p.model = "fixture".into();
+        cfg.model_policies
+            .entry(p.id.clone())
+            .or_default()
+            .discovered
+            .insert(
+                p.model.clone(),
+                json!({"reasoning_levels":["max","medium","xhigh","high"]}),
+            );
+        let mut req: super::super::chat::ChatStreamReq =
+            serde_json::from_value(json!({"prompt":"分析并验证恢复步骤。"})).unwrap();
+        let select = |cfg: &HarnessConfig, req: &super::super::chat::ChatStreamReq| {
+            choose(cfg, &p, req, true, None, false).unwrap()
+        };
+        let automatic = select(&cfg, &req);
+        assert_eq!(automatic.reasoning_effort, ReasoningEffort::High);
+        assert_eq!(automatic.recovery_effort, Some(ReasoningEffort::XHigh));
+        for preference in [
+            ModelPreference::Manual,
+            ModelPreference::Fast,
+            ModelPreference::Deep,
+        ] {
+            req.model_preference = Some(preference);
+            assert_eq!(select(&cfg, &req).recovery_effort, None);
+        }
+        req.model_preference = Some(ModelPreference::Auto);
+        req.reasoning_effort = Some(ReasoningEffort::Medium);
+        assert_eq!(select(&cfg, &req).recovery_effort, None);
+        req.reasoning_effort = None;
+        req.model_override = Some(p.model.clone());
+        assert_eq!(select(&cfg, &req).recovery_effort, None);
+        req.model_override = None;
+        cfg.autonomy = json!({"mode":"basic"});
+        assert_eq!(select(&cfg, &req).recovery_effort, None);
+        cfg.autonomy = Value::Null;
+        for metadata in [
+            json!({"reasoning_levels":["medium","high"]}),
+            json!({"reasoning_levels":["high","max"],"reasoning_fixed_on":true}),
+            json!({"context_window":64000}),
+            json!({"reasoning_levels":[]}),
+        ] {
+            cfg.model_policies
+                .get_mut(&p.id)
+                .unwrap()
+                .discovered
+                .insert(p.model.clone(), metadata);
+            assert_eq!(select(&cfg, &req).recovery_effort, None);
+        }
+    }
+
+    #[test]
+    fn opening_a_project_does_not_make_short_explanations_complex() {
+        let mut cfg = HarnessConfig::default();
+        let mut p = cfg.profiles[1].clone();
+        p.model = "fixture".into();
+        cfg.model_policies
+            .entry(p.id.clone())
+            .or_default()
+            .discovered
+            .insert(
+                p.model.clone(),
+                json!({"reasoning_levels":["off","medium","high"]}),
+            );
+        let mut req: super::super::chat::ChatStreamReq =
+            serde_json::from_value(json!({"prompt":"什么是依赖注入？"})).unwrap();
+        let direct = choose(&cfg, &p, &req, true, None, false).unwrap();
+        assert_eq!(direct.task_kind, "standard");
+        assert_eq!(direct.reasoning_effort, ReasoningEffort::Medium);
+        assert_eq!(direct.recovery_effort, Some(ReasoningEffort::High));
+        req.prompt = "排查依赖注入失败的原因。".into();
+        let fix = choose(&cfg, &p, &req, true, None, false).unwrap();
+        assert_eq!(fix.task_kind, "complex");
+        assert_eq!(fix.reasoning_effort, ReasoningEffort::High);
     }
 
     #[test]

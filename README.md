@@ -1,13 +1,32 @@
-<h1 align="center">🌰 栗子 Harness 2.1</h1>
+<h1 align="center">🌰 栗子 Harness 2.2</h1>
 
 <p align="center">本机项目开发、文档处理和模型对照评测</p>
 <p align="center">简体中文 · <a href="README.en.md">English</a> · <a href="https://github.com/lizisoft/lizi-harness/releases">已发布版本</a> · <a href="LICENSE">MIT 许可</a></p>
 
 **直接说你要的结果，栗子按任务决定怎么做。** 可以提问、拖入文档、修改本地项目。模型按需调用工具、查找已授权资料、调整计划或并行分工。你随时可以查看依据、拒绝改动或恢复文件。
 
-本分支源码版本为 **2.1.0**。下载前请核对 [Releases](https://github.com/lizisoft/lizi-harness/releases) 中的版本号和系统。若尚无相应版本的安装包，请按下方源码构建说明运行。Windows 便携版解压后双击 `dist\lizi-studio.exe`，不用为桌面程序安装 Rust、Python 或 Node.js。
+本分支源码版本为 **2.2.0**。下载前请核对 [Releases](https://github.com/lizisoft/lizi-harness/releases) 中的版本号和系统。若尚无相应版本的安装包，请按下方源码构建说明运行。Windows 便携版解压后双击 `dist\lizi-studio.exe`，不用为桌面程序安装 Rust、Python 或 Node.js。
 
-## 2.1 从哪里开始
+## 2.2 直接交代任务
+
+打开工作空间后，直接描述你要的结果和不能改动的部分。可以这样说。
+
+> 按批准的费率修改结算逻辑，同步前端展示和结算样例，保留现有税率。先检查实际文件，改完核对三处结果，告诉我哪些已经验证。
+
+栗子会按需要制定或修改计划。若实际写入记录和多步计划有缺口，工作台会折叠提前给出的回答，显示还缺哪些工作，并在现有权限和预算内继续处理。没有新进展时会明确列出遗留项。每轮最多两次这类复核，可能增加模型用量。简单对话不会因此增加请求。
+
+- **失败后换方法**　定位重复、文件已被修改或命令失败时，模型会收到具体诊断。写入和合并仍遵守原来的审批规则。
+- **中断后继续**　点「从断点继续」时核对已执行操作和最近写入的文件。无法确认结果的写入只做只读核对。模型不会自动接管被拒绝的操作。
+- **适应不同模型**　工作台的自动模式可在同一模型已知支持的范围内，为下一次纠偏请求提高一档推理强度。手动指定的强度保持不变。
+- **复用经验**　优先参考相关且经过你审核、在多个独立会话中有验收记录的技能。改进建议需要审核后才能启用。
+
+![栗子 2.2 在报价演示中发现尚未修改的文件，继续处理](docs/screenshots/review-22.png)
+
+图中是使用临时文件和模拟模型的工作台实拍。模型提前回答“已经修改”，栗子发现尚无写入记录，将这条回答折叠并继续核对。只有通过原有写入审批后才会更改文件。
+
+沿用原有六个设置入口。交付复核依赖模型记录的计划、文件和工具结果，无法保证识别自然语言里每一项遗漏。实际功能要看测试或运行结果。[查看运行规则](docs/autonomy.md) · [复现复杂任务评测](docs/evals.md)
+
+## 从哪里开始
 
 - **第一次使用**　选服务商并填入密钥，点「测试并开始」。栗子会读取可用模型。也可先离线体验界面。
 - **处理文档**　把两份 Excel 拖进输入框，先预览，再输入「按门店汇总金额，列出两张表中金额不一致的订单」。点击发送后，提取的资料会随本轮内容交给模型。需要保存新文件时先打开项目文件夹。
@@ -130,7 +149,8 @@ flowchart TD
 
 - **安装版（推荐）**：下载 `Lizi-Studio-v<版本>-windows-x64-setup.exe`，双击安装，默认创建开始菜单与桌面快捷方式「栗子工作台」。
 - **便携版**：下载 `Lizi-Studio-v<版本>-windows-x64.zip`，解压后双击 `dist\lizi-studio.exe` 或 `start-lizi.bat`。
-- 关闭网页后，可从右下角系统托盘图标重新打开、复制地址或退出服务。
+- 启动后会直接打开独立桌面窗口（基于系统 WebView2；若缺少运行时会自动回退至默认浏览器，也可使用 `--browser` 强制在浏览器打开）。
+- 关闭窗口会隐藏到右下角系统托盘图标；点击托盘图标可重新唤起窗口，右键菜单可选择「在浏览器中打开」「复制地址」或「退出服务」。
 
 ### macOS（Apple Silicon + Intel 通用，macOS 11+）
 
@@ -142,7 +162,7 @@ xattr -dr com.apple.quarantine "/Applications/Lizi Studio.app"
 open "/Applications/Lizi Studio.app"
 ```
 
-- 启动后，屏幕顶部菜单栏右侧会出现「栗子」图标，点击可重新打开工作台、复制地址或退出服务。
+- 启动后会直接打开独立桌面窗口（基于系统 WKWebView），屏幕顶部菜单栏右侧也会出现「栗子」图标；关闭窗口会隐藏到菜单栏后台，点击菜单栏图标可重新唤起、在浏览器中打开、复制地址或退出服务。
 
 ## 数据保存位置
 
@@ -195,7 +215,7 @@ open "/Applications/Lizi Studio.app"
 - **Windows 便携版**：`.\dist\lizi.exe ui`（安装版路径下为 `lizi.exe ui`）
 - **macOS**：`"/Applications/Lizi Studio.app/Contents/MacOS/lizi" ui`
 
-默认端口为 7860，同一工作区重复启动会复用已有服务，端口冲突时自动换用空闲端口。
+默认端口为 7860，同一工作区重复启动会复用已有服务，端口冲突时自动换用空闲端口。升级时如果后台仍是其他版本，新启动器会提示你先从托盘或菜单栏退出旧服务。只关闭窗口会让原服务继续在后台运行。
 
 | 命令 | 用途 |
 | --- | --- |
@@ -217,7 +237,8 @@ open "/Applications/Lizi Studio.app"
 - **Windows 本地构建与打包**（需要稳定版 Rust、匹配的 C 编译工具链和 Node.js，生成安装程序另需 Inno Setup 6）
   ```powershell
   .\scripts\build-release.ps1
-  .\scripts\package-windows.ps1 -SkipBuild
+  python .\scripts\package-vsix.py
+  .\scripts\package-windows.ps1 -SkipBuild -VsixPath .\dist\release\lizi-engineering-2.2.0.vsix
   ```
 - **macOS 本地构建与打包**（需要 Rust、Xcode Command Line Tools、Node.js）：
   ```bash
@@ -227,4 +248,4 @@ open "/Applications/Lizi Studio.app"
   rustup target add aarch64-apple-darwin x86_64-apple-darwin
   bash scripts/package-macos.sh --universal
   ```
-- **GitHub Actions 自动发布**：推送 `v*` 标签（如 `git tag v2.1.0 && git push origin v2.1.0`），或在 GitHub 的 Actions 页面手动触发 `Release` 工作流，即会自动构建 Windows（`.exe` 安装版 + `.zip` 便携版）与 macOS（通用 `.dmg`）并发布到 GitHub Releases。
+- **GitHub Actions 自动发布**：推送 `v*` 标签（如 `git tag v2.2.0 && git push origin v2.2.0`），或在 GitHub 的 Actions 页面手动触发 `Release` 工作流，即会自动构建 Windows（`.exe` 安装版 + `.zip` 便携版）与 macOS（通用 `.dmg`）并发布到 GitHub Releases。

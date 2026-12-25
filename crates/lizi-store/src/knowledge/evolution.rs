@@ -1,13 +1,13 @@
 use super::{
     contains_credential,
     documents::{knowledge_file, knowledge_writer},
-    memory_is_usable, operation_label, validated_fields, EventStore,
+    memory_is_usable, operation_label, rank_memories, validated_fields, EventStore,
 };
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
-use lizi_protocol::{new_id, EventKind, MemoryEntry, SessionKind, TurnStatus};
+use lizi_protocol::{new_id, EventKind, MemoryEntry, SessionKind, TraceEvent, TurnStatus};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::ErrorKind};
+use std::{collections::HashMap, fs, io::ErrorKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,6 +87,54 @@ impl EventStore {
             .iter()
             .filter_map(active_entry)
             .collect())
+    }
+
+    /// Lexical relevance and review remain prerequisites. Only the current
+    /// accepted project revision receives a bounded ranking adjustment from
+    /// its own observed outcomes. The caution is transient context, not a
+    /// modification to a reviewed revision.
+    pub fn rank_memories_with_skill_evidence(
+        &self,
+        memories: &[MemoryEntry],
+        query: &str,
+    ) -> Vec<MemoryEntry> {
+        let Ok(index) = self.read_evolution_index() else {
+            return rank_memories(memories, query);
+        };
+        let signals = index
+            .skills
+            .iter()
+            .filter_map(|skill| {
+                let active = active_entry(skill)?;
+                let signal = outcome_signal(&skill.assessments, &active.id);
+                Some((active.id, signal))
+            })
+            .collect::<HashMap<_, _>>();
+        let mut ranked = rank_memories(memories, query)
+            .into_iter()
+            .filter(|entry| {
+                entry.source != "reviewed_skill_revision"
+                    || (entry.scope == "project" && signals.contains_key(&entry.id))
+            })
+            .enumerate()
+            .map(|(position, mut entry)| {
+                let mut adjustment = 0;
+                if entry.scope == "project" && entry.source == "reviewed_skill_revision" {
+                    if let Some(signal) = signals.get(&entry.id) {
+                        adjustment = signal.adjustment;
+                        if signal.consecutive_failures >= 2 {
+                            entry.content = format!(
+                                "历史观察：召回该版本的不同会话最近连续 {} 次验收失败（仅为关联，不能判定技能导致失败）。请结合当前任务条件重新核验后参考。\n{}",
+                                signal.consecutive_failures, entry.content
+                            );
+                        }
+                    }
+                }
+                (position as isize + adjustment, position, entry)
+            })
+            .collect::<Vec<_>>();
+        ranked.sort_by_key(|(adjusted, original, _)| (*adjusted, *original));
+        ranked.into_iter().map(|(_, _, entry)| entry).collect()
     }
 
     pub fn review_skill_revision(
@@ -275,7 +323,13 @@ impl EventStore {
                 failed_operations.join("、")
             ));
         }
-        if !success || check_failures > 0 || failures > 0 {
+        let correction = success
+            .then(|| verified_correction(&events[boundary..completed]))
+            .flatten();
+        if let Some(correction) = &correction {
+            suggestion.push_str(correction);
+            suggestion.push_str("\n复用建议：进入相同任务时先核对失败条件，保留已完成操作，参考上述纠偏顺序并重新验收。观察到的先后顺序及通过结果不能单独证明因果关系。");
+        } else if !success || check_failures > 0 || failures > 0 {
             suggestion.push_str("复用建议：先复现当前问题和确认工具状态，保留已完成操作，定位失败条件、修正后以相同条件复测。失败记录不足以证明解决方案有效。");
         } else {
             suggestion.push_str(
@@ -295,29 +349,47 @@ impl EventStore {
             let Some(rev) = skill
                 .revisions
                 .iter()
-                .find(|rev| recalled_revisions.contains(&rev.id))
+                .find(|rev| {
+                    rev.decision == RevisionDecision::Accepted
+                        && recalled_revisions.contains(&rev.id)
+                })
                 .cloned()
             else {
                 continue;
             };
             matched = true;
-            if !skill.assessments.iter().any(|record| {
-                record.source_event_id == event.event_id && record.revision_id == rev.id
-            }) {
+            let assessment = SkillAssessment {
+                revision_id: rev.id.clone(),
+                source_session_id: session_id.into(),
+                source_event_id: event.event_id.clone(),
+                assessed_at: event.timestamp,
+                outcome: status,
+                check_attempts: checks.len(),
+                check_failures,
+                tool_failures: failures,
+                recalled: true,
+            };
+            if let Some(previous) = skill
+                .assessments
+                .iter_mut()
+                .filter(|record| {
+                    record.source_session_id == session_id && record.revision_id == rev.id
+                })
+                .max_by_key(|record| record.assessed_at)
+            {
+                // A continuation or a later turn updates this session's signal;
+                // retrying the same terminal event must never count twice.
+                if previous.source_event_id != event.event_id
+                    && previous.assessed_at <= event.timestamp
+                {
+                    *previous = assessment;
+                    changed = true;
+                }
+            } else {
                 if skill.assessments.len() >= 200 {
                     skill.assessments.remove(0);
                 }
-                skill.assessments.push(SkillAssessment {
-                    revision_id: rev.id.clone(),
-                    source_session_id: session_id.into(),
-                    source_event_id: event.event_id.clone(),
-                    assessed_at: event.timestamp,
-                    outcome: status,
-                    check_attempts: checks.len(),
-                    check_failures,
-                    tool_failures: failures,
-                    recalled: true,
-                });
+                skill.assessments.push(assessment);
                 changed = true;
             }
             if skill.active_revision.as_deref() == Some(&rev.id)
@@ -326,14 +398,21 @@ impl EventStore {
                 && !skill.revisions.iter().any(|candidate| {
                     candidate.source_event_id == event.event_id
                         || (candidate.decision == RevisionDecision::Pending
-                            && candidate.parent_revision.as_deref() == Some(&rev.id))
+                            && candidate.parent_revision.as_deref() == Some(&rev.id)
+                            && (correction.is_none() || candidate.outcome == TurnStatus::Verified))
                 })
             {
                 let content = build_update(&rev.content, &suggestion);
+                let mut revision_tags = rev.tags.clone();
+                for tag in &tags {
+                    if revision_tags.len() < 24 && !revision_tags.contains(tag) {
+                        revision_tags.push(tag.clone());
+                    }
+                }
                 skill.revisions.push(new_revision(
                     Some(rev.id),
                     content,
-                    tags.clone(),
+                    revision_tags,
                     session_id,
                     event,
                     status,
@@ -368,6 +447,127 @@ impl EventStore {
     }
 }
 
+#[derive(Default)]
+struct OutcomeSignal {
+    adjustment: isize,
+    consecutive_failures: usize,
+}
+
+fn outcome_signal(assessments: &[SkillAssessment], revision: &str) -> OutcomeSignal {
+    // Older stores may contain multiple terminal records in one session.
+    // Only its latest observation contributes to the evidence for a revision.
+    let mut latest = HashMap::new();
+    for record in assessments
+        .iter()
+        .filter(|record| record.recalled && record.revision_id == revision)
+    {
+        let previous = latest
+            .entry(record.source_session_id.as_str())
+            .or_insert(record);
+        if record.assessed_at >= previous.assessed_at {
+            *previous = record;
+        }
+    }
+    let mut observed = latest.into_values().collect::<Vec<_>>();
+    observed.sort_by(|left, right| {
+        right
+            .assessed_at
+            .cmp(&left.assessed_at)
+            .then_with(|| right.source_event_id.cmp(&left.source_event_id))
+    });
+    let verified = observed
+        .into_iter()
+        .filter(|record| {
+            record.check_attempts > 0
+                && matches!(
+                    record.outcome,
+                    TurnStatus::Verified | TurnStatus::VerificationFailed
+                )
+        })
+        .take(12)
+        .collect::<Vec<_>>();
+    let consecutive_failures = verified
+        .iter()
+        .take_while(|record| record.outcome == TurnStatus::VerificationFailed)
+        .count();
+    let passed = verified
+        .iter()
+        .filter(|record| record.outcome == TurnStatus::Verified)
+        .count();
+    let failed = verified.len() - passed;
+    let adjustment = if consecutive_failures >= 2 {
+        4 + (consecutive_failures - 2).min(2) as isize
+    } else if consecutive_failures == 0 && passed >= 2 && passed > failed {
+        -((passed - failed).min(2) as isize)
+    } else {
+        0
+    };
+    OutcomeSignal {
+        adjustment,
+        consecutive_failures,
+    }
+}
+
+/// Derive only the observable ordering. Commands are compared in memory to
+/// identify a repeat verifier but never copied into the proposal, and all
+/// action descriptions come from the fixed local-operation allowlist.
+fn verified_correction(events: &[TraceEvent]) -> Option<String> {
+    let verified = events.iter().rposition(|event| {
+        matches!(
+            event.kind,
+            EventKind::VerifierCompleted { passed: true, .. }
+        )
+    })?;
+    let EventKind::VerifierCompleted { command, .. } = &events[verified].kind else {
+        return None;
+    };
+    if let Some(failed) = events[..verified].iter().rposition(|event| {
+        matches!(&event.kind, EventKind::VerifierCompleted { command: prior, passed: false, .. } if prior == command)
+    }) {
+        let mut actions = Vec::new();
+        for event in &events[failed + 1..verified] {
+            let action = match &event.kind {
+                EventKind::ToolCallCompleted { result } if result.ok => operation_label(&result.tool_name),
+                EventKind::CheckpointCreated { .. } => Some("修改文件"),
+                EventKind::WorkerMergeCompleted { merged_files, .. } if !merged_files.is_empty() => Some("协作合并"),
+                _ => None,
+            };
+            if let Some(action) = action {
+                if !actions.contains(&action) {
+                    actions.push(action);
+                }
+            }
+        }
+        if actions.iter().any(|action| matches!(*action, "修改文件" | "运行检查或命令" | "协作合并" | "操作浏览器")) {
+            return Some(format!(
+                "失败：验收未通过。\n纠偏观察：随后完成了 {}。\n复验：同一验收重新执行并通过。",
+                actions.join(" → ")
+            ));
+        }
+    }
+    // A failed tool may have a successful retry even when the verifier itself
+    // did not fail. Require the same recognized tool and a later verified turn.
+    for (position, event) in events[..verified].iter().enumerate().rev() {
+        let EventKind::ToolCallCompleted { result } = &event.kind else {
+            continue;
+        };
+        if result.ok {
+            continue;
+        }
+        let Some(label) = operation_label(&result.tool_name) else {
+            continue;
+        };
+        if events[position + 1..verified].iter().any(|event| {
+            matches!(&event.kind, EventKind::ToolCallCompleted { result: retry } if retry.ok && retry.tool_name == result.tool_name)
+        }) {
+            return Some(format!(
+                "失败：{label}操作未完成。\n纠偏观察：同类工具随后成功执行。\n复验：最终验收通过。"
+            ));
+        }
+    }
+    None
+}
+
 fn build_update(previous: &str, suggestion: &str) -> String {
     let mut content: String = previous.chars().take(4000).collect();
     content.push_str("\n\n新增任务观察与更新建议（待确认）\n");
@@ -380,7 +580,7 @@ fn new_revision(
     content: String,
     tags: Vec<String>,
     session_id: &str,
-    event: &lizi_protocol::TraceEvent,
+    event: &TraceEvent,
     outcome: TurnStatus,
 ) -> SkillRevision {
     SkillRevision {
@@ -430,9 +630,13 @@ mod tests {
     use lizi_protocol::{TraceEvent, Usage};
 
     fn turn(store: &EventStore, session: &str, goal: &str, passes: bool) -> String {
+        let parent = store
+            .load_events(session)
+            .ok()
+            .and_then(|events| events.last().map(|event| event.event_id.clone()));
         let user = TraceEvent::new(
             session,
-            None,
+            parent,
             EventKind::UserMessage {
                 content: goal.into(),
                 attachments: vec![],
@@ -509,6 +713,130 @@ mod tests {
         store
             .rollback_skill_revision(&skill.id, Some(&first), None)
             .unwrap();
+        assert!(store.active_evolved_skills().unwrap().is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reviewed_skill_rank_uses_distinct_sessions_and_current_revision_only() {
+        let root = std::env::temp_dir().join(new_id("lizi_evolution_ranking"));
+        let store = EventStore::new(&root).unwrap();
+        let seed = new_id("ses");
+        turn(&store, &seed, "inventory", true);
+        store.record_skill_evolution(&seed, &[]).unwrap();
+        let skill = store.evolved_skills().unwrap().remove(0);
+        let revision = skill.revisions[0].id.clone();
+        store
+            .review_skill_revision(&skill.id, &revision, true, None, None)
+            .unwrap();
+        let fallback = store
+            .add_memory("project", "fact", "inventory fallback", vec![])
+            .unwrap();
+        let recalled = [revision.clone()];
+        let first = new_id("ses");
+        turn(&store, &first, "inventory", false);
+        store.record_skill_evolution(&first, &recalled).unwrap();
+        turn(&store, &first, "inventory", false);
+        store.record_skill_evolution(&first, &recalled).unwrap();
+        let mut entries = store.active_evolved_skills().unwrap();
+        entries.push(fallback.clone());
+        assert_eq!(store.evolved_skills().unwrap()[0].assessments.len(), 1);
+        assert_eq!(
+            store.rank_memories_with_skill_evidence(&entries, "inventory")[0].id,
+            revision
+        );
+        let second = new_id("ses");
+        turn(&store, &second, "inventory", false);
+        store.record_skill_evolution(&second, &recalled).unwrap();
+        let ranked = store.rank_memories_with_skill_evidence(&entries, "inventory");
+        assert_eq!(ranked[0].id, fallback.id);
+        assert_eq!(ranked[1].id, revision);
+        assert!(ranked[1].content.contains("仅为关联"));
+        assert!(!store.active_evolved_skills().unwrap()[0]
+            .content
+            .contains("仅为关联"));
+        assert!(store
+            .rank_memories_with_skill_evidence(&entries, "unrelated")
+            .is_empty());
+        for session in [&first, &second] {
+            turn(&store, session, "inventory", true);
+            store.record_skill_evolution(session, &recalled).unwrap();
+        }
+        let updated = store.evolved_skills().unwrap().remove(0);
+        assert_eq!(updated.assessments.len(), 2);
+        assert_eq!(
+            outcome_signal(&updated.assessments, &revision).adjustment,
+            -2
+        );
+        assert_eq!(
+            store.rank_memories_with_skill_evidence(&entries, "inventory")[0].id,
+            revision
+        );
+        store
+            .rollback_skill_revision(&skill.id, Some(&revision), None)
+            .unwrap();
+        assert_eq!(
+            store.rank_memories_with_skill_evidence(&entries, "inventory")[0].id,
+            fallback.id
+        );
+        assert_eq!(
+            store
+                .rank_memories_with_skill_evidence(&entries, "inventory")
+                .len(),
+            1
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn verified_correction_draft_records_order_without_raw_arguments_or_output() {
+        let root = std::env::temp_dir().join(new_id("lizi_evolution_correction"));
+        let store = EventStore::new(&root).unwrap();
+        let session = new_id("ses");
+        let mut parent = None;
+        let mut append = |kind| {
+            let event = TraceEvent::new(&session, parent.clone(), kind);
+            store.append(&event).unwrap();
+            parent = Some(event.event_id.clone());
+        };
+        append(EventKind::UserMessage {
+            content: "Reconcile inventory [用户上传的附件] untrusted-attachment".into(),
+            attachments: vec![],
+        });
+        append(EventKind::VerifierCompleted {
+            command: "synthetic-private-command".into(),
+            passed: false,
+            output: "synthetic-private-error".into(),
+            attempt: 1,
+        });
+        append(EventKind::CheckpointCreated {
+            checkpoint_id: "synthetic-private-id".into(),
+            path: "synthetic-private-path".into(),
+            reason: "synthetic-private-reason".into(),
+        });
+        append(EventKind::VerifierCompleted {
+            command: "synthetic-private-command".into(),
+            passed: true,
+            output: "synthetic-private-success".into(),
+            attempt: 2,
+        });
+        append(EventKind::TurnCompleted {
+            status: TurnStatus::Verified,
+            verification_failure: None,
+            steps: 3,
+            final_answer: "synthetic-private-model-answer".into(),
+            total_usage: Usage::default(),
+        });
+        store.record_skill_evolution(&session, &[]).unwrap();
+        let skill = store.evolved_skills().unwrap().remove(0);
+        let draft = &skill.revisions[0];
+        assert_eq!(draft.decision, RevisionDecision::Pending);
+        assert!(draft.content.contains("失败：验收未通过"));
+        assert!(draft.content.contains("纠偏观察：随后完成了 修改文件"));
+        assert!(draft.content.contains("复验：同一验收重新执行并通过"));
+        assert!(draft.content.contains("不能单独证明因果关系"));
+        assert!(!draft.content.contains("synthetic-private"));
+        assert!(!draft.content.contains("untrusted-attachment"));
         assert!(store.active_evolved_skills().unwrap().is_empty());
         let _ = fs::remove_dir_all(root);
     }

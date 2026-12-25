@@ -1,12 +1,22 @@
-<h1 align="center">🌰 Lizi Harness 2.1</h1>
+<h1 align="center">🌰 Lizi Harness 2.2</h1>
 
 <p align="center"><strong>Ask a question, edit a file, and review the change in one window.</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 <p align="center"><a href="https://github.com/lizisoft/lizi-harness/releases">Published versions</a> · <a href="LICENSE">MIT license</a></p>
 
-This branch contains **2.1.0**. Check the version on the Releases page before downloading. If the matching binary is unavailable, follow the build instructions below. Earlier screenshots show the 1.1 offline example.
+This branch contains **2.2.0**. Check the version on the Releases page before downloading. If the matching binary is unavailable, follow the build instructions below. Earlier screenshots show the 1.1 offline example.
 
-## Start with 2.1
+## What's new in 2.2
+
+Describe the outcome, the files involved and what should stay unchanged. Adaptive project turns can reconcile a provisional answer with the working plan and recorded changes. A remaining gap may prompt a correction within the existing budget and permissions. A second review requires a new write and fewer open items. The workspace flags unresolved items and keeps earlier replies available as drafts. Simple questions incur no extra review request.
+
+On resumption, Lizi checks recent recorded writes and distinguishes interrupted operations, denials and confirmed receipts. A compacted turn retains references to earlier tools. Reviewed skills can be ranked using verification history across independent sessions. The six settings categories are unchanged. See [the execution rules](docs/autonomy.md) and [paired tasks](docs/evals.md).
+
+![Studio 2.2 detects a missing file edit and resumes work in a local test project](docs/screenshots/review-22.png)
+
+Before upgrading, quit the previous service from the system tray or menu bar. Closing the window leaves the service running.
+
+## Getting started
 
 Describe your task or drop DOCX, XLSX, PPTX or text-based PDF files into the composer. Extraction runs locally. Review the extracted content before sending it to your chosen provider. Open a project folder to create or edit files.
 
@@ -23,7 +33,7 @@ Adaptive runs check recorded file changes locally where possible. Format and int
 - **Office documents** (办公文档) supports local DOCX, XLSX and PPTX creation, review, copy editing and aggregation. Text extraction from PDFs is limited. Office writes require separate confirmation. Spreadsheet formulas are stored without evaluation.
 - **Knowledge** (知识库) supports explicit per-document access, source citations, local search, optional local embeddings and reviewed skill revisions. **Extensions** (插件与角色) accepts versioned manifests and project role presets. Existing MCP controls remain available.
 - **Remote tasks** (远程任务) uses an optional self-hosted relay for approved, read-only jobs and messages. Free-form instructions require local review. Remote access starts disabled. **Paired evaluations** (对照评测) displays imported Basic and Adaptive results. Local scripted cases test harness behavior. They cannot establish the quality of a live model.
-- The portable ZIP includes the core desktop app. The optional evaluation and relay scripts use Python 3.10 or later. See [the 2.1 guide](README.md) for detailed module references.
+- The portable ZIP includes the core desktop app. The optional evaluation and relay scripts use Python 3.10 or later. See [the 2.2 guide](README.md) for detailed module references.
 
 ![Lizi Studio showing an approved edit and the file snapshot menu in the top right](docs/screenshots/review.png)
 
@@ -45,13 +55,13 @@ In the screenshot, we asked Lizi to change an order’s status while keeping the
 
 The current interface is in Chinese. The labels below match the buttons you’ll see.
 
-1. **[Download the ZIP](https://github.com/lizisoft/lizi-harness/releases)** and extract the entire archive to a folder you can write to. Open `dist` and double-click **`lizi-studio.exe`**. Lizi opens in your browser.
+1. **[Download the ZIP](https://github.com/lizisoft/lizi-harness/releases)** and extract the entire archive to a folder you can write to. Open `dist` and double-click **`lizi-studio.exe`**. Lizi opens in a native desktop window (using WebView2 on Windows and WKWebView on macOS). Pass `--browser` to open in your default browser instead.
 2. **Pick a way to start.** Choose 先离线体验一下 (Try offline) for a guided example. For your own questions, pick a provider, paste the API key you got from that provider, and click 测试并开始 (Test and start). For Ollama, start the local service with a model installed first.
 3. **Ask a question.** For example, paste meeting notes and ask “Group the tasks by owner. Mark missing deadlines as unconfirmed.” You can chat without opening a project.
 
 ![First launch with a provider selector, an empty API key field, and the offline option](docs/screenshots/welcome.png)
 
-> Closing the browser tab leaves Lizi running. Right-click its icon in the Windows system tray to reopen the workspace or quit.
+> Closing the desktop window hides Lizi to the Windows system tray or macOS menu bar while keeping the background service running. Click the tray icon to reopen the window, or right-click to open in a browser or quit.
 
 ## Try a real edit without an API key
 

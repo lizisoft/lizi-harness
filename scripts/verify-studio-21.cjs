@@ -84,7 +84,7 @@ async function run() {
     }catch{}
     await delay(100);
   }
-  assert.equal((await(await fetch(url+'/api/health')).json()).version,'2.1.0');
+  assert.equal((await(await fetch(url+'/api/health')).json()).version,'2.2.0');
   browser=await chromium.launch({headless:true,executablePath:process.env.LIZI_TEST_BROWSER||undefined});
   page=await browser.newPage({viewport:{width:1280,height:825}});
   page.setDefaultTimeout(12000);

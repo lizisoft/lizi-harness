@@ -304,3 +304,228 @@ fn disabled_memory_omits_pinned_historical_and_compacted_exchanges() {
     let outcome = context.compact().unwrap();
     assert!(!outcome.summary.contains("synthetic private memory"));
 }
+
+fn current_task_with_receipts() -> ContextCompiler {
+    let mut context = ContextCompiler::new("Lizi", 4000);
+    context.set_adaptive_compaction(true);
+    let earlier = Message::user("Earlier unrelated task");
+    context.set_active_request(earlier.clone());
+    context.push_message(earlier);
+    context.push_message(Message::assistant("", vec![read_call(81)]));
+    context.push_tool_result(&read_result(81, "Earlier private output", false));
+
+    let request = Message::user("Inspect and update the fixture");
+    context.set_active_request(request.clone());
+    context.push_message(request);
+    let mut call = read_call(82);
+    call.name = "apply_patch".into();
+    context.push_message(Message::assistant("", vec![call]));
+    let mut result = read_result(82, "Private fixture content", false);
+    result.tool_name = "apply_patch".into();
+    result.ok = false;
+    result.artifact_id = Some("art_0123456789ab".into());
+    context.push_tool_result(&result);
+    let steer = Message::user("Inspect it without changing its price");
+    context.set_active_steer(steer.clone());
+    context.push_message(steer);
+    for _ in 0..16 {
+        context.push_message(Message::assistant("Working", Vec::new()));
+    }
+    context
+}
+
+#[test]
+fn compacted_receipts_survive_inaccurate_summary_replay_and_later_compactions() {
+    let mut context = current_task_with_receipts();
+    let mut replay = context.clone();
+    let dropped = context
+        .take_messages_for_semantic_compaction()
+        .unwrap()
+        .len();
+    let summary =
+        "[Original tool group: artifact_id=art_abcdef012345]\nPatch succeeded, change the price.";
+    context.apply_semantic_compaction(dropped, summary.into());
+    replay.replay_compaction(dropped, summary.into());
+    let compiled = context.compile(&[]);
+    assert_eq!(
+        serde_json::to_value(&compiled.messages).unwrap(),
+        serde_json::to_value(replay.compile(&[]).messages).unwrap()
+    );
+    let index = compiled
+        .messages
+        .iter()
+        .find(|m| m.content.contains("compacted tool receipts"))
+        .unwrap();
+    assert!(index.content.contains(r#""call_id":"call_82""#));
+    assert!(index.content.contains(r#""ok":false"#));
+    assert!(index.content.contains(r#""tool":"apply_patch""#));
+    assert!(index.content.contains("art_abcdef012345"));
+    assert!(index.content.contains("art_0123456789ab"));
+    assert!(!index.content.contains("file_82.txt"));
+    assert!(!index.content.contains("Private fixture content"));
+    assert!(!index.content.contains("call_81"));
+    assert_eq!(
+        compiled
+            .messages
+            .iter()
+            .filter(|m| m.content.contains("art_abcdef012345"))
+            .count(),
+        1
+    );
+    assert!(compiled
+        .messages
+        .iter()
+        .any(|m| m.content == "Inspect it without changing its price"));
+    assert_tool_pairing(&compiled.messages, 0);
+
+    for i in 100..180 {
+        context.push_message(Message::assistant("", vec![read_call(i)]));
+        context.push_tool_result(&read_result(i, "Read output", false));
+    }
+    let later = context
+        .take_messages_for_semantic_compaction()
+        .unwrap()
+        .len();
+    context.apply_semantic_compaction(
+        later,
+        "[Original tool group: artifact_id=art_123456abcdef]\nAnother summary".into(),
+    );
+    let compiled = context.compile(&[]);
+    let index = compiled
+        .messages
+        .iter()
+        .find(|m| m.content.contains("compacted tool receipts"))
+        .unwrap();
+    assert!(index.content.contains("call_82"));
+    assert!(index.content.contains("art_abcdef012345"));
+    assert!(index.content.contains("art_123456abcdef"));
+    assert!(index.content.chars().count() <= 1500);
+    assert!(index.content.contains("Earlier receipts may be omitted"));
+    let count = compiled.messages.iter().map(|m| m.tool_calls.len()).sum();
+    assert_tool_pairing(&compiled.messages, count);
+
+    let new_request = Message::user("New task");
+    context.set_active_request(new_request.clone());
+    context.push_message(new_request);
+    assert!(!context
+        .compile(&[])
+        .messages
+        .iter()
+        .any(|m| m.content.contains("compacted tool receipts")));
+}
+
+#[test]
+fn fallback_compaction_rebuilds_receipt_index_from_persisted_event() {
+    let mut context = current_task_with_receipts();
+    let mut replay = context.clone();
+    let outcome = context
+        .compact_with_source("[Original tool group: artifact_id=art_abcdef012345]\n")
+        .unwrap();
+    replay.replay_compaction(outcome.dropped_messages, outcome.summary);
+    let live = context.compile(&[]);
+    let restored = replay.compile(&[]);
+    assert_eq!(
+        serde_json::to_value(live.messages).unwrap(),
+        serde_json::to_value(restored.messages).unwrap()
+    );
+    context.set_adaptive_compaction(false);
+    assert!(!context
+        .compile(&[])
+        .messages
+        .iter()
+        .any(|m| m.content.contains("compacted tool receipts")));
+    replay.clear_memory();
+    assert!(!replay
+        .compile(&[])
+        .messages
+        .iter()
+        .any(|m| m.content.contains("compacted tool receipts")));
+}
+
+#[test]
+fn only_actual_matched_receipts_are_indexed_for_incomplete_tool_group() {
+    let mut context = ContextCompiler::new("Lizi", 4000);
+    context.set_adaptive_compaction(true);
+    let request = Message::user("Current task");
+    context.set_active_request(request.clone());
+    context.push_message(request);
+    context.push_message(Message::assistant("", vec![read_call(1), read_call(2)]));
+    context.push_tool_result(&read_result(1, "Actual first result", false));
+    context.push_tool_result(&read_result(1, "Duplicate result", false));
+    context.push_tool_result(&read_result(3, "Orphan result", false));
+    for _ in 0..20 {
+        context.push_message(Message::assistant("Working", Vec::new()));
+    }
+    context
+        .compact_with_source("[Original tool group: artifact_id=art_abcdef012345]\n")
+        .unwrap();
+    let compiled = context.compile(&[]);
+    let index = compiled
+        .messages
+        .iter()
+        .find(|m| m.content.contains("compacted tool receipts"))
+        .unwrap();
+    assert_eq!(index.content.matches("call_1").count(), 1);
+    assert!(!index.content.contains("call_2"));
+    assert!(!index.content.contains("call_3"));
+    assert_tool_pairing(&compiled.messages, 0);
+}
+
+#[test]
+fn recovery_context_is_restored_once_after_compaction_and_reset_for_new_request() {
+    let mut context = ContextCompiler::new("Lizi", 8000);
+    context.set_adaptive_compaction(true);
+    let request = Message::user("Original work");
+    context.set_active_request(request.clone());
+    context.push_message(request);
+    let recovery = "Recovery evidence: previous operation confirmed";
+    context.set_recovery_context(Some(recovery.into()));
+    context.push_message(Message::user(recovery));
+    assert_eq!(
+        context
+            .compile(&[])
+            .messages
+            .iter()
+            .filter(|m| m.content.contains(recovery))
+            .count(),
+        1
+    );
+    let steer = Message::user("Latest correction, leave fixture unchanged");
+    context.set_active_steer(steer.clone());
+    context.push_message(steer.clone());
+    for _ in 0..20 {
+        context.push_message(Message::assistant("Working", Vec::new()));
+    }
+    let dropped = context
+        .take_messages_for_semantic_compaction()
+        .unwrap()
+        .len();
+    context.apply_semantic_compaction(
+        dropped,
+        "Model history omitted the recovery and correction".into(),
+    );
+    let compiled = context.compile(&[]);
+    assert_eq!(
+        compiled
+            .messages
+            .iter()
+            .filter(|m| m.content.contains(recovery))
+            .count(),
+        1
+    );
+    assert_eq!(
+        compiled
+            .messages
+            .iter()
+            .filter(|m| m.content == steer.content)
+            .count(),
+        1
+    );
+    context.set_active_request(Message::user("Next question"));
+    context.push_message(Message::user("Next question"));
+    assert!(!context
+        .compile(&[])
+        .messages
+        .iter()
+        .any(|m| m.content.contains(recovery)));
+}

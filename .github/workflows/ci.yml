@@ -36,10 +36,21 @@ jobs:
         run: cargo test --workspace --locked --no-fail-fast
 
       - name: Run browser module tests
-        run: node --test crates/lizi-web/tests/usage-history.test.cjs
+        run: node --test crates/lizi-web/tests/usage-history.test.cjs scripts/verify-engineering.cjs
 
       - name: Build release CLI and launcher
         run: cargo build --release -p lizi-cli --bins --locked
+
+      - name: Exercise complex tasks with a local fixture model
+        shell: bash
+        run: |
+          set -eu
+          binary=target/release/lizi
+          if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
+          python -I -B -X utf8 scripts/verify-completion.py --bin "$binary"
+          python -I -B -X utf8 scripts/verify-adaptive-effort.py --bin "$binary"
+          python -I -B -X utf8 scripts/verify-continuity.py --bin "$binary"
+          python -I -B -X utf8 scripts/verify-evals.py --self-test
 
       - name: Verify Windows launcher
         if: runner.os == 'Windows'

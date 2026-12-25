@@ -19,7 +19,7 @@ Module._load = original;
 test('all declared commands have handlers',()=>{
   extension.activate({subscriptions:[]});
   const manifest=require('../editors/vscode/package.json');
-  assert.equal(manifest.version,'2.1.0');
+  assert.equal(manifest.version,'2.2.0');
   for(const {command} of manifest.contributes.commands) assert.equal(typeof registered.get(command),'function');
   assert.equal(registered.size,manifest.contributes.commands.length);
 });

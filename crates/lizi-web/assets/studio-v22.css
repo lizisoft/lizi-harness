@@ -1,0 +1,26 @@
+/* Task reviews keep the current execution state visible in every detail mode. */
+.task-review,
+.review-draft {
+  min-width: 0;
+  max-width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.task-review > summary,
+.review-draft > summary { cursor: pointer; }
+.task-review-label { font-weight: 600; }
+.task-review[data-state=reviewing] { color: var(--amber); background: var(--amber-soft); }
+.task-review[data-state=incomplete] { color: var(--red); background: var(--red-soft); }
+.task-review[data-state=resolved] { color: var(--text-2); }
+.task-review-reasons { margin: 6px 0 0; padding-inline-start: 21px; }
+.task-review-reasons li + li { margin-top: 3px; }
+.review-draft { color: var(--text-2); }
+.review-draft[open] > .msg-assistant-wrap { margin-top: 10px; }
+.review-draft > .msg-assistant-wrap { min-width: 0; }
+@media (max-width: 500px) {
+  .task-review, .review-draft { padding: 8px 10px; }
+}

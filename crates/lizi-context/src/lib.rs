@@ -1,10 +1,12 @@
 mod groups;
+mod receipts;
 mod repo_map;
 
 pub use repo_map::{RepoMap, MAX_REPO_MAP_TOKENS};
 
 use groups::{boundary_at_or_before, completed_group, turn_groups};
 use lizi_protocol::{Message, Role, ToolResult, ToolSpec};
+use receipts::{compaction_artifact, ReceiptInfo, ReceiptLedger};
 use std::cmp::Reverse;
 use std::collections::{hash_map::DefaultHasher, HashMap};
 use std::fs;
@@ -62,7 +64,8 @@ pub struct ContextCompiler {
     compaction_summary: Option<String>,
     turns: Vec<Message>,
     turn_offset: usize,
-    tool_artifacts: HashMap<usize, String>,
+    tool_receipts: HashMap<usize, ReceiptInfo>,
+    compacted_receipts: ReceiptLedger,
     dynamic_memories: Vec<DynamicMemory>,
     max_context_tokens: usize,
     keep_recent_messages: usize,
@@ -70,6 +73,7 @@ pub struct ContextCompiler {
     /// The exact current request survives compaction, including its images.
     active_request: Option<(usize, Message)>,
     active_steers: Vec<(usize, Message)>,
+    recovery_context: Option<(usize, String)>,
     task_plan: Option<String>,
     runtime_guidance: Option<String>,
     verification_feedback: Option<String>,
@@ -86,13 +90,15 @@ impl ContextCompiler {
             compaction_summary: None,
             turns: Vec::new(),
             turn_offset: 0,
-            tool_artifacts: HashMap::new(),
+            tool_receipts: HashMap::new(),
+            compacted_receipts: ReceiptLedger::default(),
             dynamic_memories: Vec::new(),
             max_context_tokens: max_context_tokens.max(1),
             keep_recent_messages: 10,
             adaptive_compaction: false,
             active_request: None,
             active_steers: Vec::new(),
+            recovery_context: None,
             task_plan: None,
             runtime_guidance: None,
             verification_feedback: None,
@@ -109,12 +115,21 @@ impl ContextCompiler {
     pub fn set_active_request(&mut self, request: Message) {
         self.active_request = Some((self.turn_offset + self.turns.len(), request));
         self.active_steers.clear();
+        self.compacted_receipts = ReceiptLedger::default();
+        self.recovery_context = None;
     }
 
     /// Preserve mid-turn user corrections if their historical groups are compacted.
     pub fn set_active_steer(&mut self, request: Message) {
         self.active_steers
             .push((self.turn_offset + self.turns.len(), request));
+    }
+
+    /// Called before recording the matching TurnResumed message. Keep the latest
+    /// recovery evidence available if the original message leaves the prompt.
+    pub fn set_recovery_context(&mut self, context: Option<String>) {
+        self.recovery_context =
+            context.map(|content| (self.turn_offset + self.turns.len(), content));
     }
 
     pub fn set_task_plan(&mut self, plan: Option<String>) {
@@ -138,6 +153,8 @@ impl ContextCompiler {
             .retain(|pin| !matches!(pin.priority, PinPriority::Memory | PinPriority::Skills));
         self.dynamic_memories.clear();
         self.compaction_summary = None;
+        // Older group archives may contain memory exchanges as well as receipts.
+        self.compacted_receipts = ReceiptLedger::default();
     }
 
     /// Separate from the immutable prefix and the budget for pinned constraints.
@@ -314,10 +331,13 @@ impl ContextCompiler {
 
     /// Add a result with its persisted artifact reference without altering Message.
     pub fn push_tool_result(&mut self, result: &ToolResult) {
-        if let Some(artifact_id) = &result.artifact_id {
-            self.tool_artifacts
-                .insert(self.turn_offset + self.turns.len(), artifact_id.clone());
-        }
+        self.tool_receipts.insert(
+            self.turn_offset + self.turns.len(),
+            ReceiptInfo {
+                ok: result.ok,
+                artifact_id: result.artifact_id.clone(),
+            },
+        );
         self.push_message(Message::tool(
             &result.call_id,
             &result.tool_name,
@@ -380,9 +400,25 @@ impl ContextCompiler {
         boundary_at_or_before(&self.turns, requested.min(max_droppable))
     }
 
-    fn drop_prefix(&mut self, count: usize) {
+    fn drop_prefix(&mut self, count: usize, source: Option<&str>) {
+        if self.adaptive_compaction {
+            if let Some((request_position, _)) = &self.active_request {
+                for (start, group) in turn_groups(&self.turns[..count]) {
+                    let position = self.turn_offset + start;
+                    if position < *request_position || memory_exchange(group) {
+                        continue;
+                    }
+                    self.compacted_receipts.record_group(
+                        group,
+                        position,
+                        &self.tool_receipts,
+                        source,
+                    );
+                }
+            }
+        }
         self.turn_offset += count;
-        self.tool_artifacts
+        self.tool_receipts
             .retain(|position, _| *position >= self.turn_offset);
         self.dynamic_memories
             .retain(|memory| memory.after > self.turn_offset);
@@ -414,7 +450,7 @@ impl ContextCompiler {
     pub fn apply_semantic_compaction(&mut self, dropped: usize, summary: String) {
         let to_drop = self.compaction_boundary(dropped);
         if to_drop > 0 {
-            self.drop_prefix(to_drop);
+            self.drop_prefix(to_drop, compaction_artifact(&summary));
         }
         self.set_compaction_summary(summary);
     }
@@ -423,7 +459,7 @@ impl ContextCompiler {
     pub fn replay_compaction(&mut self, dropped: usize, summary: String) {
         let to_drop = boundary_at_or_before(&self.turns, dropped);
         if to_drop > 0 {
-            self.drop_prefix(to_drop);
+            self.drop_prefix(to_drop, compaction_artifact(&summary));
         }
         self.set_compaction_summary(summary);
     }
@@ -490,9 +526,9 @@ impl ContextCompiler {
     }
 
     fn artifact_at(&self, index: usize) -> Option<&str> {
-        self.tool_artifacts
+        self.tool_receipts
             .get(&(self.turn_offset + index))
-            .map(String::as_str)
+            .and_then(|receipt| receipt.artifact_id.as_deref())
     }
 
     fn hidden_memory_exchange(&self, start: usize, group: &[Message]) -> bool {
@@ -569,14 +605,52 @@ impl ContextCompiler {
         } else {
             0
         };
+        let receipt_index = if self.adaptive_compaction {
+            self.compacted_receipts.render(self.max_context_tokens)
+        } else {
+            None
+        };
         if let Some(summary) = &self.compaction_summary {
-            let summary = bounded_chars(summary, (self.max_context_tokens / 5) * 3, "…");
-            messages.push(Message::user(format!(
-                "<lizi_working_set>\n## Compacted Earlier History\n{summary}\n</lizi_working_set>"
-            )));
+            // Keep the stored summary intact for replay and fork resource
+            // discovery. Omit exact archive headers already in the index.
+            let visible = if let Some(index) = &receipt_index {
+                summary
+                    .lines()
+                    .filter(|line| {
+                        !compaction_artifact(line)
+                            .is_some_and(|id| index.contains(&format!("Source artifact_id={id}\n")))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                summary.clone()
+            };
+            let summary = bounded_chars(&visible, (self.max_context_tokens / 5) * 3, "…");
+            if !summary.is_empty() || receipt_index.is_none() {
+                let provenance = if self.adaptive_compaction && self.active_request.is_some() {
+                    "Historical summary may be incomplete. The current request, its latest corrections and actual receipts take priority.\n"
+                } else {
+                    ""
+                };
+                messages.push(Message::user(format!(
+                    "<lizi_working_set>\n## Compacted Earlier History\n{provenance}{summary}\n</lizi_working_set>"
+                )));
+            }
         }
 
         if self.adaptive_compaction {
+            if let Some(index) = receipt_index {
+                messages.push(Message::user(index));
+            }
+            if let Some((position, recovery)) = &self.recovery_context {
+                if *position < self.turn_offset {
+                    let limit = (self.max_context_tokens / 8).saturating_mul(3).min(3500);
+                    messages.push(Message::user(format!(
+                        "<lizi_working_set>\n## Current task: recorded recovery context (historical evidence)\n{}\n</lizi_working_set>",
+                        bounded_chars(recovery, limit, "…")
+                    )));
+                }
+            }
             if let Some((position, request)) = &self.active_request {
                 if *position < self.turn_offset {
                     messages.push(request.clone());
@@ -674,6 +748,12 @@ impl ContextCompiler {
 
     /// Compact older complete groups while keeping at least the configured recent messages.
     pub fn compact(&mut self) -> Option<CompactionOutcome> {
+        self.compact_with_source("")
+    }
+
+    /// Runtime uses the same original group archive for a fallback summary and
+    /// the independent receipt index as for semantic compaction.
+    pub fn compact_with_source(&mut self, source_reference: &str) -> Option<CompactionOutcome> {
         let dropped = self.compaction_boundary(self.turns.len());
         if dropped == 0 {
             return None;
@@ -719,9 +799,13 @@ impl ContextCompiler {
             let keep_from = digest_lines.len() - 24;
             digest_lines = digest_lines.split_off(keep_from);
         }
-        let summary = digest_lines.join("\n");
-        self.drop_prefix(dropped);
-        self.compaction_summary = Some(summary.clone());
+        let summary = format!("{source_reference}{}", digest_lines.join("\n"));
+        self.drop_prefix(dropped, compaction_artifact(source_reference));
+        if source_reference.is_empty() {
+            self.compaction_summary = Some(summary.clone());
+        } else {
+            self.set_compaction_summary(summary.clone());
+        }
 
         Some(CompactionOutcome {
             dropped_messages: dropped,

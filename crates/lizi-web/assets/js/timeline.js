@@ -67,7 +67,7 @@ function createTimeline({
   const TURN_STATUS_META = {
     verified: { label: '验证通过', style: 'verified' },
     unverified: { label: '未验证', style: 'neutral' },
-    partial: { label: '有修改未合并', style: 'error' },
+    partial: { label: '任务部分完成', style: 'error' },
     verification_failed: { label: '验证失败', style: 'error' },
     budget_exhausted: { label: '运行预算已用完', style: 'error' },
     aborted: { label: '任务已中断', style: 'neutral' },
@@ -681,7 +681,9 @@ function createTimeline({
     const ordinary = status==='unverified'&&!result.error&&!reason&&!result.verification_failure;
     card.dataset.outcome=status;
     card.dataset.conversation=String(ordinary&&!getActiveProject?.());
-    label.textContent = ordinary && getActiveProject?.() ? '尚未整体验收' : presentation.label;
+    const unmerged = status === 'partial' && result.verification_failure?.includes('修改未合并');
+    label.textContent = ordinary && getActiveProject?.() ? '尚未整体验收'
+      : unmerged ? '有修改未合并' : presentation.label;
     card.replaceChildren(label);
     const details = new Set([result.error || reason, result.verification_failure]);
     for (const text of details) {
@@ -705,6 +707,26 @@ function createTimeline({
     if (kind.type === 'budget_guard_triggered') return { status: 'budget_exhausted', reason: kind.reason };
     if (kind.type === 'error') return { status: 'error', reason: kind.message };
     return null;
+  }
+
+  // Only fold the response invalidated by the review, never adjoining tool results or approvals.
+  function markReviewDraft(wrap) {
+    if (!wrap || !wrap.parentNode) return;
+    const draft = document.createElement('details');
+    draft.className = 'review-draft';
+    const summary = document.createElement('summary');
+    summary.textContent = '查看复核未采纳的初步答复';
+    wrap.before(draft);
+    draft.append(summary, wrap);
+  }
+
+  function finalizeTaskReview(card, result) {
+    if (card?.dataset.state !== 'incomplete' || !result.verification_failure) return;
+    const reasons = [...card.querySelectorAll('.task-review-reasons li')];
+    // The terminal result already explains the remaining work. Avoid showing it twice.
+    if (reasons.length && reasons.every(item => result.verification_failure.includes(item.textContent))) {
+      card.open = false;
+    }
   }
 
   function createHistoricalUserMessage(message) {
@@ -780,6 +802,8 @@ function createTimeline({
     const verifierMap = new Map();
     let turnPending = false;
     let terminalSignal = null;
+    let answerWrap = null;
+    let reviewCard = null;
 
     const detail = outputDetail();
     const isConcise = detail === 'concise';
@@ -804,14 +828,18 @@ function createTimeline({
         closeGroup();
         turnPending = true;
         terminalSignal = null;
+        answerWrap = null;
+        reviewCard = null;
         inner.appendChild(createHistoricalUserMessage(k));
       } else if (k.type === 'user_steered') {
         closeGroup();
+        answerWrap = null;
         const d = document.createElement('div');
         d.className = 'msg-steer';
         d.innerHTML = `<span class="steer-tag">插话</span>${escapeHtml(k.content)}`;
         inner.appendChild(d);
       } else if (k.type === 'llm_response') {
+        answerWrap = null;
         if (isConcise) {
           if (k.reasoning) {
             ensureGroup().addThinking(createThinkingBlock(k.reasoning, false));
@@ -828,7 +856,10 @@ function createTimeline({
             wrap.appendChild(d);
             wrap.appendChild(buildReplyFooter(k.content, k.usage, k.latency_ms));
             if (progressText) ensureGroup().addThinking(wrap);
-            else inner.appendChild(wrap);
+            else {
+              inner.appendChild(wrap);
+              answerWrap = wrap;
+            }
           }
         } else {
           const wrap = document.createElement('div');
@@ -843,11 +874,24 @@ function createTimeline({
             wrap.appendChild(buildReplyFooter(k.content, k.usage, k.latency_ms));
           }
           if (wrap.children.length > 0) inner.appendChild(wrap);
+          if (!k.tool_calls?.length && k.content?.trim()) answerWrap = wrap;
         }
+      } else if (k.type === 'task_review') {
+        closeGroup();
+        if (k.state === 'reviewing' || k.state === 'incomplete') {
+          markReviewDraft(answerWrap);
+          answerWrap = null;
+        }
+        reviewCard = globalThis.LiziWorkbench?.drawTaskReview(inner, reviewCard, k) ?? reviewCard;
       } else if (typeof window !== 'undefined' && window.LiziWorkbench?.isEvidence(k)) {
         closeGroup();
         window.LiziWorkbench.draw(inner,k,session.id);
-        if (k.type === 'turn_resumed') { turnPending = true; terminalSignal = null; }
+        if (k.type === 'turn_resumed') {
+          turnPending = true;
+          terminalSignal = null;
+          answerWrap = null;
+          reviewCard = null;
+        }
       } else if (k.type === 'tool_approval_requested') {
         const c = createApprovalCard(k.request_id, k.call, false, k.preview);
         approvalMap.set(k.request_id, c);
@@ -928,9 +972,12 @@ function createTimeline({
         // Older traces lacked a status even for budget stops and cancellations.
         const effectiveStatus = status === 'unverified' && terminalSignal ? terminalSignal.status : status;
         const error = effectiveStatus === 'error' && status === 'error' ? k.final_answer : undefined;
+        finalizeTaskReview(reviewCard, k);
         renderTurnStatus(inner, null, { ...k, status: effectiveStatus, error }, terminalSignal?.reason);
         turnPending = false;
         terminalSignal = null;
+        answerWrap = null;
+        reviewCard = null;
       } else {
         terminalSignal = turnStatusSignal(k) || terminalSignal;
       }
@@ -948,6 +995,6 @@ function createTimeline({
     ensureInner, renderTimeline, createThinkingBlock, createProcessGroup, buildReplyFooter,
     createToolCard, updateToolCard, createApprovalCard, updateApprovalCard,
     createSubagentCard, updateSubagentCard, createVerifierCard, updateVerifierCard,
-    createMemorySavedNote, renderTurnStatus, turnStatusSignal, friendlyToolLabel, friendlyToolSummary,
+    createMemorySavedNote, renderTurnStatus, turnStatusSignal, markReviewDraft, finalizeTaskReview, friendlyToolLabel, friendlyToolSummary,
   };
 }

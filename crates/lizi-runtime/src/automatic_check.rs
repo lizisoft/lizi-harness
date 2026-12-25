@@ -123,9 +123,9 @@ pub(super) struct AutomaticCheck {
 }
 
 #[derive(Debug, Clone)]
-struct Receipt {
-    id: String,
-    label: String,
+pub(super) struct Receipt {
+    pub(super) id: String,
+    pub(super) label: String,
 }
 
 #[derive(Default)]
@@ -188,11 +188,11 @@ struct Manifest {
 }
 
 #[derive(Deserialize)]
-struct Entry {
-    target_path: PathBuf,
-    written_sha256: Option<String>,
+pub(super) struct Entry {
+    pub(super) target_path: PathBuf,
+    pub(super) written_sha256: Option<String>,
     #[serde(default)]
-    written_missing: bool,
+    pub(super) written_missing: bool,
 }
 
 fn regular(meta: &Metadata) -> bool {
@@ -207,7 +207,7 @@ fn regular(meta: &Metadata) -> bool {
     }
 }
 
-fn stable_read(path: &Path, cap: u64) -> Result<Vec<u8>> {
+pub(super) fn stable_read(path: &Path, cap: u64) -> Result<Vec<u8>> {
     ensure!(path.canonicalize()? == path, "读取前文件位置改变");
     let initial = fs::symlink_metadata(path)?;
     ensure!(regular(&initial), "不是普通本地文件");
@@ -237,7 +237,7 @@ fn stable_read(path: &Path, cap: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn receipt_entry(root: &Path, receipt: &Receipt) -> Result<Entry> {
+pub(super) fn receipt_entry(root: &Path, receipt: &Receipt) -> Result<Entry> {
     ensure!(
         receipt.id.starts_with("cp_")
             && receipt.id.len() <= 100

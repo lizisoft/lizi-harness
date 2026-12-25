@@ -168,6 +168,19 @@ pub(crate) async fn print_events(
                     approval_unavailable = true;
                 }
             }
+            EventKind::TaskReview {
+                attempt,
+                state,
+                reasons,
+                ..
+            } => {
+                let title = match state.as_str() {
+                    "reviewing" => "正在复核未完成项",
+                    "resolved" => "已处理复核项",
+                    _ => "仍有未完成项",
+                };
+                eprintln!("{title}（第 {attempt} 次） {}", reasons.join(" · "));
+            }
             EventKind::AutomaticCheckCompleted { report, .. } => {
                 if let Some(message) = report.get("summary").and_then(|v| v.as_str()) {
                     eprintln!("检查结果 · {message}");
@@ -239,7 +252,7 @@ pub(crate) fn print_outcome(outcome: &TurnOutcome, approval_unavailable: bool) -
                 outcome
                     .verification_failure
                     .as_deref()
-                    .unwrap_or("有修改未合并。")
+                    .unwrap_or("本次任务还有未完成的部分。")
             );
             ExitCode::from(6)
         }

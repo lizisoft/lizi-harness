@@ -493,3 +493,110 @@ async fn a_model_without_tools_declares_none_and_cannot_receive_a_writable_assig
     assert!(!dir.join("unsafe.txt").exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn unfinished_work_gets_one_reconciliation_then_stops_on_no_progress() {
+    let dir = env::temp_dir().join(new_id("lizi_missing_delivery"));
+    let n = Arc::new(AtomicUsize::new(0));
+    let count = n.clone();
+    let provider = Arc::new(ScriptedProvider {
+        handler: Arc::new(move |ctx, _| match count.fetch_add(1, Ordering::SeqCst) {
+            0 => answer(
+                "",
+                vec![call(
+                    "p",
+                    "update_task_plan",
+                    json!({
+                        "goal":"Complete a release","steps":[
+                          {"id":"api","task":"Update API","status":"done"},
+                          {"id":"client","task":"Update client","status":"pending"}
+                        ],"outputs":["client.js"]
+                    }),
+                )],
+            ),
+            1 => answer("I am finished.", vec![]),
+            2 => {
+                let feedback = &ctx.messages.last().unwrap().content;
+                assert!(feedback.contains("Lizi task review") && feedback.contains("client.js"));
+                answer("I am still finished.", vec![])
+            }
+            3 => {
+                assert!(!ctx
+                    .messages
+                    .last()
+                    .unwrap()
+                    .content
+                    .contains("Lizi task review"));
+                answer("Hi", vec![])
+            }
+            _ => panic!("a plan without further progress must not loop"),
+        }),
+    });
+    let mut rt = runtime(&dir, provider, AutonomyConfig::default(), 10);
+    let outcome = rt.run_turn("Update both.").await.unwrap();
+    assert_eq!(outcome.status, TurnStatus::Partial);
+    assert!(!outcome.final_answer.contains("I am still finished"));
+    assert!(outcome.verification_failure.unwrap().contains("client.js"));
+    assert_eq!(outcome.steps, 3);
+    let next = rt.run_turn("New question.").await.unwrap();
+    assert_eq!(next.final_answer, "Hi");
+    assert_eq!(next.steps, 1);
+    assert_eq!(n.load(Ordering::SeqCst), 4);
+    let states = rt
+        .store
+        .load_events(&rt.session_id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            EventKind::TaskReview { state, .. } => Some(state),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(states, ["reviewing", "incomplete"]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn user_steering_can_explicitly_supersede_a_multi_step_goal() {
+    let dir = env::temp_dir().join(new_id("lizi_review_steer"));
+    let control = RunControl::new();
+    let steering = control.clone();
+    let n = AtomicUsize::new(0);
+    let provider = Arc::new(ScriptedProvider {
+        handler: Arc::new(move |ctx, _| match n.fetch_add(1, Ordering::SeqCst) {
+            0 => answer(
+                "",
+                vec![call(
+                    "p",
+                    "update_task_plan",
+                    json!({"goal":"Prepare files","steps":[],
+                "outputs":["one.txt","two.txt"]}),
+                )],
+            ),
+            1 => {
+                steering.steer("Cancel the edits. Just report progress.");
+                answer("Draft", vec![])
+            }
+            2 => {
+                assert!(ctx
+                    .messages
+                    .last()
+                    .unwrap()
+                    .content
+                    .contains("Cancel the edits."));
+                assert!(!ctx.messages.last().unwrap().content.contains("task review"));
+                answer("No edits made.", vec![])
+            }
+            _ => panic!("superseded edits must not be prompted again"),
+        }),
+    });
+    let mut rt = runtime(&dir, provider, AutonomyConfig::default(), 8);
+    let outcome = rt
+        .run_turn_with_control("Prepare files.", TurnOptions::default(), control)
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, TurnStatus::Unverified);
+    assert_eq!(outcome.final_answer, "No edits made.");
+    assert!(!dir.join("one.txt").exists() && !dir.join("two.txt").exists());
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -94,7 +94,7 @@ async function run(){
     await nap(80);
   }
   const health=(await api('/api/health')).data;
-  assert(health.ok);assert.equal(health.version,'2.1.0');
+  assert(health.ok);assert.equal(health.version,'2.2.0');
   browser=await chromium.launch({headless:true,executablePath:process.env.LIZI_TEST_BROWSER||undefined});
   page=await browser.newPage({viewport:{width:1310,height:865}});
   page.setDefaultTimeout(20000);

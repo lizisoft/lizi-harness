@@ -87,7 +87,12 @@ impl LiziRuntime {
             return;
         }
         let entries = self.visible_memories();
-        let mut selected = rank_memories(&entries, prompt);
+        let mut selected = if self.autonomy.adaptive() && !self.general_memory_mode {
+            self.store
+                .rank_memories_with_skill_evidence(&entries, prompt)
+        } else {
+            rank_memories(&entries, prompt)
+        };
         select_in_budget(
             &mut selected,
             self.budget.max_context_tokens,

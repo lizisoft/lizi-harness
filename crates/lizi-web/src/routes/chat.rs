@@ -622,6 +622,7 @@ pub(super) async fn chat_stream(
             },
         }
         .with_model_selection(selection)
+        .with_recovery_effort(selected.recovery_effort)
         .with_autonomy(tuning)
         .with_repo_map(has_project && cfg.repo_map_enabled)
         .with_browser_check(browser_check)

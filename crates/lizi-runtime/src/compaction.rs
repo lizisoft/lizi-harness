@@ -161,14 +161,10 @@ impl LiziRuntime {
         }
 
         if !semantic_done {
-            if let Some(outcome) = self.context.compact() {
-                let summary = format!("{}{}", source_reference, outcome.summary);
-                if !source_reference.is_empty() {
-                    self.context.replay_compaction(0, summary.clone());
-                }
+            if let Some(outcome) = self.context.compact_with_source(&source_reference) {
                 self.emit(EventKind::CompactionPerformed {
                     dropped_messages: outcome.dropped_messages,
-                    summary,
+                    summary: outcome.summary,
                 })?;
             }
         }

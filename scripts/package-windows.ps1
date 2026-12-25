@@ -53,16 +53,22 @@ try {
             'editors\vscode\README.md'
         )
         $files += @(Get-ChildItem -LiteralPath (Join-Path $root 'docs') -File -Filter '*.md' | ForEach-Object { "docs\$($_.Name)" })
-        $files += @('docs\screenshots\review.png', 'docs\screenshots\welcome.png', 'docs\screenshots\approval.png', 'docs\screenshots\diff.png', 'docs\screenshots\studio-21.png', 'docs\screenshots\settings-21.png')
+        $files += @('docs\screenshots\review.png', 'docs\screenshots\welcome.png', 'docs\screenshots\approval.png', 'docs\screenshots\diff.png', 'docs\screenshots\studio-21.png', 'docs\screenshots\settings-21.png', 'docs\screenshots\review-22.png')
         foreach ($file in $files) {
             $dest = Join-Path $stageDir $file
             [void](New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest))
             Copy-Item -LiteralPath (Join-Path $root $file) -Destination $dest
         }
         if ($VsixPath) {
-            $extName = "lizi-engineering-$version.vsix"
+            $extension = Get-Content -LiteralPath (Join-Path $root 'editors\vscode\package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            $extName = "$($extension.name)-$($extension.version).vsix"
             Copy-Item -LiteralPath $VsixPath -Destination (Join-Path $stageDir "editors\vscode\$extName")
-            Copy-Item -LiteralPath $VsixPath -Destination (Join-Path $releaseDir $extName)
+            $releaseVsix = Join-Path $releaseDir $extName
+            $srcFull = (Resolve-Path -LiteralPath $VsixPath).Path
+            $dstFull = [IO.Path]::GetFullPath($releaseVsix)
+            if ($srcFull -ne $dstFull) {
+                Copy-Item -LiteralPath $VsixPath -Destination $releaseVsix -Force
+            }
         }
 
         $zipPath = Join-Path $releaseDir "$packageName.zip"

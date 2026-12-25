@@ -331,7 +331,7 @@ pub enum TurnStatus {
     Verified,
     #[default]
     Unverified,
-    /// At least one proposed file could not be applied or was deliberately declined.
+    /// Outstanding work, for example unresolved plan steps, edits or declined merges.
     Partial,
     VerificationFailed,
     BudgetExhausted,
@@ -393,6 +393,13 @@ pub enum EventKind {
         worker_model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selection: Option<Value>,
+    },
+    /// A check against observed work, distinct from verifying the implementation.
+    TaskReview {
+        attempt: usize,
+        state: String,
+        reasons: Vec<String>,
+        reasoning_effort: ReasoningEffort,
     },
     AutonomyBudgetExtended {
         previous_limit: usize,

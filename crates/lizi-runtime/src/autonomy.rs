@@ -205,7 +205,7 @@ impl StepProgress {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum PlanStatus {
+pub(super) enum PlanStatus {
     Pending,
     InProgress,
     Done,
@@ -214,10 +214,10 @@ enum PlanStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PlanStep {
-    id: String,
-    task: String,
-    status: PlanStatus,
+pub(super) struct PlanStep {
+    pub(super) id: String,
+    pub(super) task: String,
+    pub(super) status: PlanStatus,
     #[serde(default)]
     evidence: String,
 }
@@ -226,7 +226,10 @@ struct PlanStep {
 #[serde(deny_unknown_fields)]
 pub(super) struct TaskPlan {
     goal: String,
-    steps: Vec<PlanStep>,
+    pub(super) steps: Vec<PlanStep>,
+    /// Optional, explicit commitments. Old plans omit this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) outputs: Vec<String>,
     #[serde(default)]
     revision_reason: String,
 }
@@ -238,6 +241,18 @@ fn plan_from_call(call: &ToolCall) -> anyhow::Result<TaskPlan> {
             && plan.steps.len() <= 24 && plan.revision_reason.chars().count() <= 400,
         "Plan requires a nonempty goal (up to 300 characters), up to 24 steps and a short revision reason."
     );
+    anyhow::ensure!(
+        plan.outputs.len() <= 24,
+        "At most 24 committed output paths per plan."
+    );
+    let mut outputs = HashSet::new();
+    for item in &plan.outputs {
+        let path = super::review::output_key(item);
+        anyhow::ensure!(
+            path.is_some() && outputs.insert(path),
+            "Output paths must be unique relative project files without parent components."
+        );
+    }
     let mut ids = HashSet::new();
     for step in &plan.steps {
         anyhow::ensure!(
@@ -258,7 +273,7 @@ fn plan_from_call(call: &ToolCall) -> anyhow::Result<TaskPlan> {
 pub(super) fn plan_spec() -> ToolSpec {
     ToolSpec {
         name: "update_task_plan".into(),
-        description: "Optionally record or revise a working plan for this turn when useful for complex work or resumption. Supply the complete current plan after changes. Stable step IDs aid continuity. A plan is an editable model hypothesis; mark actual results with concise evidence. No mandatory plan, checklist, ordering or verification status is imposed by this tool.".into(),
+        description: "Optionally record or revise a working plan for this turn when useful for complex work or resumption. Supply the complete current plan after changes. Stable step IDs aid continuity. A plan is an editable model hypothesis; mark actual results with concise evidence. For multi-step work, reconcile pending steps before delivery. Optionally declare files you actually need to write in outputs. Receipt checks never substitute for testing.".into(),
         input_schema: json!({
             "type":"object",
             "properties":{
@@ -271,10 +286,38 @@ pub(super) fn plan_spec() -> ToolSpec {
                         "evidence":{"type":"string","maxLength":300,"description":"Optional actual receipt, file, or short reason for state"}
                     },"required":["id","task","status"],"additionalProperties":false
                 }},
-                "revision_reason":{"type":"string","maxLength":400,"description":"Optional reason for changing approach"}
+                "outputs":{"type":"array","maxItems":24,"items":{"type":"string","maxLength":512},"description":"Optional project-relative files that must be written in this turn. Omit reads, no-op checks and deletions. Revise if the goal changes."},
+                "revision_reason":{"type":"string","maxLength":400,"description":"Explain a change of approach or removal of a previously committed output"}
             },"required":["goal","steps"],"additionalProperties":false
         }),
     }
+}
+
+/// Updating step labels alone does not erase the files the model committed to.
+/// The model may explain a revised scope, and user steering always takes priority.
+fn reconcile_plan(mut next: TaskPlan, old: Option<&TaskPlan>) -> anyhow::Result<TaskPlan> {
+    if next.revision_reason.trim().is_empty() {
+        if let Some(old) = old {
+            let mut seen = next
+                .outputs
+                .iter()
+                .filter_map(|s| super::review::output_key(s))
+                .collect::<HashSet<_>>();
+            for path in &old.outputs {
+                if let Some(key) = super::review::output_key(path) {
+                    if seen.insert(key) {
+                        anyhow::ensure!(next.outputs.len()<24,"Combined output list exceeds 24 files. Reconcile the scope and provide a revision reason.");
+                        next.outputs.push(path.clone());
+                    }
+                }
+            }
+        }
+    }
+    anyhow::ensure!(
+        serde_json::to_vec(&next)?.len() <= 12_000,
+        "Reconciled plan exceeds the 12KB limit."
+    );
+    Ok(next)
 }
 
 /// The durable result authenticates the plan call. An uncompleted call never
@@ -284,7 +327,7 @@ pub(super) fn recover_plan(events: &[TraceEvent]) -> Option<TaskPlan> {
     let mut pending = HashMap::new();
     for event in events {
         match &event.kind {
-            EventKind::UserMessage { .. } => {
+            EventKind::UserMessage { .. } | EventKind::UserSteered { .. } => {
                 plan = None;
                 pending.clear();
             }
@@ -296,7 +339,9 @@ pub(super) fn recover_plan(events: &[TraceEvent]) -> Option<TaskPlan> {
             EventKind::ToolCallCompleted { result } if result.tool_name == "update_task_plan" => {
                 if let Some(proposed) = pending.remove(&result.call_id) {
                     if result.ok {
-                        plan = Some(proposed);
+                        if let Ok(merged) = reconcile_plan(proposed, plan.as_ref()) {
+                            plan = Some(merged);
+                        }
                     }
                 }
             }
@@ -329,7 +374,9 @@ impl LiziRuntime {
                 "Task plan tool is unavailable in this mode.".to_string(),
             )
         } else {
-            match plan_from_call(call) {
+            match plan_from_call(call)
+                .and_then(|plan| reconcile_plan(plan, self.task_plan.as_ref()))
+            {
                 Ok(plan) => {
                     self.set_task_plan(Some(plan));
                     (true, "Working plan recorded. Plan status is model-reported and does not replace actual receipts or verification.".to_string())
@@ -371,6 +418,44 @@ mod tests {
 
         tracker.start(&AutonomyConfig::basic(), 20);
         assert!(matches!(tracker.next_step(19), StepDecision::Proceed));
+    }
+
+    #[test]
+    fn output_commitments_survive_status_only_updates_but_accept_revisions() {
+        let mut call = ToolCall {
+            id: "p".into(),
+            name: "update_task_plan".into(),
+            arguments: json!({
+                "goal":"write files","steps":[],"outputs":["docs/api.md"]
+            }),
+        };
+        let initial = plan_from_call(&call).unwrap();
+        call.arguments = json!({"goal":"write files","steps":[]});
+        let update = reconcile_plan(plan_from_call(&call).unwrap(), Some(&initial)).unwrap();
+        assert_eq!(update.outputs, initial.outputs);
+        let mut large = update.clone();
+        large.outputs = (0..24).map(|i| format!("new-{i}.txt")).collect();
+        assert!(reconcile_plan(large, Some(&initial)).is_err());
+        call.arguments["revision_reason"] = json!("The requested document already matches.");
+        assert!(
+            reconcile_plan(plan_from_call(&call).unwrap(), Some(&initial))
+                .unwrap()
+                .outputs
+                .is_empty()
+        );
+        for bad in [
+            "../outside",
+            "a/../file",
+            "C:\\outside",
+            ".lizi/config.json",
+            "/absolute",
+            "dir//file",
+        ] {
+            call.arguments["outputs"] = json!([bad]);
+            assert!(plan_from_call(&call).is_err());
+        }
+        call.arguments["outputs"] = json!(["./a", "a"]);
+        assert!(plan_from_call(&call).is_err());
     }
 
     #[test]

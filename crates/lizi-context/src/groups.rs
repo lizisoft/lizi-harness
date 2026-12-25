@@ -33,12 +33,19 @@ pub(super) fn boundary_at_or_before(turns: &[Message], requested: usize) -> usiz
 /// Project a whole tool group into the prompt. Extra responses are discarded.
 /// If any declared call lacks a result, omit the whole group from this view.
 pub(super) fn completed_group(group: &[Message]) -> Option<Vec<(usize, &Message)>> {
+    let (paired, complete) = matched_group(group)?;
+    complete.then_some(paired)
+}
+
+/// Match actual receipts even if an interrupted exchange is incomplete.
+/// Only complete exchanges may be replayed as assistant/tool messages.
+pub(super) fn matched_group(group: &[Message]) -> Option<(Vec<(usize, &Message)>, bool)> {
     let head = &group[0];
     if head.role == Role::Tool {
         return None;
     }
     if head.role != Role::Assistant || head.tool_calls.is_empty() {
-        return Some(vec![(0, head)]);
+        return Some((vec![(0, head)], true));
     }
 
     let expected: HashMap<_, _> = head
@@ -59,12 +66,16 @@ pub(super) fn completed_group(group: &[Message]) -> Option<Vec<(usize, &Message)
         let Some(&name) = expected.get(id) else {
             continue;
         };
-        if result.tool_name.as_deref().is_some_and(|actual| actual != name) {
+        if result
+            .tool_name
+            .as_deref()
+            .is_some_and(|actual| actual != name)
+        {
             continue;
         }
         if seen.insert(id) {
             paired.push((index, result));
         }
     }
-    (seen.len() == expected.len()).then_some(paired)
+    Some((paired, seen.len() == expected.len()))
 }

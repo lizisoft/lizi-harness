@@ -134,6 +134,8 @@ impl LiziRuntime {
         })?;
 
         let mut steps = 0usize;
+        let mut next_effort = None;
+        let mut outstanding = None;
         let final_answer: String;
         let mut budget_stopped = false;
         let mut aborted = false;
@@ -142,6 +144,10 @@ impl LiziRuntime {
             verification.require_recheck();
         }
         let mut progress = progress::RepairProgress::default();
+        // Continuations may run for many steps. Read the previous decisions once,
+        // then refresh only when this run has actually registered another denial.
+        let mut guard = self.recovery_denials()?;
+        let mut seen_denials = self.review.denials;
 
         // An explicit work split from the UI is deterministic. It must not be
         // mistaken for a model completion or consume an artificial model step.
@@ -189,9 +195,11 @@ impl LiziRuntime {
                     "[Mid-turn user steering / 中途插话指示]: {}",
                     steer_msg
                 ));
+                self.set_task_plan(None);
                 self.context.set_active_steer(message.clone());
                 self.context.push_message(message);
                 self.emit(EventKind::UserSteered { content: steer_msg })?;
+                next_effort = None;
                 self.step_progress.mark_progress();
                 self.context.set_runtime_guidance(None);
             }
@@ -305,7 +313,7 @@ impl LiziRuntime {
             };
 
             let llm_opts = CompletionOptions {
-                reasoning_effort: opts.reasoning_effort,
+                reasoning_effort: next_effort.take().unwrap_or(opts.reasoning_effort),
             };
 
             let completion_res = tokio::select! {
@@ -318,7 +326,7 @@ impl LiziRuntime {
                 res = self.provider.complete(&compiled, &tool_specs, &llm_opts, &mut on_delta, &mut on_reasoning) => res,
             };
 
-            let completion = match completion_res {
+            let mut completion = match completion_res {
                 Ok(completion) => completion,
                 Err(error) => {
                     self.record_auxiliary_usage(
@@ -366,6 +374,7 @@ impl LiziRuntime {
                             "[Mid-turn user steering / 中途插话指示]: {}",
                             s
                         ));
+                        self.set_task_plan(None);
                         self.context.set_active_steer(message.clone());
                         self.context.push_message(message);
                         self.emit(EventKind::UserSteered { content: s })?;
@@ -385,6 +394,9 @@ impl LiziRuntime {
                         break;
                     }
                     verifier::Action::Retry => {
+                        if self.depth == 0 && self.autonomy.adaptive() && self.tools.is_project() {
+                            next_effort = self.recovery_effort;
+                        }
                         self.step_progress.mark_progress();
                         self.context.set_runtime_guidance(None);
                         continue;
@@ -394,6 +406,31 @@ impl LiziRuntime {
                 if control.steer_queue.lock().is_ok_and(|q| !q.is_empty()) {
                     continue;
                 }
+                if control.is_aborted() {
+                    continue;
+                }
+                if verification.failure.is_none() {
+                    match self.review_answer(
+                        steps,
+                        opts.execution_mode,
+                        opts.reasoning_effort,
+                        !control.shared_budget.exhausted(),
+                    )? {
+                        review::Decision::Reconsider(effort) => {
+                            next_effort = Some(effort);
+                            // Gives the model a chance to use this new diagnostic; the
+                            // user-configured hard caps still run before every request.
+                            self.step_progress.mark_progress();
+                            continue;
+                        }
+                        review::Decision::Incomplete(reason) => {
+                            final_answer = format!("任务部分完成。\n{reason}");
+                            outstanding = Some(reason);
+                            break;
+                        }
+                        review::Decision::Finish => {}
+                    }
+                }
                 final_answer = match (&verification.failure, verification.automatic_summary()) {
                     (Some(reason), Some(_)) => format!("自动文件检查未通过。\n{reason}"),
                     (Some(reason), None) => format!("自动验证未通过，任务未验收。\n{reason}"),
@@ -402,6 +439,35 @@ impl LiziRuntime {
                     (None, _) => completion.content,
                 };
                 break;
+            }
+            if self.continuing_turn {
+                // Close only rejected operations, leaving independent calls available.
+                if seen_denials != self.review.denials {
+                    guard = self.recovery_denials()?;
+                    seen_denials = self.review.denials;
+                }
+                let mut permitted = Vec::new();
+                for call in completion.tool_calls {
+                    if let Some(reason) = guard.denial_for(&call) {
+                        self.emit(EventKind::ToolCallStarted { call: call.clone() })?;
+                        self.record_tool_result(ToolResult {
+                            call_id: call.id,
+                            tool_name: call.name,
+                            ok: false,
+                            content: reason.to_string(),
+                            total_bytes: reason.len(),
+                            truncated: false,
+                            artifact_id: None,
+                            duration_ms: 0,
+                        })?;
+                    } else {
+                        permitted.push(call);
+                    }
+                }
+                completion.tool_calls = permitted;
+                if completion.tool_calls.is_empty() {
+                    continue;
+                }
             }
             self.step_progress.begin_calls(&completion.tool_calls);
 
@@ -546,6 +612,9 @@ impl LiziRuntime {
                     if call.name == "update_task_plan" {
                         self.emit(EventKind::ToolCallStarted { call: call.clone() })?;
                         let result = self.execute_task_plan(call);
+                        if result.ok && self.review.has_reviewed() {
+                            self.context.set_runtime_guidance(None);
+                        }
                         self.record_tool_result(result)?;
                         continue;
                     }
@@ -639,6 +708,9 @@ impl LiziRuntime {
             TurnStatus::Aborted
         } else if budget_stopped {
             TurnStatus::BudgetExhausted
+        } else if let Some(reason) = outstanding {
+            verification.failure = Some(reason);
+            TurnStatus::Partial
         } else if self.unresolved_merges > 0 {
             let mut message=format!("本轮有 {} 项修改未合并。请核对各子任务的方案与冲突，检查结果只适用于实际写入的文件。",self.unresolved_merges);
             if let Some(detail) = verification.failure.take() {

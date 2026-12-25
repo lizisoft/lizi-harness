@@ -30,7 +30,7 @@ def check(binary):
                 except (ValueError, OSError):time.sleep(.10)
             else:raise RuntimeError('timed out waiting for health')
             assert ep['port']>port and health['service']=='lizi-studio' and health['ok']
-            assert health['instance_id']==ep['instance_id'] and health['version']=='2.1.0'
+            assert health['instance_id']==ep['instance_id'] and health['version']=='2.2.0'
             assert subprocess.run(cmd,env=env,cwd=root,timeout=12).returncode==0
             with client.open(url+'/api/health',timeout=2) as r: assert json.load(r)==health
             assert proc.poll() is None

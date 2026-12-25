@@ -44,9 +44,14 @@ fn main() {
         .arg(&obj_path)
         .status()
         .expect("failed to invoke ar to archive liblizi_macos_tray.a");
-    assert!(status.success(), "ar failed to archive liblizi_macos_tray.a");
+    assert!(
+        status.success(),
+        "ar failed to archive liblizi_macos_tray.a"
+    );
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=lizi_macos_tray");
     println!("cargo:rustc-link-lib=framework=Cocoa");
+    println!("cargo:rustc-link-lib=framework=CoreFoundation");
+    println!("cargo:rustc-link-lib=framework=WebKit");
 }

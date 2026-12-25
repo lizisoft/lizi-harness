@@ -50,7 +50,7 @@ async function test(){
     try{info=await (await fetch(host+'/api/health')).json(); if(info.ok)break;}catch(_){}
     await delay(90);
   }
-  assert.equal(info.service,'lizi-studio');assert.equal(info.version,'2.1.0');
+  assert.equal(info.service,'lizi-studio');assert.equal(info.version,'2.2.0');
   browser=await chromium.launch({headless:true,executablePath:process.env.LIZI_TEST_BROWSER||undefined});
   page=await browser.newPage({viewport:{width:1280,height:825}});
   page.setDefaultTimeout(6500);

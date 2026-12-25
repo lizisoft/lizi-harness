@@ -49,6 +49,8 @@ struct Health {
     ok: bool,
     service: String,
     instance_id: String,
+    #[serde(default)]
+    version: String,
 }
 
 fn studio_url(port: u16) -> String {
@@ -81,7 +83,10 @@ pub async fn launch(workspace: PathBuf, port: u16) -> Result<Studio> {
                 if client.is_none() {
                     client = Some(health_client()?);
                 }
-                if let Some(url) = probe_existing(&endpoint_path, client.as_ref().unwrap()).await {
+                if let Some((url, version)) =
+                    probe_existing(&endpoint_path, client.as_ref().unwrap()).await
+                {
+                    check_running_version(&version)?;
                     return Ok(Studio {
                         url,
                         server: None,
@@ -170,13 +175,33 @@ async fn bind_available(preferred: u16) -> Result<TcpListener> {
         .context("bind Studio to an available loopback port")
 }
 
-async fn probe_existing(path: &Path, client: &reqwest::Client) -> Option<String> {
+// Never silently fall back to the old interface or terminate a live user turn.
+fn check_running_version(running: &str) -> Result<()> {
+    let current = env!("CARGO_PKG_VERSION");
+    if running == current {
+        return Ok(());
+    }
+    let previous = if !running.is_empty()
+        && running.len() <= 30
+        && running
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+'))
+    {
+        running
+    } else {
+        "其他版本"
+    };
+    Err(anyhow!("后台仍在运行栗子 {previous}，当前启动器为 {current}。请先保存草稿并等正在执行的任务结束，再从系统托盘或菜单栏选择「退出服务」，然后重新打开栗子。仅关闭窗口会保留后台服务。"))
+}
+
+async fn probe_existing(path: &Path, client: &reqwest::Client) -> Option<(String, String)> {
     let endpoint: Endpoint = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     if endpoint.port == 0 {
         return None;
     }
     let url = studio_url(endpoint.port);
-    (probe_health(&url, client).await? == endpoint.instance_id).then_some(url)
+    let health = probe_health(&url, client).await?;
+    (health.instance_id == endpoint.instance_id).then_some((url, health.version))
 }
 
 fn health_client() -> Result<reqwest::Client> {
@@ -187,7 +212,7 @@ fn health_client() -> Result<reqwest::Client> {
         .build()?)
 }
 
-async fn probe_health(url: &str, client: &reqwest::Client) -> Option<String> {
+async fn probe_health(url: &str, client: &reqwest::Client) -> Option<Health> {
     let mut response = client
         .get(format!("{url}/api/health"))
         .send()
@@ -208,7 +233,7 @@ async fn probe_health(url: &str, client: &reqwest::Client) -> Option<String> {
         && health.service == STUDIO_SERVICE
         && suffix.len() == 12
         && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    .then_some(health.instance_id)
+    .then_some(health)
 }
 
 fn publish_endpoint(path: &Path, endpoint: &Endpoint) -> Result<()> {
@@ -280,6 +305,21 @@ mod tests {
 
     fn port(url: &str) -> u16 {
         reqwest::Url::parse(url).unwrap().port().unwrap()
+    }
+
+    #[test]
+    fn upgrades_cannot_silently_reuse_a_stale_service() {
+        check_running_version(env!("CARGO_PKG_VERSION")).unwrap();
+        let err = check_running_version("2.1.0").unwrap_err().to_string();
+        assert!(
+            err.contains("退出服务")
+                && err.contains("2.1.0")
+                && err.contains(env!("CARGO_PKG_VERSION"))
+        );
+        assert!(!check_running_version("bad\nvalue")
+            .unwrap_err()
+            .to_string()
+            .contains("bad"));
     }
 
     #[tokio::test]

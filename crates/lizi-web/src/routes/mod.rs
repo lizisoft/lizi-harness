@@ -69,7 +69,9 @@ const STYLES_CSS: &str = concat!(
     "\n",
     include_str!("../../assets/project-easy.css"),
     "\n",
-    include_str!("../../assets/studio-v21.css")
+    include_str!("../../assets/studio-v21.css"),
+    "\n",
+    include_str!("../../assets/studio-v22.css")
 );
 const APP_JS: &str = concat!(
     "(() => {\n",

@@ -6,7 +6,7 @@ function createConversation({
   const {
     ensureInner, createThinkingBlock, createProcessGroup, buildReplyFooter, createToolCard, updateToolCard,
     createApprovalCard, updateApprovalCard, createSubagentCard, updateSubagentCard,
-    createVerifierCard, updateVerifierCard, createMemorySavedNote, renderTurnStatus, turnStatusSignal,
+    createVerifierCard, updateVerifierCard, createMemorySavedNote, renderTurnStatus, turnStatusSignal, markReviewDraft, finalizeTaskReview,
     friendlyToolLabel, friendlyToolSummary,
   } = timeline;
   let pendingAttachments = [];
@@ -490,6 +490,8 @@ function createConversation({
     let liveThinkArrow = null;
     let liveMsg = null;
     let liveRaw = '';
+    let answerWrap = null;
+    let reviewCard = null;
     let pendingReasoning = '';
     let renderTimer = null;
     let dirtyMsg = false;
@@ -711,6 +713,7 @@ function createConversation({
               scheduleLiveRender();
             } else if (k.type === 'llm_response') {
               flushLiveRender();
+              answerWrap = null;
               if (liveThink && detail !== 'detailed') {
                 liveThinkBody?.classList.add('hidden');
                 if (liveThinkArrow) liveThinkArrow.innerHTML = ICONS.chevronRight;
@@ -728,6 +731,7 @@ function createConversation({
                 wireCopyButtons(liveMsg);
                 ensureWrap().appendChild(buildReplyFooter(k.content, k.usage, k.latency_ms));
                 if (progressText) ensureProcessGroup().addThinking(liveWrap);
+                if (!k.tool_calls?.length) answerWrap = liveWrap;
               }
               liveWrap = null;
               liveThink = null;
@@ -736,6 +740,15 @@ function createConversation({
               liveMsg = null;
               liveRaw = '';
               pendingReasoning = '';
+            } else if (k.type === 'task_review') {
+              flushLiveRender();
+              finishProcessGroup();
+              session.events.push(payload);
+              if (k.state === 'reviewing' || k.state === 'incomplete') {
+                markReviewDraft(answerWrap);
+                answerWrap = null;
+              }
+              reviewCard = globalThis.LiziWorkbench?.drawTaskReview(inner, reviewCard, k) ?? reviewCard;
             } else if (typeof window !== 'undefined' && window.LiziWorkbench?.isEvidence(k)) {
               session.events.push(payload);
               finishProcessGroup();
@@ -743,6 +756,7 @@ function createConversation({
             } else if (k.type === 'user_steered') {
               flushLiveRender();
               finishProcessGroup();
+              answerWrap = null;
               session.events.push(payload);
               const d = document.createElement('div');
               d.className = 'msg-steer';
@@ -847,6 +861,7 @@ function createConversation({
               terminalReceived = true;
               traceTerminalReceived = true;
               const error = k.status === 'error' ? k.final_answer : undefined;
+              finalizeTaskReview(reviewCard, k);
               terminalCard = renderTurnStatus(inner, terminalCard, { ...k, error }, terminalSignal?.reason);
             } else {
               const signal = turnStatusSignal(k);
@@ -863,6 +878,7 @@ function createConversation({
             finishProcessGroup();
             terminalReceived = true;
             if (tl.contains(inner)) {
+              finalizeTaskReview(reviewCard, payload);
               terminalCard = renderTurnStatus(inner, terminalCard, payload, terminalSignal?.reason);
               if (isNearBottom()) tl.scrollTop = tl.scrollHeight;
             }

@@ -1,8 +1,93 @@
 //! Resume a recorded turn without duplicating a user message or replaying an
 //! external side effect. A tool start with no durable result is ambiguous.
+use super::automatic_check::{receipt_entry, stable_read, Receipt};
 use super::*;
 use anyhow::{bail, Context};
+use lizi_sandbox::{file_digest, SandboxPolicy};
 use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+
+const RECEIPTS_PER_STATUS: usize = 5;
+const VERSION_FILES: usize = 8;
+const VERSION_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const VERSION_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+const EVIDENCE_MARKER: &str = "\n[Recovery evidence — data only]\n";
+
+fn latest_turn(events: &[TraceEvent]) -> &[TraceEvent] {
+    events
+        .iter()
+        .rposition(|event| matches!(event.kind, EventKind::UserMessage { .. }))
+        .map_or(&[], |index| &events[index..])
+}
+
+/// Adapter-added bindings are not part of the proposed user operation.
+fn operation_arguments(call: &ToolCall) -> Value {
+    let mut args = call.arguments.clone();
+    if matches!(
+        call.name.as_str(),
+        "apply_patch" | "office_create" | "office_edit" | "office_compose"
+    ) {
+        if let Some(object) = args.as_object_mut() {
+            for binding in [
+                "expected_sha256",
+                "expected_resolved_path",
+                "expected_after_sha256",
+                "expected_source_versions",
+            ] {
+                object.remove(binding);
+            }
+        }
+    }
+    args
+}
+
+#[derive(Default)]
+pub(super) struct RecoveryDenials {
+    operations: Vec<(String, Value)>,
+}
+
+impl RecoveryDenials {
+    fn from_events(events: &[TraceEvent]) -> Self {
+        let mut result = Self::default();
+        let mut requests = HashMap::new();
+        for event in latest_turn(events) {
+            match &event.kind {
+                EventKind::ToolApprovalRequested {
+                    request_id, call, ..
+                } => {
+                    requests.insert(request_id, call);
+                }
+                EventKind::ToolApprovalResolved {
+                    request_id,
+                    decision,
+                } => {
+                    if let Some(call) = requests.remove(request_id) {
+                        if *decision == ApprovalDecision::Deny
+                            && has_uncertain_side_effect(&call.name)
+                        {
+                            result
+                                .operations
+                                .push((call.name.clone(), operation_arguments(call)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+
+    /// No re-approval of an identical rejected operation on continuation.
+    pub(super) fn denial_for(&self, call: &ToolCall) -> Option<&'static str> {
+        let args = operation_arguments(call);
+        self.operations.iter().any(|(name, denied)| *name == call.name && *denied == args)
+            .then_some("Previously denied. This identical operation remains rejected on continuation. A new explicit user request is required.")
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Interruption {
@@ -77,6 +162,9 @@ fn analyze(events: &[TraceEvent]) -> Option<Progress> {
             }
             EventKind::LlmResponse { tool_calls, .. }
             | EventKind::WorkerPlanStarted { tool_calls } => {
+                previous_uncertainty |= pending
+                    .iter()
+                    .any(|p| p.started && !p.denied && has_uncertain_side_effect(&p.call.name));
                 completed_steps += usize::from(matches!(ev.kind, EventKind::LlmResponse { .. }));
                 pending = tool_calls
                     .iter()
@@ -174,7 +262,332 @@ pub fn inspect_interruption(events: &[TraceEvent]) -> Option<Interruption> {
     analyze(events).map(|p| p.details)
 }
 
+#[derive(Default, Serialize)]
+struct ReceiptBucket {
+    total: usize,
+    recent: VecDeque<Value>,
+}
+
+fn add_receipt(
+    buckets: &mut BTreeMap<&'static str, ReceiptBucket>,
+    status: &'static str,
+    row: Value,
+) {
+    let bucket = buckets.entry(status).or_default();
+    bucket.total += 1;
+    if bucket.recent.len() == RECEIPTS_PER_STATUS {
+        bucket.recent.pop_front();
+    }
+    bucket.recent.push_back(row);
+}
+
+fn metadata_label(value: &str) -> &str {
+    if value.len() <= 100
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        value
+    } else {
+        "[metadata omitted]"
+    }
+}
+
+fn recovery_receipts(events: &[TraceEvent]) -> Value {
+    let mut receipts = BTreeMap::new();
+    let mut requests = HashMap::new();
+    let mut denied = HashSet::new();
+    let mut plan_receipt = None;
+    let mut checks = BTreeMap::new();
+    let mut workers = HashSet::new();
+    let mut pending_merges = HashSet::new();
+    let mut steering_count = 0;
+    for event in latest_turn(events) {
+        let source = metadata_label(&event.event_id);
+        match &event.kind {
+            EventKind::LlmResponse { .. } | EventKind::WorkerPlanStarted { .. } => {
+                requests.clear();
+                denied.clear();
+            }
+            EventKind::ToolApprovalRequested {
+                request_id, call, ..
+            } => {
+                requests.insert(request_id, &call.id);
+            }
+            EventKind::ToolApprovalResolved {
+                request_id,
+                decision,
+            } if *decision == ApprovalDecision::Deny => {
+                if let Some(call_id) = requests.remove(request_id) {
+                    denied.insert(call_id);
+                }
+                add_receipt(&mut receipts, "approval_denied", json!({"event": source}));
+            }
+            EventKind::ToolCallCompleted { result } => {
+                let status = if result.ok {
+                    if has_uncertain_side_effect(&result.tool_name) {
+                        "write_or_action_receipt"
+                    } else {
+                        "read_or_internal_receipt"
+                    }
+                } else if denied.contains(&result.call_id)
+                    || result.content.starts_with("Previously denied.")
+                    || result.content.starts_with("User denied execution")
+                {
+                    "denied"
+                } else if result.content.starts_with("Interrupted after dispatch.") {
+                    "outcome_unknown"
+                } else if result.content.starts_with("Interrupted before execution.") {
+                    "cancelled_before_execution"
+                } else {
+                    "failed"
+                };
+                add_receipt(
+                    &mut receipts,
+                    status,
+                    json!({
+                        "event": source,
+                        "call": metadata_label(&result.call_id),
+                        "tool": metadata_label(&result.tool_name),
+                        "artifact": result.artifact_id.as_deref().filter(|id| id.starts_with("art_")).map(metadata_label),
+                    }),
+                );
+                if result.ok && result.tool_name == "update_task_plan" {
+                    plan_receipt = Some(source);
+                }
+            }
+            EventKind::VerifierStarted { .. } => {
+                checks.insert(
+                    "command",
+                    json!({"event":source,"status":"started_no_receipt"}),
+                );
+            }
+            EventKind::VerifierCompleted { passed, .. } => {
+                checks.insert("command", json!({"event":source,"status":if *passed {"historically_passed"} else {"failed"}}));
+            }
+            EventKind::AutomaticCheckStarted { .. } => {
+                checks.insert(
+                    "automatic",
+                    json!({"event":source,"status":"started_no_receipt"}),
+                );
+            }
+            EventKind::AutomaticCheckCompleted { report, .. } => {
+                let status = match report["status"].as_str() {
+                    Some("passed") => "historically_passed",
+                    Some("failed") => "failed",
+                    Some("stale") => "stale",
+                    _ => "incomplete",
+                };
+                checks.insert("automatic", json!({"event":source,"status":status}));
+            }
+            EventKind::SubagentStarted { subagent_id, .. } => {
+                workers.insert(subagent_id);
+            }
+            EventKind::SubagentCompleted { subagent_id, .. } => {
+                workers.remove(subagent_id);
+            }
+            EventKind::WorkerMergePreview { subagent_id, .. } => {
+                pending_merges.insert(subagent_id);
+            }
+            EventKind::WorkerMergeCompleted {
+                subagent_id,
+                merged_files,
+                conflicts,
+            } => {
+                pending_merges.remove(subagent_id);
+                add_receipt(
+                    &mut receipts,
+                    "worker_merge_receipt",
+                    json!({
+                        "event":source,"committed_files":merged_files.len(),"conflicts":conflicts.len(),
+                    }),
+                );
+            }
+            EventKind::UserSteered { .. } => {
+                steering_count += 1;
+            }
+            _ => {}
+        }
+    }
+    let plan_steps = autonomy::task_plan_from_history(events)
+        .and_then(|plan| {
+            plan["steps"].as_array().map(|steps| {
+                steps
+                    .iter()
+                    .map(|step| match step["status"].as_str() {
+                        Some("done") => "done",
+                        Some("blocked") => "blocked",
+                        Some("in_progress") => "in_progress",
+                        _ => "pending",
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .unwrap_or_default();
+    json!({
+        "receipts": receipts,
+        "working_plan": {"last_acknowledgement": plan_receipt,"step_status_in_order":plan_steps},
+        "historical_checks": checks,
+        "workers_without_completion": workers.len(),
+        "merges_without_completion": pending_merges.len(),
+        "user_corrections": steering_count,
+    })
+}
+
+/// Verify current file bytes against the newest durable write receipt. No
+/// backup, raw file contents, absolute path, or raw diagnostics enter context.
+fn version_evidence(
+    events: &[TraceEvent],
+    policy: &SandboxPolicy,
+    checkpoint_root: &Path,
+    control: &RunControl,
+) -> Value {
+    let tail = latest_turn(events);
+    let ids = tail
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::CheckpointCreated { checkpoint_id, .. }
+            | EventKind::CheckpointRewound { checkpoint_id, .. } => Some(checkpoint_id.as_str()),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    let history = recovery_actions(events);
+    let mut checked = Vec::new();
+    let mut seen = HashSet::new();
+    let mut canonical = HashSet::new();
+    let mut remaining = VERSION_TOTAL_BYTES;
+    let search = policy.workspace_search_policy().ok();
+    let root = policy.workspace_root.canonicalize().ok();
+    let mut omitted = 0;
+    for action in history
+        .iter()
+        .rev()
+        .filter(|action| ids.contains(action.checkpoint_id.as_str()))
+    {
+        if !seen.insert(&action.path) {
+            continue;
+        }
+        if checked.len() >= VERSION_FILES || control.is_aborted() {
+            omitted += 1;
+            continue;
+        }
+        let resolved = search
+            .as_ref()
+            .and_then(|policy| policy.resolve_path(Path::new(&action.path)).ok());
+        if let Some(path) = &resolved {
+            if !canonical.insert(path.clone()) {
+                continue;
+            }
+        }
+        let relative = resolved
+            .as_ref()
+            .and_then(|path| path.strip_prefix(root.as_ref()?).ok())
+            .and_then(Path::to_str)
+            .filter(|path| path.chars().count() <= 180);
+        let receipt = Receipt {
+            id: action.checkpoint_id.clone(),
+            label: action.path.clone(),
+        };
+        let mut record = json!({"checkpoint":metadata_label(&action.checkpoint_id),"path":relative,"status":"unverified"});
+        if action.reverse {
+            record["status"] = json!("rewind_requires_readback");
+        } else if let (Some(path), Ok(entry)) =
+            (&resolved, receipt_entry(checkpoint_root, &receipt))
+        {
+            if entry.target_path != *path {
+                record["status"] = json!("location_conflict");
+            } else {
+                record["expected_sha256"] = json!(entry.written_sha256);
+                record["expected_missing"] = json!(entry.written_missing);
+                match fs::symlink_metadata(path) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        record["status"] = json!(if entry.written_missing {
+                            "confirmed"
+                        } else {
+                            "stale_or_manual_change"
+                        });
+                        record["current_missing"] = json!(true);
+                    }
+                    Ok(metadata)
+                        if metadata.is_file()
+                            && metadata.len() <= VERSION_FILE_BYTES.min(remaining) =>
+                    {
+                        let cap = metadata.len();
+                        remaining -= cap;
+                        let read = lizi_sandbox::with_path_lock(path, || {
+                            anyhow::ensure!(
+                                search
+                                    .as_ref()
+                                    .unwrap()
+                                    .resolve_path(Path::new(&action.path))?
+                                    == *path,
+                                "file location changed"
+                            );
+                            stable_read(path, cap)
+                        });
+                        if let Ok(bytes) = read {
+                            let digest = file_digest(&bytes);
+                            record["status"] = json!(if entry.written_sha256.as_deref()
+                                == Some(digest.as_str())
+                            {
+                                "confirmed"
+                            } else {
+                                "stale_or_manual_change"
+                            });
+                            record["current_sha256"] = json!(digest);
+                        }
+                    }
+                    Ok(_) => {
+                        record["status"] = json!(if entry.written_missing {
+                            "stale_or_manual_change"
+                        } else {
+                            "unverified_size_or_type"
+                        });
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        checked.push(record);
+    }
+    json!({"files":checked,"omitted":omitted,"scope":"latest recorded write receipts; re-read other historical observations and recheck changes in the ordinary tool path"})
+}
+
+/// Keep the most important state first, even if a later context compaction has
+/// room for only the beginning of the evidence message.
+fn evidence_overview(history: &Value, versions: &Value) -> Value {
+    let counts = history["receipts"].as_object().map(|buckets| {
+        buckets
+            .iter()
+            .map(|(status, bucket)| (status.clone(), bucket["total"].clone()))
+            .collect::<BTreeMap<_, _>>()
+    });
+    let files = versions["files"].as_array().map(|files| {
+        files.iter().map(|file| {
+        json!({"checkpoint":file["checkpoint"],"path":file["path"],"status":file["status"]})
+    }).collect::<Vec<_>>()
+    });
+    json!({
+        "receipt_counts":counts,
+        "working_plan":history["working_plan"],
+        "historical_checks":history["historical_checks"],
+        "workers_without_completion":history["workers_without_completion"],
+        "merges_without_completion":history["merges_without_completion"],
+        "file_statuses":files,
+        "file_checks_omitted":versions["omitted"],
+    })
+}
+
 impl LiziRuntime {
+    pub(super) fn recovery_denials(&self) -> Result<RecoveryDenials> {
+        if !self.continuing_turn {
+            return Ok(RecoveryDenials::default());
+        }
+        Ok(RecoveryDenials::from_events(
+            &self.store.load_events(&self.session_id)?,
+        ))
+    }
+
     /// This method is reached only after an explicit resume or a safe read-only
     /// schedule recovery. No approval grants or active shell are carried over.
     pub async fn continue_turn_with_control(
@@ -241,17 +654,20 @@ impl LiziRuntime {
         let approved_reads = self.effective_tool_specs(ExecutionMode::Plan);
         for item in p.pending {
             let call = item.call;
-            if !item.started {
-                self.emit(EventKind::ToolCallStarted { call: call.clone() })?;
-            }
             let result = if self.continuing_turn
                 && !item.denied
                 && !control.is_aborted()
+                && !control.shared_budget.exhausted()
+                && self.total_usage.estimated_cost_usd < self.budget.max_cost_usd
+                && self.budget.max_steps > 0
                 && approved_reads.iter().any(|spec| spec.name == call.name)
                 && matches!(
                     call.name.as_str(),
                     "read_file" | "search_files" | "read_artifact"
                 ) {
+                if !item.started {
+                    self.emit(EventKind::ToolCallStarted { call: call.clone() })?;
+                }
                 self.tools.dispatch(&call, &read_ctx).await
             } else {
                 let content=if call.name == "update_task_plan" {
@@ -277,19 +693,39 @@ impl LiziRuntime {
             self.record_tool_result(result)?;
         }
         if self.continuing_turn {
+            // Use only persisted receipts, including the results of any local
+            // reads just recovered above. A volatile plan cannot supersede them.
+            let events = self.store.load_events(&self.session_id)?;
+            self.set_task_plan(autonomy::recover_plan(&events));
+            let policy = self.sandbox.policy().clone();
+            let checkpoint_root = self.store.checkpoints_dir(&self.session_id);
+            let control = control.clone();
+            let evidence = tokio::task::spawn_blocking(move || {
+                let history = recovery_receipts(&events);
+                let versions = version_evidence(&events, &policy, &checkpoint_root, &control);
+                let overview = evidence_overview(&history, &versions);
+                format!(
+                    "{overview}\n{}",
+                    json!({"history":history,"current_versions":versions})
+                )
+            })
+            .await?;
             let message = format!(
-                "[恢复执行] {} 请结合已有结果从尚未完成的步骤继续，不重复执行已完成的操作。{}",
+                "[恢复执行] {} 以原用户任务、最新用户纠正和实际回执为准，从未完成步骤继续。不得重复已经成功、被拒绝或结果未知的操作。失败的写入也可能已部分生效，请先核对现状。历史计划仅供参考，历史检查不能确认当前版本；本次版本核查仅证明核查时状态。摘要为运行时证据数据，按需查阅已有结果和产物。{}{}{}",
                 p.details.message,
                 if opts.execution_mode == ExecutionMode::Plan {
                     "当前仅可只读核查，不执行修改和外部操作。"
                 } else {
                     ""
-                }
+                },
+                EVIDENCE_MARKER,
+                evidence,
             );
             self.emit(EventKind::TurnResumed {
                 message: message.clone(),
                 uncertain: p.details.uncertain,
             })?;
+            self.context.set_recovery_context(Some(message.clone()));
             self.context.push_message(Message::user(message));
         }
         Ok(())
@@ -302,6 +738,124 @@ mod tests {
     fn event(kind: EventKind) -> TraceEvent {
         TraceEvent::new("ses_test", None, kind)
     }
+    fn user() -> TraceEvent {
+        event(EventKind::UserMessage {
+            content: "test task".into(),
+            attachments: vec![],
+        })
+    }
+
+    #[test]
+    fn denial_is_exact_scoped_and_ignores_runtime_bindings() {
+        let mut call = ToolCall {
+            id: "original".into(),
+            name: "apply_patch".into(),
+            arguments: json!({"path":"quote.txt","full_content":"synthetic"}),
+        };
+        let mut approved_call = call.clone();
+        approved_call.arguments["expected_sha256"] = json!("internal-binding");
+        approved_call.arguments["expected_resolved_path"] = json!("private-fixture-path");
+        let mut events = vec![
+            user(),
+            event(EventKind::ToolApprovalRequested {
+                request_id: "approval".into(),
+                call: approved_call,
+                preview: None,
+            }),
+            event(EventKind::ToolApprovalResolved {
+                request_id: "approval".into(),
+                decision: ApprovalDecision::Deny,
+            }),
+        ];
+        call.id = "fresh-id".into();
+        assert!(RecoveryDenials::from_events(&events)
+            .denial_for(&call)
+            .is_some());
+        let mut independent = call.clone();
+        independent.arguments["path"] = json!("other.txt");
+        assert!(RecoveryDenials::from_events(&events)
+            .denial_for(&independent)
+            .is_none());
+        events.push(user());
+        assert!(RecoveryDenials::from_events(&events)
+            .denial_for(&call)
+            .is_none());
+    }
+
+    #[test]
+    fn recovery_revision_reports_real_bytes_and_manual_change_without_file_contents() {
+        let root = std::env::temp_dir().join(new_id("lizi_recovery_evidence"));
+        fs::create_dir_all(&root).unwrap();
+        let store = EventStore::default_in_workspace(&root).unwrap();
+        let checkpoint_root = store.checkpoints_dir("ses_test");
+        let path = root.join("fixture.txt");
+        let id = CheckpointManager::new(&checkpoint_root)
+            .write_checked(&path, None, b"synthetic-private-file-data", "fixture")
+            .unwrap();
+        let events = vec![
+            user(),
+            event(EventKind::CheckpointCreated {
+                checkpoint_id: id,
+                path: "fixture.txt".into(),
+                reason: "before apply_patch".into(),
+            }),
+        ];
+        let policy = SandboxPolicy::default_for_workspace(&root).unwrap();
+        let ctrl = RunControl::new();
+        let evidence = version_evidence(&events, &policy, &checkpoint_root, &ctrl);
+        assert_eq!(evidence["files"][0]["status"], "confirmed");
+        assert!(!evidence.to_string().contains("synthetic-private-file-data"));
+        assert_eq!(evidence["files"][0]["path"], "fixture.txt");
+        fs::write(&path, "manual edit").unwrap();
+        let stale = version_evidence(&events, &policy, &checkpoint_root, &ctrl);
+        assert_eq!(stale["files"][0]["status"], "stale_or_manual_change");
+        assert_ne!(
+            stale["files"][0]["expected_sha256"],
+            stale["files"][0]["current_sha256"]
+        );
+        assert!(!stale.to_string().contains("manual edit"));
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(VERSION_FILE_BYTES + 1).unwrap();
+        drop(file);
+        assert_eq!(
+            version_evidence(&events, &policy, &checkpoint_root, &ctrl)["files"][0]["status"],
+            "unverified_size_or_type"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn receipt_summary_is_bounded_and_does_not_copy_result_content() {
+        let mut events = vec![user()];
+        for index in 0..RECEIPTS_PER_STATUS + 4 {
+            events.push(event(EventKind::ToolCallCompleted {
+                result: ToolResult {
+                    call_id: format!("call_{index}"),
+                    tool_name: "exec_cmd".into(),
+                    ok: true,
+                    content: "synthetic_do_not_copy".to_string(),
+                    truncated: false,
+                    total_bytes: 21,
+                    artifact_id: None,
+                    duration_ms: 0,
+                },
+            }));
+        }
+        let evidence = recovery_receipts(&events);
+        assert_eq!(
+            evidence["receipts"]["write_or_action_receipt"]["total"],
+            RECEIPTS_PER_STATUS + 4
+        );
+        assert_eq!(
+            evidence["receipts"]["write_or_action_receipt"]["recent"]
+                .as_array()
+                .unwrap()
+                .len(),
+            RECEIPTS_PER_STATUS
+        );
+        assert!(!evidence.to_string().contains("synthetic_do_not_copy"));
+    }
+
     #[test]
     fn unfinished_write_is_not_retried() {
         let call = ToolCall {

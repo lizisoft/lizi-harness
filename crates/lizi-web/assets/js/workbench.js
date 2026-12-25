@@ -98,8 +98,39 @@ globalThis.LiziWorkbench = (() => {
       row.append(node('span','lz-status '+(step.status==='done'?'ok':step.status==='blocked'?'bad':''),labels[step.status]||step.status),node('div','',step.task||''));
       details.append(row);if(step.evidence)details.append(info(step.evidence));
     }
+    if(Array.isArray(plan.outputs)&&plan.outputs.length)details.append(info('计划交付 · '+plan.outputs.join('、')));
     details.append(info('进度由模型记录，验收结果以实际检查为准。'));
+    // Keep the current plan for this turn. The original plan updates remain in the tool receipts.
+    const previous=[...host.querySelectorAll(':scope > .msg-user, :scope > .v2-plan, :scope > .turn-status[data-outcome]')].at(-1);
+    if(previous?.classList.contains('v2-plan'))previous.remove();
     host.append(details);
+  }
+
+  function drawTaskReview(host, card, review) {
+    const labels={
+      reviewing:'发现未完成事项，正在继续处理',
+      resolved:'已处理自动复核发现的问题',
+      incomplete:'自动复核仍有未完成事项',
+    };
+    if(!Object.hasOwn(labels,review.state))return card;
+    const previousReasons=[...(card?.querySelectorAll('li')||[])].map(item=>item.textContent);
+    const currentReasons=Array.isArray(review.reasons)?review.reasons.filter(reason=>typeof reason==='string'&&reason.trim()):[];
+    const reasons=review.state==='resolved'?[...previousReasons,...currentReasons]:currentReasons;
+    card ||= node('details','task-review');
+    card.dataset.state=review.state;
+    card.open=review.state!=='resolved'&&reasons.length>0;
+    const title=node('summary','');
+    const label=node('span','task-review-label',labels[review.state]);
+    label.setAttribute('role','status');
+    title.append(label);
+    card.replaceChildren(title);
+    if(reasons.length){
+      const list=node('ul','task-review-reasons');
+      for(const reason of new Set(reasons))list.append(node('li','',reason));
+      card.append(list);
+    }
+    host.append(card);
+    return card;
   }
   function draw(host,k,sid) {
     if(k.type==='automatic_check_completed'){
@@ -482,7 +513,7 @@ globalThis.LiziWorkbench = (() => {
       toggle.id='toggleSandbox';box.append(toggle);
     }catch(e){label.textContent=e.message;}
   }
-  return {mount,guard,draw,drawPlan,isEvidence:k=>observed.has(k?.type)};
+  return {mount,guard,draw,drawPlan,drawTaskReview,isEvidence:k=>observed.has(k?.type)};
 })();
 
 globalThis.LiziContinuity = (() => {

@@ -419,6 +419,7 @@ impl EventStore {
                 | EventKind::ToolApprovalResolved { .. }
                 | EventKind::WorkerPlanStarted { .. }
                 | EventKind::WorkerMergeCompleted { .. }
+                | EventKind::TaskReview { .. }
                 | EventKind::AutomaticCheckStarted { .. }
                 | EventKind::AutomaticCheckCompleted { .. }
                 | EventKind::VerifierStarted { .. }

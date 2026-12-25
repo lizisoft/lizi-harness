@@ -55,9 +55,13 @@ struct Args {
     #[arg(long, default_value_t = 7860)]
     port: u16,
 
-    /// 启动时不打开浏览器
+    /// 启动时不打开窗口或浏览器
     #[arg(long)]
     no_open: bool,
+
+    /// 使用系统默认浏览器打开，而不是独立桌面窗口
+    #[arg(long)]
+    browser: bool,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -74,15 +78,25 @@ fn run(args: Args) -> anyhow::Result<()> {
         .enable_all()
         .build()
         .context("无法创建工作台运行环境")?;
-    let studio = runtime.block_on(lizi_web::launch(workspace, args.port))?;
+    let workspace = std::path::absolute(workspace)?;
+    let studio = runtime.block_on(lizi_web::launch(workspace.clone(), args.port))?;
     let Some(server) = studio.server.as_ref() else {
         if !args.no_open {
-            tray::open_url(&studio.url)?;
+            let focused = !args.browser
+                && (0..20).any(|attempt| {
+                    if attempt != 0 {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    tray::focus_existing(&studio.url)
+                });
+            if !focused {
+                tray::open_url(&studio.url)?;
+            }
         }
         return Ok(());
     };
 
-    let tray_result = tray::run(&studio.url, server, args.no_open);
+    let tray_result = tray::run(&studio.url, server, args.no_open, args.browser, &workspace);
     let service_result = runtime.block_on(studio.shutdown());
     runtime.shutdown_timeout(Duration::from_secs(2));
     tray_result?;
@@ -184,6 +198,7 @@ mod tests {
         assert_eq!(defaults.port, 7860);
         assert!(defaults.workspace.is_none());
         assert!(!defaults.no_open);
+        assert!(!defaults.browser);
 
         let args = Args::try_parse_from([
             "lizi-studio",
@@ -192,11 +207,13 @@ mod tests {
             "--port",
             "0",
             "--no-open",
+            "--browser",
         ])
         .unwrap();
         assert_eq!(args.workspace.as_deref(), Some(Path::new(r"C:\工作 空间")));
         assert_eq!(args.port, 0);
         assert!(args.no_open);
+        assert!(args.browser);
     }
 
     #[test]

@@ -55,9 +55,17 @@ jobs:
           Copy-Item target/release/lizi.exe dist/lizi.exe -Force
           Copy-Item target/release/lizi-studio.exe dist/lizi-studio.exe -Force
 
+      - name: Package VS Code extension (.vsix)
+        shell: pwsh
+        run: |
+          $extension = Get-Content -Raw -Encoding UTF8 editors/vscode/package.json | ConvertFrom-Json
+          $vsix = "dist/release/$($extension.name)-$($extension.version).vsix"
+          python scripts/package-vsix.py --output $vsix
+          "VSIX_PATH=$vsix" >> $env:GITHUB_ENV
+
       - name: Package Windows installer and portable zip
         shell: pwsh
-        run: ./scripts/package-windows.ps1 -SkipBuild -RequireInstaller
+        run: ./scripts/package-windows.ps1 -SkipBuild -RequireInstaller -VsixPath $env:VSIX_PATH
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -160,16 +168,20 @@ jobs:
           ### Windows (x64)
           - **安装版（推荐）**：下载 `Lizi-Studio-*-windows-x64-setup.exe`，双击按向导安装（支持开始菜单和桌面快捷方式）。
           - **便携版**：下载 `Lizi-Studio-*-windows-x64.zip`，解压后双击 `dist\lizi-studio.exe` 或 `start-lizi.bat`。
-          - 关闭浏览器页面后，可在右下角系统托盘图标重新打开或退出服务。
+          - 启动后会直接打开独立桌面窗口（基于系统 WebView2；若未安装运行时会自动改用默认浏览器，也可加 `--browser` 强制用浏览器打开）。
+          - 点击窗口右上角 `×` 会隐藏到右下角系统托盘，点击托盘图标可重新唤起窗口，右键菜单支持「在浏览器中打开」「复制地址」「退出服务」。
 
           ### macOS (Apple Silicon + Intel 通用版，macOS 11+)
           - 下载 `Lizi-Studio-*-macos-universal.dmg`，打开后将 `Lizi Studio.app` 拖入 `Applications（应用程序）`。
-          - 启动后，屏幕顶部菜单栏右侧会出现「栗子」图标，点击可重新打开工作台、复制地址或退出服务。
+          - 启动后会直接打开独立桌面窗口（基于系统 WKWebView）；关闭窗口会隐藏到顶部菜单栏「栗子」图标，点击菜单栏图标或程序坞图标即可重新唤起，菜单里也支持「在浏览器中打开」「复制地址」「退出服务」。
           - **未公证应用首次打开提示**：若提示“无法验证开发者”或“已损坏”，请双击 DMG 里的 `首次打开-允许运行.command`，或在终端执行：
             ```bash
             xattr -dr com.apple.quarantine "/Applications/Lizi Studio.app"
             open "/Applications/Lizi Studio.app"
             ```
+
+          ### VS Code 扩展
+          - 随 Release 附带 `lizi-engineering-*.vsix`，可在 VS Code 中通过「从 VSIX 安装…」直接安装，与本机栗子工作台联动查询符号、语言服务与差异。
 
           ### 数据保存位置
           - **Windows 安装版**：`%LOCALAPPDATA%\LiziHarness`
