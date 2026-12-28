@@ -9,9 +9,10 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::Mutex;
 
+const MAX_RESPONSE_LINE_BYTES: u64 = 8 * 1024 * 1024;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -60,7 +61,7 @@ pub struct McpToolInfo {
 }
 
 struct McpTransport {
-    _child: lizi_sandbox::IsolatedStdio,
+    _child: Option<lizi_sandbox::IsolatedStdio>,
     stdin: Box<dyn AsyncWrite + Send + Unpin>,
     stdout: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
     next_id: u64,
@@ -69,7 +70,7 @@ struct McpTransport {
 /// Stdio JSON-RPC 2.0 MCP client backed by a child process (`kill_on_drop(true)`).
 pub struct McpClient {
     server_name: String,
-    transport: Mutex<McpTransport>,
+    transport: Mutex<Option<McpTransport>>,
 }
 
 impl McpClient {
@@ -98,12 +99,12 @@ impl McpClient {
 
         let client = Self {
             server_name: config.name.clone(),
-            transport: Mutex::new(McpTransport {
-                _child: child,
+            transport: Mutex::new(Some(McpTransport {
+                _child: Some(child),
                 stdin,
                 stdout: BufReader::new(stdout),
                 next_id: 1,
-            }),
+            })),
         };
 
         // 1. Send `initialize` request
@@ -139,6 +140,11 @@ impl McpClient {
 
     pub fn server_name(&self) -> &str {
         &self.server_name
+    }
+
+    /// A busy connection is still reusable; only a failed exchange leaves an empty slot.
+    pub fn is_usable(&self) -> bool {
+        self.transport.try_lock().map_or(true, |slot| slot.is_some())
     }
 
     /// Discover all tools advertised by this MCP server via `tools/list`.
@@ -180,10 +186,15 @@ impl McpClient {
         let mut line = serde_json::to_string(&notif)?;
         line.push('\n');
 
-        let mut guard = self.transport.lock().await;
-        guard.stdin.write_all(line.as_bytes()).await?;
-        guard.stdin.flush().await?;
-        Ok(())
+        tokio::time::timeout(DEFAULT_RPC_TIMEOUT, async {
+            let mut slot = self.transport.lock().await;
+            let mut transport = slot.take().context("MCP transport unavailable")?;
+            transport.write_line(&line).await?;
+            *slot = Some(transport);
+            Ok(())
+        })
+        .await
+        .context("MCP notification timed out")?
     }
 
     async fn send_request(
@@ -192,9 +203,31 @@ impl McpClient {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value> {
-        let mut guard = self.transport.lock().await;
-        let req_id = guard.next_id;
-        guard.next_id += 1;
+        let response = tokio::time::timeout(timeout, async {
+            let mut slot = self.transport.lock().await;
+            // Cancellation or I/O failure drops the child, never replay a partial call.
+            let mut transport = slot.take().context("MCP transport unavailable")?;
+            let response = transport.request(method, params).await?;
+            *slot = Some(transport);
+            Ok::<_, anyhow::Error>(response)
+        })
+        .await
+        .with_context(|| format!("MCP '{}' timed out after {}s", method, timeout.as_secs()))??;
+        // A matched JSON-RPC error is a complete exchange, not a broken stream.
+        extract_rpc_result(response)
+    }
+}
+
+impl McpTransport {
+    async fn write_line(&mut self, line: &str) -> Result<()> {
+        self.stdin.write_all(line.as_bytes()).await?;
+        self.stdin.flush().await?;
+        Ok(())
+    }
+
+    async fn request(&mut self, method: &str, params: Option<Value>) -> Result<JsonRpcResponse> {
+        let req_id = self.next_id;
+        self.next_id += 1;
 
         let req = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
@@ -205,59 +238,33 @@ impl McpClient {
         let mut line = serde_json::to_string(&req)?;
         line.push('\n');
 
-        guard.stdin.write_all(line.as_bytes()).await?;
-        guard.stdin.flush().await?;
+        self.write_line(&line).await?;
 
-        let read_fut = async {
-            let mut buf = String::new();
-            loop {
-                buf.clear();
-                let n = guard.stdout.read_line(&mut buf).await?;
-                if n == 0 {
-                    return Err(anyhow!(
-                        "MCP server '{}' closed stdout before responding to '{}' (id={})",
-                        self.server_name,
-                        method,
-                        req_id
-                    ));
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            let n = (&mut self.stdout)
+                .take(MAX_RESPONSE_LINE_BYTES + 1)
+                .read_line(&mut buf)
+                .await?;
+            anyhow::ensure!(n as u64 <= MAX_RESPONSE_LINE_BYTES, "MCP response line too long");
+            anyhow::ensure!(buf.ends_with('\n'), "MCP server closed stdout mid-exchange");
+            if let Ok(resp) = parse_jsonrpc_response(buf.trim()) {
+                if response_matches_id(&resp, req_id) {
+                    return Ok(resp);
                 }
-                let trimmed = buf.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(resp) = parse_jsonrpc_response(trimmed) else {
-                    // Skip non-JSON diagnostic lines emitted on stdout
-                    continue;
-                };
-                if !response_matches_id(&resp, req_id) {
-                    // Ignore server-initiated notifications or unrelated IDs
-                    continue;
-                }
-                return extract_rpc_result(resp);
             }
-        };
-
-        tokio::time::timeout(timeout, read_fut).await.map_err(|_| {
-            anyhow!(
-                "MCP server '{}' timed out after {}s waiting for '{}'",
-                self.server_name,
-                timeout.as_secs(),
-                method
-            )
-        })?
+            // Even a continuous stream of diagnostics must yield to the deadline.
+            tokio::task::yield_now().await;
+        }
     }
 }
 
 /// Parse a single newline-delimited JSON-RPC 2.0 response line.
 pub fn parse_jsonrpc_response(line: &str) -> Result<JsonRpcResponse> {
     let resp: JsonRpcResponse = serde_json::from_str(line)
-        .with_context(|| format!("invalid JSON-RPC message: {}", line))?;
-    if resp.jsonrpc != "2.0" {
-        return Err(anyhow!(
-            "unsupported jsonrpc version '{}', expected '2.0'",
-            resp.jsonrpc
-        ));
-    }
+        .map_err(|_| anyhow!("invalid JSON-RPC message"))?;
+    anyhow::ensure!(resp.jsonrpc == "2.0", "unsupported JSON-RPC version");
     Ok(resp)
 }
 
@@ -273,15 +280,8 @@ pub fn response_matches_id(resp: &JsonRpcResponse, expected_id: u64) -> bool {
 /// Extract the `result` payload from a JSON-RPC 2.0 response or surface its `error`.
 pub fn extract_rpc_result(resp: JsonRpcResponse) -> Result<Value> {
     if let Some(err) = resp.error {
-        return match err.data {
-            Some(data) => Err(anyhow!(
-                "JSON-RPC error {}: {} ({})",
-                err.code,
-                err.message,
-                data
-            )),
-            None => Err(anyhow!("JSON-RPC error {}: {}", err.code, err.message)),
-        };
+        // Server messages and data can echo credentials or arguments.
+        return Err(anyhow!("JSON-RPC error {}", err.code));
     }
     Ok(resp.result.unwrap_or(Value::Null))
 }
@@ -329,6 +329,7 @@ pub fn format_call_tool_result(tool_name: &str, result: &Value) -> Result<String
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    anyhow::ensure!(!is_error, "MCP tool '{}' reported an error", tool_name);
     let text = if let Some(blocks) = result.get("content").and_then(|v| v.as_array()) {
         let mut parts = Vec::with_capacity(blocks.len());
         for block in blocks {
@@ -369,11 +370,7 @@ pub fn format_call_tool_result(tool_name: &str, result: &Value) -> Result<String
         result.to_string()
     };
 
-    if is_error {
-        Err(anyhow!("MCP tool '{}' error: {}", tool_name, text))
-    } else {
-        Ok(text)
-    }
+    Ok(text)
 }
 
 /// Wraps a discovered remote MCP tool as a first-class Lizi `Tool`
@@ -568,6 +565,55 @@ mod tests {
         }
     }
 
+    fn test_client(
+        stdin: impl AsyncWrite + Send + Unpin + 'static,
+        stdout: impl AsyncRead + Send + Unpin + 'static,
+    ) -> McpClient {
+        McpClient {
+            server_name: "fixture".into(),
+            transport: Mutex::new(Some(McpTransport {
+                _child: None,
+                stdin: Box::new(stdin),
+                stdout: BufReader::new(Box::new(stdout)),
+                next_id: 1,
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_write_and_read_time_out_without_replay() {
+        for capacity in [1, 1024] {
+            let (pipe, mut peer) = tokio::io::duplex(capacity);
+            let (read, write) = tokio::io::split(pipe);
+            let client = test_client(write, read);
+            let err = client.send_request("tools/call", None, Duration::from_millis(50))
+                .await.unwrap_err();
+            assert!(err.to_string().contains("timed out"));
+            assert!(!client.is_usable());
+            assert!(client.list_tools().await.is_err());
+            let mut sent = String::new();
+            peer.read_to_string(&mut sent).await.unwrap();
+            assert_eq!(sent.lines().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_notification_and_invalid_frames_discard_transport() {
+        let (write, _peer) = tokio::io::duplex(1);
+        let client = test_client(write, tokio::io::empty());
+        let notify = client.send_notification("notifications/initialized", None);
+        assert!(tokio::time::timeout(Duration::from_millis(50), notify).await.is_err());
+        assert!(!client.is_usable());
+
+        let client = test_client(tokio::io::sink(), tokio::io::repeat(b'x'));
+        let err = client.list_tools().await.unwrap_err();
+        assert!(err.root_cause().to_string().contains("line too long"));
+        assert!(!client.is_usable());
+        let client = test_client(tokio::io::sink(), tokio::io::empty());
+        assert!(client.list_tools().await.is_err());
+        assert!(!client.is_usable());
+    }
+
     #[test]
     fn parse_valid_jsonrpc_result_and_error() {
         let ok_line = r#"{"jsonrpc":"2.0","id":7,"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}}}}]}}"#;
@@ -588,7 +634,7 @@ mod tests {
         assert!(response_matches_id(&err_resp, 9));
         let err = extract_rpc_result(err_resp).unwrap_err().to_string();
         assert!(err.contains("-32601"));
-        assert!(err.contains("Method not found"));
+        assert!(!err.contains("Method not found"));
     }
 
     #[test]
@@ -615,6 +661,6 @@ mod tests {
             "isError": true
         });
         let err = format_call_tool_result("demo", &err_payload).unwrap_err();
-        assert!(err.to_string().contains("permission denied"));
+        assert!(!err.to_string().contains("permission denied"));
     }
 }

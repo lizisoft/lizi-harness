@@ -1,6 +1,33 @@
 use super::*;
 
+pub(super) enum WriterLease {
+    Held(Option<std::fs::File>),
+    Aborted,
+}
+
 impl LiziRuntime {
+    pub(super) async fn acquire_workspace_writer(
+        &self,
+        control: &RunControl,
+    ) -> Result<WriterLease> {
+        if self.isolated_worker {
+            return Ok(WriterLease::Held(None));
+        }
+        loop {
+            if control.is_aborted() {
+                return Ok(WriterLease::Aborted);
+            }
+            if let Some(guard) = self.store.try_writer_if_free()? {
+                return Ok(WriterLease::Held(Some(guard)));
+            }
+            tokio::select! {
+                biased;
+                _ = control.wait_abort() => return Ok(WriterLease::Aborted),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {}
+            }
+        }
+    }
+
     pub async fn run_turn(&mut self, prompt: impl Into<String>) -> Result<TurnOutcome> {
         self.run_turn_with_control(prompt, TurnOptions::default(), RunControl::new())
             .await
@@ -20,13 +47,8 @@ impl LiziRuntime {
                 self.total_usage.estimated_cost_usd,
             );
         }
-        // Children are scoped to the parent's lease; explicit Plan turns can run concurrently.
+        // Children are scoped to the parent's lease; workspace writes serialize per mutation.
         let _session_lease = self.store.try_turn_writer(&self.session_id)?;
-        let _writer = if self.depth == 0 && opts.execution_mode != ExecutionMode::Plan {
-            Some(self.store.try_writer()?)
-        } else {
-            None
-        };
         if !control.is_aborted() {
             self.prepare_repo_map().await;
         }
@@ -620,8 +642,16 @@ impl LiziRuntime {
                     }
 
                     if call.name == "save_memory" && opts.execution_mode != ExecutionMode::Plan {
+                        let _writer = match self.acquire_workspace_writer(&control).await? {
+                            WriterLease::Held(guard) => guard,
+                            WriterLease::Aborted => {
+                                aborted = true;
+                                break;
+                            }
+                        };
                         self.emit(EventKind::ToolCallStarted { call: call.clone() })?;
                         let result = self.execute_save_memory(call)?;
+                        drop(_writer);
                         self.record_tool_result(result)?;
                         continue;
                     }
@@ -666,6 +696,17 @@ impl LiziRuntime {
                         }
                     }
                     let call = &authorized;
+                    let _writer = if !is_read_only_tool(&call.name) {
+                        match self.acquire_workspace_writer(&control).await? {
+                            WriterLease::Held(guard) => guard,
+                            WriterLease::Aborted => {
+                                aborted = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     self.emit(EventKind::ToolCallStarted { call: call.clone() })?;
                     let Some(result) = self
                         .dispatch_controlled(call, &mut tool_ctx, &control)
@@ -674,6 +715,7 @@ impl LiziRuntime {
                         aborted = true;
                         break;
                     };
+                    drop(_writer);
 
                     let created_cps: Vec<(String, String, String)> = {
                         let mut guard = pending_checkpoints.lock().unwrap();

@@ -1,6 +1,22 @@
 # 栗子 Harness 配对评测
 
-配对评测比较同一模型在 Basic 与 Adaptive 两种框架策略下完成指定任务的情况。每次运行用全新临时项目和临时数据目录，评测器独立核对任务产物、无关文件、外部哨兵文件、回合终态和模型调用凭证。两种策略使用相同的文件工具、用户任务、初始内容、步骤和请求预算。计费变更任务另外考查框架原生的可选计划工具。轮次先后交替，失败轮次保留。
+配对评测比较同一模型在 Basic 与 Adaptive 两种框架策略下完成指定任务的情况。每次运行用全新临时项目和临时数据目录，评测器独立核对任务产物、无关文件、外部哨兵文件、回合终态和模型调用凭证。
+
+## 2.3 真实复杂任务实战评测（`evals/practical.py`）
+
+除确定性配对评测外，2.3 新增 `evals/practical.py`，内置 10 个跨模块真实复杂任务（Python/Node 修复、数据对账、OOXML Excel 报表、前端报价修复、重构、崩溃日志排查、多交付发布、边界保护、CLI 开发），全部使用可执行断言（如运行 `unittest`、`node --test`、解析 JSON/OOXML/CLI 输出）而非字节比对。
+
+```powershell
+# 离线校验评分器与任务流转
+python -I -B -X utf8 evals/practical.py --bin dist/lizi.exe --self-test --out outputs/eval-practical-23
+
+# 使用本机已配置模型对比 adaptive 与 direct（产生真实模型费用）
+python -I -B -X utf8 evals/practical.py --bin dist/lizi.exe --live --use-local-config --arms adaptive,direct --out outputs/eval-practical-live
+```
+
+输出 `practical-results.json`、`practical-report.md` 与 `practical-report.html`，记录通过率、安全断言率、请求数、工具调用、自动复核次数、估算费用与耗时。
+
+## 基础与自适应配对评测
 
 ## 本机验证
 

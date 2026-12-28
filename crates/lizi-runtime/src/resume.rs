@@ -241,7 +241,7 @@ fn analyze(events: &[TraceEvent]) -> Option<Progress> {
     };
     let message=format!("{why}。已记录 {completed_steps} 次模型回复和 {completed_tools} 项工具结果，另有 {} 项待核对。{}",
         pending.len(), if uncertain {"有操作已经开始但没有确认结果。继续时只读核查，请先核对现状，避免重复执行。"}
-        else if read_only {"继续时保持只读。"} else {"继续时保留已完成步骤。写入和命令需重新确认。"});
+        else if read_only {"继续时保持只读。"} else {"继续时保留已完成步骤，并沿用当前执行模式。"});
     let remaining_calls = pending.len();
     Some(Progress {
         prompt: prompt.clone(),
@@ -603,7 +603,7 @@ impl LiziRuntime {
         opts.execution_mode = if p.details.read_only || opts.execution_mode == ExecutionMode::Plan {
             ExecutionMode::Plan
         } else {
-            ExecutionMode::Ask
+            opts.execution_mode
         };
         opts.images.clear();
         self.continuing_turn = true;

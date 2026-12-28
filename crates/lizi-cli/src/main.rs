@@ -64,6 +64,7 @@ impl MapMode {
 enum AutonomyChoice {
     Basic,
     Adaptive,
+    Direct,
 }
 
 #[derive(clap::Args, Default)]
@@ -282,6 +283,7 @@ async fn main() -> Result<ExitCode> {
                 tuning.mode = match choice {
                     AutonomyChoice::Basic => AutonomyMode::Basic,
                     AutonomyChoice::Adaptive => AutonomyMode::Adaptive,
+                    AutonomyChoice::Direct => AutonomyMode::Direct,
                 };
             }
             let max_steps = max_steps.unwrap_or(cfg.max_steps);
@@ -300,7 +302,12 @@ async fn main() -> Result<ExitCode> {
             } else {
                 lizi_protocol::SandboxMode::OsNative
             };
-            let instruction=Some(format!("{}\nShell: {}. Use its syntax and relative paths. Sandbox: {sandbox_mode:?}. Use apply_patch for tracked edits.{}", lizi_runtime::DEFAULT_SYSTEM_PROMPT,lizi_sandbox::sandbox_shell_name(sandbox_mode),cfg.reply_language.instruction()));
+            let base_prompt = if tuning.mode == AutonomyMode::Direct {
+                lizi_runtime::DIRECT_SYSTEM_PROMPT
+            } else {
+                lizi_runtime::DEFAULT_SYSTEM_PROMPT
+            };
+            let instruction=Some(format!("{}\nShell: {}. Use its syntax and relative paths. Sandbox: {sandbox_mode:?}. Use apply_patch for tracked edits.{}", base_prompt,lizi_sandbox::sandbox_shell_name(sandbox_mode),cfg.reply_language.instruction()));
             let instruction =
                 instruction.map(|text| text + &preset.map(|p| p.prompt()).unwrap_or_default());
             let llm = build_provider(

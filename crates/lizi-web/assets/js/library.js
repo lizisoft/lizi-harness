@@ -164,7 +164,12 @@ globalThis.LiziLibrary = (() => {
       permit.append(modelAccess, document.createTextNode(' 允许对话模型检索命中的片段'));
       const importButton = button('导入或刷新索引', async () => {
         if (!path.value.trim()) { notify('请输入项目内的文档或文件夹路径。', true); return; }
-        if (modelAccess.checked && !confirm('允许当前项目的对话模型使用这些片段？命中的文本可能发送给已配置的对话模型服务。')) return;
+        if (modelAccess.checked) {
+          const ok = globalThis.LiziAsk
+            ? await globalThis.LiziAsk('允许当前项目的对话模型使用这些片段？命中的文本可能发送给已配置的对话模型服务。', { title: '允许模型检索' })
+            : confirm('允许当前项目的对话模型使用这些片段？命中的文本可能发送给已配置的对话模型服务。');
+          if (!ok) return;
+        }
         notify('正在提取文档并更新索引…');
         importReport.replaceChildren();
         try {
@@ -232,7 +237,10 @@ globalThis.LiziLibrary = (() => {
         field('回环地址', endpoint), field('模型', model),
         row(button('启用本地语义向量', async () => {
           try {
-            if (!confirm('启用后，导入文档和搜索查询会发送到此本机向量服务。是否继续？')) return;
+            const ok = globalThis.LiziAsk
+              ? await globalThis.LiziAsk('启用后，导入文档和搜索查询会发送到此本机向量服务。是否继续？', { title: '启用本地语义向量' })
+              : confirm('启用后，导入文档和搜索查询会发送到此本机向量服务。是否继续？');
+            if (!ok) return;
             await post('/api/library/embedding', {config: {endpoint: endpoint.value.trim(), model: model.value.trim()}});
             notify('已保存本地向量服务配置。重新导入文档即可生成向量。');
             await reload();
@@ -261,7 +269,12 @@ globalThis.LiziLibrary = (() => {
           item.append(details);
           item.append(row(button('复制来源路径', () => copyText(doc.source, notify)), button(doc.model_access ? '撤销模型授权' : '授权模型检索', async () => {
             try {
-              if (!doc.model_access && !confirm('允许对话模型检索此文档？命中片段可能发送给已配置的对话模型服务。')) return;
+              if (!doc.model_access) {
+                const ok = globalThis.LiziAsk
+                  ? await globalThis.LiziAsk('允许对话模型检索此文档？命中片段可能发送给已配置的对话模型服务。', { title: '允许模型检索' })
+                  : confirm('允许对话模型检索此文档？命中片段可能发送给已配置的对话模型服务。');
+                if (!ok) return;
+              }
               await post('/api/library/documents/' + encodeURIComponent(doc.id) + '/access',
                 {expected_sha256: doc.source_sha256, model_access: !doc.model_access});
               notify('文档模型检索权限已更新。');
@@ -269,7 +282,10 @@ globalThis.LiziLibrary = (() => {
               await reload();
             } catch(error) { notify(error.message, true); }
           }), button('移除索引', async () => {
-            if (!confirm('从知识库删除此文档的索引和片段？原始文件将保留。')) return;
+            const ok = globalThis.LiziAsk
+              ? await globalThis.LiziAsk('从知识库删除此文档的索引和片段？原始文件将保留。', { title: '移除文档索引', confirmText: '移除', danger: true })
+              : confirm('从知识库删除此文档的索引和片段？原始文件将保留。');
+            if (!ok) return;
             try {
               await post('/api/library/documents/' + encodeURIComponent(doc.id) + '/remove',
                 {expected_sha256: doc.source_sha256});
@@ -324,7 +340,10 @@ globalThis.LiziLibrary = (() => {
               text.rows = 7;
               text.maxLength = 6000;
               version.append(text,row(button('确认并启用', async () => {
-                if (!confirm('确认该技能用于今后相关任务的模型上下文？')) return;
+                const ok = globalThis.LiziAsk
+                  ? await globalThis.LiziAsk('确认该技能用于今后相关任务的模型上下文？', { title: '启用技能' })
+                  : confirm('确认该技能用于今后相关任务的模型上下文？');
+                if (!ok) return;
                 try {
                   await post('/api/library/skills/' + encodeURIComponent(skill.id) + '/review',
                     {revision_id: rev.id, accept: true, content: text.value, expected_active_revision: skill.active_revision});

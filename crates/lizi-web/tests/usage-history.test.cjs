@@ -95,7 +95,8 @@ function loadApp(responses = {}) {
     return {
       formatUsage, timeline, session, sessions, conversation, cleanPathDisplay, profileReady,
       shouldShowModelOnboarding, syncWelcomeOnboarding, activeProfile,
-      resolveModelEffortSpec, clampEffortForSpec, syncEffortControl,
+      resolveModelEffortSpec, clampEffortForSpec, syncEffortControl, visibleModelsForProfile,
+      renderModelPopover, renderMarkdown: rendering.renderMarkdown,
       setConfig: (value) => { config = value; },
       setDetail: (value) => { config.output_detail = value; },
     };
@@ -731,4 +732,176 @@ test('streams reasoning and text deltas, wires copy buttons once, and skips git 
   assert.ok(inner.children.some((el) => el.className === 'msg-assistant-wrap'));
   assert.match(inner.children.find((el) => el.className === 'msg-assistant-wrap').children[1].innerHTML, /你好，这是回复。/);
   assert.equal(requests.some((req) => req.url === '/api/git/diff'), false);
+});
+
+test('clicking session row opens it, ignores ops clicks, and rolls back state on fetch error', async () => {
+  let failSecond = false;
+  const { app, getElementById, requests } = loadApp({
+    '/api/sessions?archived=false': {
+      sessions: [
+        { session_id: 's1', title: '会话一', archived: false },
+        { session_id: 's2', title: '会话二', archived: false },
+      ],
+    },
+    '/api/sessions/s1/events': { events: [{ kind: { type: 'user_message', content: 'hi' } }] },
+    '/api/sessions/s2/events': () => {
+      if (failSecond) return { ok: false, json: async () => ({ error: '读取出错' }) };
+      return { ok: true, json: async () => ({ events: [] }) };
+    },
+  });
+  await app.sessions.loadSessions();
+  const [, row1, row2] = getElementById('sessionList').children;
+
+  // Click inside .session-ops should be ignored.
+  await row1.listeners.get('click')({ target: { closest: (sel) => (sel.includes('.session-ops') ? {} : null) } });
+  assert.equal(app.session.id, null);
+  assert.equal(requests.length, 1);
+
+  // Click on the row opens s1.
+  await row1.listeners.get('click')({ target: { closest: () => null } });
+  assert.equal(app.session.id, 's1');
+  assert.equal(getElementById('chatTitle').textContent, '会话一');
+  assert.equal(requests.length, 2);
+
+  // Failing s2 fetch restores s1 and shows error toast.
+  failSecond = true;
+  await row2.listeners.get('click')({ target: { closest: () => null } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.session.id, 's1');
+  assert.equal(app.session.title, '会话一');
+  assert.equal(getElementById('chatTitle').textContent, '会话一');
+  assert.equal(getElementById('toast').textContent, '读取出错');
+});
+
+test('buildReplyFooter includes SVG icons for copy, fork, and usage buttons', () => {
+  const { app } = loadApp();
+  const footer = app.timeline.buildReplyFooter('回复内容', usage, 1000);
+  assert.match(footer.innerHTML, /data-act="copy"[\s\S]*?<svg[\s\S]*?复制/);
+  assert.match(footer.innerHTML, /data-act="fork"[\s\S]*?<svg[\s\S]*?分叉/);
+  assert.match(footer.innerHTML, /data-act="usage"[\s\S]*?<svg[\s\S]*?用量/);
+  assert.match(footer.children[0].textContent, /50\.0 tok\/s/);
+});
+
+test('visibleModelsForProfile falls back to available_models and always keeps current model', () => {
+  const { app } = loadApp();
+  const profile = {
+    id: 'openai',
+    model: 'gpt-5.4',
+    available_models: ['gpt-5.4', 'gpt-5-mini', 'gpt-4.1', 'o3'],
+    visible_models: [],
+  };
+  assert.deepEqual(Array.from(app.visibleModelsForProfile(profile)), ['gpt-5.4', 'gpt-5-mini', 'gpt-4.1', 'o3']);
+
+  const curated = { ...profile, visible_models: ['gpt-5-mini', 'o3', 'o3'] };
+  assert.deepEqual(Array.from(app.visibleModelsForProfile(curated)), ['gpt-5.4', 'gpt-5-mini', 'o3']);
+});
+
+test('can switch to another session while a stream is running and reattach without losing progress', async () => {
+  const sse = (type, data) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+  const chunk1 = Buffer.from([
+    sse('meta', { session_id: 'live_a' }),
+    sse('trace', { kind: verifyEvents[0] }),
+  ].join(''));
+  const chunk2 = Buffer.from([
+    sse('trace', { kind: verifyEvents[3] }),
+    sse('trace', { kind: { type: 'turn_completed', status: 'unverified' } }),
+    sse('done', { status: 'unverified', usage }),
+  ].join(''));
+  let releaseMid;
+  const midReady = new Promise((resolve) => { releaseMid = resolve; });
+  let releaseEnd;
+  const endReady = new Promise((resolve) => { releaseEnd = resolve; });
+  let cursor = 0;
+
+  const { app, getElementById } = loadApp({
+    '/api/chat/stream': () => ({
+      ok: true,
+      body: {
+        getReader: () => ({
+          read: async () => {
+            cursor += 1;
+            if (cursor === 1) return { value: chunk1, done: false };
+            if (cursor === 2) { await midReady; return { value: chunk2, done: false }; }
+            await endReady;
+            return { done: true };
+          },
+          cancel: async () => {},
+        }),
+      },
+    }),
+    '/api/sessions/s2/events': {
+      events: [{ kind: { type: 'user_message', content: '会话二历史' } }],
+      running: false,
+      interruption: null,
+    },
+    '/api/sessions?archived=false': { sessions: [] },
+    '/api/git/diff': { files: [] },
+  });
+
+  app.setDetail('concise');
+  getElementById('promptInput').value = '会话一任务';
+  app.conversation.handlePrimarySubmit();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(app.session.id, 'live_a');
+  assert.equal(app.conversation.isStreaming(), true);
+  assert.equal(app.conversation.isSessionStreaming('live_a'), true);
+  assert.equal(app.conversation.hasAnyStreaming(), true);
+
+  // Switch to session s2 while live_a is still streaming.
+  await app.sessions.openSession('s2', '会话二');
+  assert.equal(app.session.id, 's2');
+  assert.equal(app.conversation.isStreaming(), false);
+  assert.equal(app.conversation.isSessionStreaming('live_a'), true);
+  assert.equal(app.session.events.length, 1);
+
+  // Emit remaining trace events for live_a while s2 is open.
+  releaseMid();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.session.id, 's2');
+  assert.equal(app.session.events.length, 1);
+
+  // Reattach live_a while its stream is still open (before EOF) and finish cleanly.
+  await app.sessions.openSession('live_a', '会话一任务');
+  assert.equal(app.session.id, 'live_a');
+  assert.equal(app.conversation.isStreaming(), true);
+  assert.ok(app.session.events.length >= 3);
+
+  releaseEnd();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.conversation.isStreaming(), false);
+  assert.equal(app.conversation.hasAnyStreaming(), false);
+  const inner = getElementById('timeline').children[0];
+  assert.ok(inner);
+  assert.ok(inner.children.some((el) => String(el.className).includes('turn-status')));
+});
+
+test('renderMarkdown wraps tables in .md-table-wrap for safe horizontal scrolling', () => {
+  const { app } = loadApp();
+  const htmlOut = app.renderMarkdown('| 模块 | 作用 |\n| --- | --- |\n| lizi-sandbox | 沙箱 |');
+  assert.match(htmlOut, /^<div class="md-table-wrap"><table>[\s\S]*<\/table><\/div>$/);
+});
+
+test('renderModelPopover pins current model first and places manage button in footer', () => {
+  const { app, getElementById } = loadApp();
+  app.setConfig({
+    active_profile_id: 'openai',
+    profiles: [{
+      id: 'openai',
+      label: 'OpenAI',
+      provider: 'openai',
+      model: 'gpt-6.3-astra',
+      available_models: ['chat-latest', 'gpt-4.1', 'gpt-4.1-mini', 'gpt-6.3-astra'],
+      visible_models: [],
+    }],
+  });
+  app.renderModelPopover();
+  const list = getElementById('popModelList');
+  const footer = getElementById('popModelFooter');
+  assert.ok(list.children.length === 4);
+  assert.match(list.children[0].innerHTML, /gpt-6\.3-astra/);
+  assert.match(list.children[0].className, /\bactive\b/);
+  assert.equal(footer.classList.contains('hidden'), false);
+  assert.equal(footer.children.length, 1);
+  assert.match(footer.children[0].textContent, /筛选常用展示模型/);
 });

@@ -60,13 +60,13 @@ const rendering = (() => {
           r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
         const headers = parseRow(line);
         i++;
-        let tbl = '<table><thead><tr>' + headers.map((h) => `<th>${inline(h)}</th>`).join('') + '</tr></thead><tbody>';
+        let tbl = '<div class="md-table-wrap"><table><thead><tr>' + headers.map((h) => `<th>${inline(h)}</th>`).join('') + '</tr></thead><tbody>';
         while (i + 1 < lines.length && lines[i + 1].trim().includes('|') && lines[i + 1].trim() !== '') {
           i++;
           const cols = parseRow(lines[i]);
           tbl += '<tr>' + cols.map((c) => `<td>${inline(c)}</td>`).join('') + '</tr>';
         }
-        tbl += '</tbody></table>';
+        tbl += '</tbody></table></div>';
         html += tbl;
         continue;
       }

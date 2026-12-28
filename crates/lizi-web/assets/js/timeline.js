@@ -182,9 +182,9 @@ function createTimeline({
     if (usage) parts.push(formatUsage(usage));
 
     foot.innerHTML = `
-      <button class="mf-btn" data-act="copy" title="复制回复">复制</button>
-      <button class="mf-btn" data-act="fork" title="从此对话分叉出新分支">分叉</button>
-      ${parts.length ? '<button class="mf-btn" data-act="usage" type="button" aria-expanded="false">用量</button>' : ''}
+      <button class="mf-btn" data-act="copy" title="复制回复"><span class="mf-icon" aria-hidden="true">${ICONS.copy}</span><span>复制</span></button>
+      <button class="mf-btn" data-act="fork" title="从此对话分叉出新分支"><span class="mf-icon" aria-hidden="true">${ICONS.fork}</span><span>分叉</span></button>
+      ${parts.length ? `<button class="mf-btn" data-act="usage" type="button" aria-expanded="false" title="查看令牌与费用用量"><span class="mf-icon" aria-hidden="true">${ICONS.usage}</span><span>用量</span></button>` : ''}
     `;
 
     if (parts.length) {
@@ -192,16 +192,25 @@ function createTimeline({
       stats.className = 'mf-stat';
       stats.textContent = parts.join(' · ');
       foot.appendChild(stats);
-      const toggle=foot.querySelector('[data-act="usage"]');
-      toggle.addEventListener('click',()=>{
-        const open=foot.classList.toggle('show-usage');
-        toggle.setAttribute('aria-expanded',String(open));
+      const toggle = foot.querySelector('[data-act="usage"]');
+      toggle.addEventListener('click', () => {
+        const open = foot.classList.toggle('show-usage');
+        toggle.setAttribute('aria-expanded', String(open));
       });
     }
 
-    foot.querySelector('[data-act="copy"]').addEventListener('click', () => {
+    const copyBtn = foot.querySelector('[data-act="copy"]');
+    let copyTimer = null;
+    copyBtn.addEventListener('click', () => {
       navigator.clipboard?.writeText(rawText || '');
       showToast('已复制');
+      copyBtn.classList.add('is-copied');
+      copyBtn.innerHTML = `<span class="mf-icon" aria-hidden="true">${ICONS.check}</span><span>已复制</span>`;
+      clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        copyBtn.classList.remove('is-copied');
+        copyBtn.innerHTML = `<span class="mf-icon" aria-hidden="true">${ICONS.copy}</span><span>复制</span>`;
+      }, 1400);
     });
     foot.querySelector('[data-act="fork"]').addEventListener('click', onFork);
     return foot;
@@ -297,6 +306,8 @@ function createTimeline({
           const friendly = /target text .* has \d+ matches/.test(firstLine) ? '找到多处相同内容，请补充上下文'
             : firstLine.includes('target text not found') ? '未找到指定内容'
             : firstLine.includes('file version conflict') ? '文件已被修改，请先重新读取'
+            : firstLine.includes('workspace path is private') ? '禁止访问 .lizi 私有目录'
+            : firstLine.includes('escapes workspace root') ? '路径不在当前工作空间内'
             : firstLine.includes('User denied') ? '本次操作未获批准'
             : firstLine.replace(/^(?:Tool error|Hook blocked tool call):\s*/i, '');
           const excerpt = friendly.length > 88 ? `${friendly.slice(0, 88)}…` : friendly;

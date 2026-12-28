@@ -8,7 +8,6 @@
 .v2-panel :is(p,h3,h4){margin:0;}
 .v2-panel .lz-panel {padding:15px;}
 .v2-panel .lz-stack {gap:12px;}
-.v2-panel .field select {display:block;}
 .v2-flag {display:flex;align-items:center;gap:8px;font-weight:400;cursor:pointer;}
 .v2-details {border:1px solid var(--border);border-radius:10px;background:var(--bg-elev);}
 .v2-details>summary {padding:12px 14px;cursor:pointer;}
@@ -34,7 +33,7 @@
 .v2-table tr:last-child td{border-bottom:none;}
 .v2-jumps button{flex:0 1 auto;}
 @media(min-width:791px) {
- .modal-backdrop .modal{height:min(760px,92dvh);max-height:92dvh;}
+ .modal-backdrop .modal{height:min(680px,84dvh);max-height:84dvh;}
  .modal .modal-nav {padding-block:15px;gap:3px;}
  .modal .mnav-btn {padding-block:8px;min-height:34px;}
  .modal .modal-nav-foot {margin-top:auto;}

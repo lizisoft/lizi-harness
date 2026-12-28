@@ -9,6 +9,9 @@ pub enum AutonomyMode {
     Basic,
     #[default]
     Adaptive,
+    /// Strong-model mode: minimal runtime guidance and no micro-window pauses,
+    /// keeping hard budgets, approvals, isolation, checks, and repeat guards.
+    Direct,
 }
 
 /// Scheduling preferences. The caller's BudgetConfig remains the hard limit.
@@ -50,6 +53,13 @@ impl AutonomyConfig {
         }
     }
 
+    pub fn direct() -> Self {
+        Self {
+            mode: AutonomyMode::Direct,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn normalized(mut self) -> Self {
         self.initial_steps = self.initial_steps.max(1);
         self.step_extension = self.step_extension.max(1);
@@ -61,7 +71,11 @@ impl AutonomyConfig {
     }
 
     pub(super) fn adaptive(&self) -> bool {
-        self.mode == AutonomyMode::Adaptive
+        self.mode != AutonomyMode::Basic
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.mode == AutonomyMode::Direct
     }
 
     pub(super) fn verification_attempts(&self) -> usize {
@@ -105,8 +119,11 @@ pub(super) struct StepProgress {
     limit: usize,
     hard_limit: usize,
     adaptive: bool,
+    direct: bool,
     extension: usize,
     window_progress: bool,
+    step_had_progress: bool,
+    stale_steps: usize,
     grace_used: bool,
     seen: HashSet<u64>,
     calls: HashMap<String, u64>,
@@ -122,20 +139,29 @@ pub(super) enum StepDecision {
 impl StepProgress {
     pub fn start(&mut self, config: &AutonomyConfig, hard_limit: usize) {
         *self = Self {
-            limit: if config.adaptive() {
+            limit: if config.adaptive() && !config.is_direct() {
                 hard_limit.min(config.initial_steps)
             } else {
                 hard_limit
             },
             hard_limit,
             adaptive: config.adaptive(),
+            direct: config.is_direct(),
             extension: config.step_extension,
+            step_had_progress: true,
             ..Default::default()
         };
     }
 
     pub fn begin_calls(&mut self, calls: &[ToolCall]) {
         self.calls.clear();
+        let has_work_call = calls.iter().any(|call| call.name != "update_task_plan");
+        if has_work_call && self.direct {
+            if !self.step_had_progress {
+                self.stale_steps = self.stale_steps.saturating_add(1);
+            }
+            self.step_had_progress = false;
+        }
         for call in calls.iter().filter(|call| call.name != "update_task_plan") {
             let mut hasher = DefaultHasher::new();
             call.name.hash(&mut hasher);
@@ -178,10 +204,22 @@ impl StepProgress {
 
     pub fn mark_progress(&mut self) {
         self.window_progress = true;
+        self.step_had_progress = true;
+        self.stale_steps = 0;
         self.grace_used = false;
     }
 
     pub fn next_step(&mut self, taken: usize) -> StepDecision {
+        if self.direct {
+            if self.stale_steps >= 4 {
+                if !self.grace_used {
+                    self.grace_used = true;
+                    return StepDecision::Reconsider;
+                }
+                return StepDecision::Stalled;
+            }
+            return StepDecision::Proceed;
+        }
         if taken < self.limit || !self.adaptive {
             return StepDecision::Proceed;
         }

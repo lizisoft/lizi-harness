@@ -23,6 +23,14 @@
 - apply_patch 每一处都须唯一匹配。先校验整批修改和文件版本，再保存快照并原子写入。保留 UTF-8 BOM 和换行符，写入和恢复均不得覆盖未经确认的手动修改。
 - 不向工具、日志或测试暴露真实模型密钥。运行测试使用临时工作区、合成凭据和本机模拟服务。不得把个人数据目录和构建产物提交到源码库。
 
+## 2.3 强模型直驱与实战评测
+
+- 新增 `AutonomyMode::Direct`（`--autonomy direct` / `DIRECT_SYSTEM_PROMPT`）：减少冗余提示和分窗微干预，将规划与重试策略还给强模型，仅保留硬预算、审批、命令隔离、自动检查、防死循环与精简事实回执。
+- `TurnReview` 跟踪写入后的失败 `exec_cmd`，若尚未复测通过则触发一次复核提醒；`automatic_check.rs` 新增冲突标记、空白交付文件、CSV 列数一致性与 HTML `<script>`/`<style>` 闭合检查。
+- 新增 `evals/practical.py`（10 个带可执行断言的真实复杂任务）：
+  - 离线校验：`python -I -B -X utf8 evals/practical.py --bin dist/lizi.exe --self-test --out outputs/eval-practical-23`
+  - 真模型横评：`python -I -B -X utf8 evals/practical.py --bin dist/lizi.exe --live --use-local-config --arms adaptive,direct --out outputs/eval-practical-live`
+
 ## 2.2 模型适配与验收
 
 - 新模型优先使用服务商元数据和用户显式配置。保留未声明能力的未知状态。服务地址改变时清除原绑定路由，不将同一份对话或密钥自动转交其他服务商。

@@ -413,11 +413,9 @@ pub(super) async fn chat_stream(
                     "断点已变化或包含新消息，请重新打开会话。",
                 );
             }
-            mode = if info.read_only || mode == ExecutionMode::Plan {
-                ExecutionMode::Plan
-            } else {
-                ExecutionMode::Ask
-            };
+            if info.read_only {
+                mode = ExecutionMode::Plan;
+            }
         }
     } else if continuing
         || (req.prompt.trim().is_empty() && req.images.is_empty() && req.attachments.is_empty())
@@ -470,7 +468,7 @@ pub(super) async fn chat_stream(
         "route":selected.reason,"effort":selected.reasoning_effort,
         "effort_reason":selected.effort_reason, "tuning_reason":selected.tuning_reason,
     });
-    let max_parallel = if tuning.mode == lizi_runtime::AutonomyMode::Adaptive {
+    let max_parallel = if tuning.mode != lizi_runtime::AutonomyMode::Basic {
         tuning.max_parallel_workers.clamp(1, 8)
     } else {
         8
@@ -570,7 +568,11 @@ pub(super) async fn chat_stream(
     };
     let detail = req.output_detail.unwrap_or(cfg.output_detail);
     let base_prompt = if has_project {
-        DEFAULT_SYSTEM_PROMPT
+        if tuning.mode == lizi_runtime::AutonomyMode::Direct {
+            lizi_runtime::DIRECT_SYSTEM_PROMPT
+        } else {
+            DEFAULT_SYSTEM_PROMPT
+        }
     } else {
         GENERAL_CHAT_SYSTEM_PROMPT
     };

@@ -125,8 +125,11 @@ impl LiziRuntime {
                 Access::Granted
             });
         }
-        if !ask_once && (ctx.execution_mode != ExecutionMode::Ask || !requires_approval(&call.name))
-        {
+        if ctx.execution_mode == ExecutionMode::Auto {
+            ctx.approved_calls.insert(call.id.clone());
+            return Ok(Access::Granted);
+        }
+        if !ask_once && !requires_approval(&call.name) {
             return Ok(Access::Granted);
         }
 

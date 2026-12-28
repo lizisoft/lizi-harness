@@ -48,8 +48,8 @@ impl Cause {
             Self::VersionConflict => "重新读取最新文件并比较回执中的版本或差异，把意图重新应用到现有内容；保留其他人的改动及原有审批。",
             Self::OverlappingEdits => "先核对每段的位置和范围，将重叠的编辑合为一处，或分次修改并重新读取后续定位。",
             Self::InvalidInput => "检查当前工具声明的参数及回执指出的缺项，修正输入；如果目标超出工具能力，可选择另一个已授权的工具。",
-            Self::Restricted => "遵守回执中的权限、隔离或拒绝决定；仅继续已授权且不绕过限制的工作，必要时说明确需用户处理的阻塞。",
-            Self::UnavailableCommand => "核对回执中缺少的程序、依赖或命令解析错误及项目声明的实际入口；尝试现有的等价入口前先核实其可用性。",
+            Self::Restricted => "遵守回执中的权限、隔离或拒绝决定；仅继续已授权且不绕过限制的工作，必要时说明确需用户处理的阻塞（若因严格隔离无法运行本机工具链，可提示用户在「设置 → 安全与权限」中切换本机兼容模式）。",
+            Self::UnavailableCommand => "核对回执中缺少的程序、依赖或命令解析错误及项目声明的实际入口；若当前为严格隔离模式，外部工具链可能不可见，可提示用户在「设置 → 安全与权限」中确认运行保护模式；尝试等价入口前先核实其可用性。",
             Self::Timeout => "核对原命令是否仍在运行及已产生的结果，先用状态、日志或目标回读确定是否完成；可独立验证时缩小执行范围，勿盲目重发可能已有副作用的操作。",
             Self::CommandFailed => "从非零退出码及 stderr 定位具体失败阶段，核对项目实际命令、失败文件和依赖；先做能检验原因的小范围诊断，修正后再验证。",
             Self::BackgroundUnsupported => "当前隔离环境不支持后台命令。需要短时运行且获授权时使用 exec_cmd；长时任务先确定可用的执行入口。",
@@ -530,6 +530,28 @@ impl RepairProgress {
                 "未能确认文件变化，已取得的失败回执没有新证据。"
             };
             bail!("连续{count} 次同类修复失败，已停止重复尝试。\n复现步骤：{description}。{path_hint}\n首次失败：{}\n最近失败：{log}\n工作区差异：{observation}\n{advice}{artifact_hint}", failure.first_log);
+        }
+
+        if rt.autonomy.is_direct() {
+            if failure.count == 1 {
+                if matches!(
+                    diagnosis.cause,
+                    Cause::UnavailableCommand | Cause::Restricted
+                ) && log.contains("isolated")
+                {
+                    rt.context.set_runtime_guidance(Some(format!(
+                        "[Lizi receipt] {description} 因当前命令隔离受限；若需使用本机工具链或网络，可提示用户在「设置 → 安全与权限」切换本机兼容模式。{artifact_hint}"
+                    )));
+                } else {
+                    rt.context.set_runtime_guidance(None);
+                }
+            } else {
+                rt.context.set_runtime_guidance(Some(format!(
+                    "[Lizi receipt] {description} 已同类失败 {} 次（重复方案 {} 次）。{path_hint}{artifact_hint}",
+                    failure.count, *exact_count
+                )));
+            }
+            return Ok(());
         }
 
         // A specific diagnosis is useful immediately, even before a second

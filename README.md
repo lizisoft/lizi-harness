@@ -1,11 +1,17 @@
-<h1 align="center">🌰 栗子 Harness 2.2</h1>
+<h1 align="center">🌰 栗子 Harness 2.3</h1>
 
 <p align="center">本机项目开发、文档处理和模型对照评测</p>
 <p align="center">简体中文 · <a href="README.en.md">English</a> · <a href="https://github.com/lizisoft/lizi-harness/releases">已发布版本</a> · <a href="LICENSE">MIT 许可</a></p>
 
 **直接说你要的结果，栗子按任务决定怎么做。** 可以提问、拖入文档、修改本地项目。模型按需调用工具、查找已授权资料、调整计划或并行分工。你随时可以查看依据、拒绝改动或恢复文件。
 
-本分支源码版本为 **2.2.0**。下载前请核对 [Releases](https://github.com/lizisoft/lizi-harness/releases) 中的版本号和系统。若尚无相应版本的安装包，请按下方源码构建说明运行。Windows 便携版解压后双击 `dist\lizi-studio.exe`，不用为桌面程序安装 Rust、Python 或 Node.js。
+本分支源码版本为 **2.3.0**。下载前请核对 [Releases](https://github.com/lizisoft/lizi-harness/releases) 中的版本号和系统。若尚无相应版本的安装包，请按下方源码构建说明运行。Windows 便携版解压后双击 `dist\lizi-studio.exe`，不用为桌面程序安装 Rust、Python 或 Node.js。
+
+## 2.3 新增亮点
+
+- **强模型直驱模式（`direct`）**：在「设置 → 高级设置 → 工作方式」或 CLI `--autonomy direct` 中可选。减少保姆式提示和分窗微干预，把规划与策略权还给强模型，同时完整保留硬预算、审批、命令隔离、自动文件检查与防死循环保护。
+- **交付结果与复测把关**：写入文件后若验证命令（`exec_cmd`）失败且未通过复测，完成复核会主动提醒；自动文件检查新增未解决合并冲突标记（`<<<<<<<`）、空白交付文件、CSV 列数不一致与 HTML `<script>`/`<style>` 未闭合检查。
+- **真实复杂任务实战评测（`evals/practical.py`）**：新增 10 个跨模块真实任务（Python/Node 修复、数据对账、OOXML Excel 报表、重构、日志排查、多交付发布、边界保护、CLI 开发），支持 `--self-test` 离线校验和 `--live --use-local-config` 真模型横评（`basic` / `adaptive` / `direct`）。
 
 ## 2.2 直接交代任务
 
@@ -238,7 +244,7 @@ open "/Applications/Lizi Studio.app"
   ```powershell
   .\scripts\build-release.ps1
   python .\scripts\package-vsix.py
-  .\scripts\package-windows.ps1 -SkipBuild -VsixPath .\dist\release\lizi-engineering-2.2.0.vsix
+  .\scripts\package-windows.ps1 -SkipBuild -VsixPath .\dist\release\lizi-engineering-2.3.0.vsix
   ```
 - **macOS 本地构建与打包**（需要 Rust、Xcode Command Line Tools、Node.js）：
   ```bash

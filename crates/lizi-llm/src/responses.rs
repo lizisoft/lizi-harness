@@ -2,8 +2,8 @@ use super::pricing::{ProviderUsage, UsageFormat};
 use super::retry::{check_response, is_event_stream, AttemptError, Retry, SseBuffer, SseData};
 use super::{
     clamp_reasoning_effort, estimated_output_tokens, model_capabilities, reasoning_wire_str,
-    shared_http_client, CompletionOptions, LlmCompletion, LlmProvider, ModelApi, ModelCapabilities,
-    OpenAiCompatProvider,
+    shared_http_client, CapabilitySource, CompletionOptions, LlmCompletion, LlmProvider, ModelApi,
+    ModelCapabilities, OpenAiCompatProvider,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -52,6 +52,11 @@ impl OpenAiResponsesProvider {
     pub fn with_capabilities(mut self, mut capabilities: ModelCapabilities) -> Self {
         capabilities.api = ModelApi::Responses;
         self.capabilities = capabilities;
+        self
+    }
+
+    pub(crate) fn with_client(mut self, client: Client) -> Self {
+        self.client = client;
         self
     }
 
@@ -107,15 +112,20 @@ impl OpenAiResponsesProvider {
             .as_deref()
             .unwrap_or_default();
         if let Some(effort) = clamp_reasoning_effort(opts.reasoning_effort, levels) {
-            body["reasoning"] = json!({"effort":reasoning_wire_str(effort)});
-            // Encrypted reasoning content is included by default on current native APIs. Also
-            // request it explicitly for earlier implementations of the Responses protocol.
-            if effort != lizi_protocol::ReasoningEffort::Off {
-                let deepseek = self.model.to_ascii_lowercase().contains("deepseek")
-                    || self.api_base.to_ascii_lowercase().contains("deepseek.com");
-                if !deepseek {
-                    body["reasoning"]["summary"] = json!("auto");
-                    body["include"] = json!(["reasoning.encrypted_content"]);
+            if effort != lizi_protocol::ReasoningEffort::Off
+                || (self.capabilities.provenance == CapabilitySource::ProviderMetadata
+                    && levels.contains(&lizi_protocol::ReasoningEffort::Off))
+            {
+                body["reasoning"] = json!({"effort":reasoning_wire_str(effort)});
+                // Encrypted reasoning content is included by default on current native APIs. Also
+                // request it explicitly for earlier implementations of the Responses protocol.
+                if effort != lizi_protocol::ReasoningEffort::Off {
+                    let deepseek = self.model.to_ascii_lowercase().contains("deepseek")
+                        || self.api_base.to_ascii_lowercase().contains("deepseek.com");
+                    if !deepseek {
+                        body["reasoning"]["summary"] = json!("auto");
+                        body["include"] = json!(["reasoning.encrypted_content"]);
+                    }
                 }
             }
         }
@@ -431,6 +441,9 @@ fn finish_response(
     for item in items {
         match item["type"].as_str() {
             Some("message") => {
+                if item.get("status").is_some_and(|s| s != "completed") {
+                    return Err(anyhow!("Responses API 返回了未完成的消息。").into());
+                }
                 if let Some(blocks) = item["content"].as_array() {
                     for block in blocks {
                         match block["type"].as_str() {
@@ -561,11 +574,11 @@ async fn read_response(
                     false
                 }
                 None => {
-                    buffer.push(b"\n");
+                    buffer.finish();
                     true
                 }
             };
-            while let Some(event) = buffer.next() {
+            while let Some(event) = buffer.next()? {
                 match event {
                     SseData::Json(event) => state.event(event, on_delta, on_reasoning)?,
                     SseData::Done => break 'stream,
@@ -860,5 +873,53 @@ mod tests {
         assert!(cache.get(&extended, 1, &assistant).is_some());
         extended.messages[0].content.push_str(" changed");
         assert!(cache.get(&extended, 1, &assistant).is_none());
+    }
+
+    #[tokio::test]
+    async fn off_effort_omits_reasoning_unless_declared_by_provider_metadata() {
+        let (base, task) = fixture(vec![
+            reply(
+                "200 OK",
+                "application/json",
+                "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok-off\"}]}]}",
+            ),
+            reply(
+                "200 OK",
+                "application/json",
+                "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok-low\"}]}]}",
+            ),
+        ])
+        .await;
+        let provider = OpenAiResponsesProvider::new(base, "synthetic-placeholder", "gpt-6.3-astra");
+        let off = provider
+            .complete(
+                &context(),
+                &[],
+                &CompletionOptions {
+                    reasoning_effort: ReasoningEffort::Off,
+                },
+                &mut |_| {},
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(off.content, "ok-off");
+        let low = provider
+            .complete(
+                &context(),
+                &[],
+                &CompletionOptions {
+                    reasoning_effort: ReasoningEffort::Low,
+                },
+                &mut |_| {},
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(low.content, "ok-low");
+        let requests = task.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].1.get("reasoning").is_none());
+        assert_eq!(requests[1].1["reasoning"]["effort"], "low");
     }
 }

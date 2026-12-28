@@ -5,12 +5,18 @@ try {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
     }
-    if (-not $env:CARGO_TARGET_DIR -and ($root -match '[^\x00-\x7F]')) {
+    $json = cargo metadata --format-version 1 --no-deps --locked
+    if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+    $metadata = ($json -join [Environment]::NewLine) | ConvertFrom-Json
+    # Respect the workspace's configured Cargo directory, including local Windows settings.
+    $targetDir = $metadata.target_directory
+    if (-not $env:CARGO_TARGET_DIR -and ($targetDir -match '[^\x00-\x7F]')) {
         if (Test-Path -LiteralPath 'D:\.lizi-target') {
             $env:CARGO_TARGET_DIR = 'D:\.lizi-target'
         } elseif ($env:LOCALAPPDATA) {
             $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'lizi-harness-target'
         }
+        if ($env:CARGO_TARGET_DIR) { $targetDir = $env:CARGO_TARGET_DIR }
     }
     Write-Host '[1/5] Checking workspace targets...'
     cargo check --workspace --all-targets --locked
@@ -27,9 +33,6 @@ try {
     cargo build --release -p lizi-cli --bins --locked
     if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 
-    $json = cargo metadata --format-version 1 --no-deps --locked
-    if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
-    $metadata = ($json -join [Environment]::NewLine) | ConvertFrom-Json
     $distDir = Join-Path $root 'dist'
     [void](New-Item -ItemType Directory -Force -Path $distDir)
     $bins = @('lizi.exe', 'lizi-studio.exe')
@@ -38,7 +41,7 @@ try {
     if ($running) { throw 'Close the running Lizi Studio service before installation.' }
     $stages = @()
     foreach ($name in $bins) {
-        $source = Join-Path (Join-Path $metadata.target_directory 'release') $name
+        $source = Join-Path (Join-Path $targetDir 'release') $name
         $target = Join-Path $distDir $name
         $stage = Join-Path $distDir ($name + '.' + [Guid]::NewGuid().ToString('N') + '.new')
         Copy-Item -LiteralPath $source -Destination $stage

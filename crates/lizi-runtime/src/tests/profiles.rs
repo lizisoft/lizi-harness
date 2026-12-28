@@ -134,19 +134,158 @@ async fn independent_writer_leases_exclude_each_other_but_not_plan() {
     let rt = fixture(&path);
     let mut peer = fixture(&path);
     let hold = rt.store.try_writer().unwrap();
-    let opts = TurnOptions {
+    // Direct workspace writer leases remain mutually exclusive (used by rewind/office commit).
+    assert!(peer.store.try_writer().is_err());
+
+    // Pure chat turns run concurrently in BOTH Plan and Auto modes while writer.lock is held.
+    let plan_opts = TurnOptions {
         execution_mode: ExecutionMode::Plan,
         ..Default::default()
     };
-    let outcome = peer
-        .run_turn_with_control("hello", opts, RunControl::new())
+    let plan_outcome = peer
+        .run_turn_with_control("hello", plan_opts, RunControl::new())
         .await
         .unwrap();
-    assert_eq!(outcome.status, TurnStatus::Unverified);
-    assert!(peer.run_turn("hello").await.is_err());
-    drop(hold);
-    assert!(peer.run_turn("hello").await.is_ok());
-    fs::remove_dir_all(path).unwrap();
+    assert_eq!(plan_outcome.status, TurnStatus::Unverified);
+
+    let auto_opts = TurnOptions {
+        execution_mode: ExecutionMode::Auto,
+        ..Default::default()
+    };
+    let auto_outcome = peer
+        .run_turn_with_control("hello", auto_opts, RunControl::new())
+        .await
+        .unwrap();
+    assert_eq!(auto_outcome.status, TurnStatus::Unverified);
+
+    // A mutating tool cooperatively waits until writer.lock is released, then completes.
+    let step = std::sync::atomic::AtomicUsize::new(0);
+    let write_provider = Arc::new(ScriptedProvider {
+        handler: Arc::new(move |_, _| {
+            if step.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                lizi_llm::LlmCompletion {
+                    content: String::new(),
+                    reasoning: None,
+                    tool_calls: vec![ToolCall {
+                        id: "w1".into(),
+                        name: "apply_patch".into(),
+                        arguments: json!({"path": "concurrent.txt", "full_content": "ok"}),
+                    }],
+                    usage: Usage::default(),
+                    latency_ms: 1,
+                }
+            } else {
+                lizi_llm::LlmCompletion {
+                    content: "done".into(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: Usage::default(),
+                    latency_ms: 1,
+                }
+            }
+        }),
+    });
+    let mut writer_rt = LiziRuntime::start_new(
+        path.clone(),
+        EventStore::default_in_workspace(&path).unwrap(),
+        write_provider,
+        Arc::new(ToolRegistry::with_core_tools()),
+        Arc::new(LocalGuardedSandbox::new(
+            SandboxPolicy::default_for_workspace(&path).unwrap(),
+        )),
+        BudgetConfig::default(),
+        None,
+    )
+    .unwrap();
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        drop(hold);
+    });
+    let write_outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        writer_rt.run_turn_with_control(
+            "write concurrent.txt",
+            TurnOptions {
+                execution_mode: ExecutionMode::Auto,
+                ..Default::default()
+            },
+            RunControl::new(),
+        ),
+    )
+    .await
+    .expect("waiting write must complete once lock is released")
+    .unwrap();
+    releaser.await.unwrap();
+    assert_eq!(write_outcome.status, TurnStatus::Unverified);
+    assert_eq!(
+        fs::read_to_string(path.join("concurrent.txt")).unwrap(),
+        "ok"
+    );
+
+    // Abort immediately unblocks a turn waiting on writer.lock.
+    let hold2 = rt.store.try_writer().unwrap();
+    let abort_step = std::sync::atomic::AtomicUsize::new(0);
+    let abort_provider = Arc::new(ScriptedProvider {
+        handler: Arc::new(move |_, _| {
+            if abort_step.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                lizi_llm::LlmCompletion {
+                    content: String::new(),
+                    reasoning: None,
+                    tool_calls: vec![ToolCall {
+                        id: "w2".into(),
+                        name: "apply_patch".into(),
+                        arguments: json!({"path": "aborted.txt", "full_content": "no"}),
+                    }],
+                    usage: Usage::default(),
+                    latency_ms: 1,
+                }
+            } else {
+                lizi_llm::LlmCompletion {
+                    content: "unexpected".into(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    usage: Usage::default(),
+                    latency_ms: 1,
+                }
+            }
+        }),
+    });
+    let mut abort_rt = LiziRuntime::start_new(
+        path.clone(),
+        EventStore::default_in_workspace(&path).unwrap(),
+        abort_provider,
+        Arc::new(ToolRegistry::with_core_tools()),
+        Arc::new(LocalGuardedSandbox::new(
+            SandboxPolicy::default_for_workspace(&path).unwrap(),
+        )),
+        BudgetConfig::default(),
+        None,
+    )
+    .unwrap();
+    let ctrl = RunControl::new();
+    let ctrl_cancel = ctrl.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        ctrl_cancel.abort();
+    });
+    let abort_outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        abort_rt.run_turn_with_control(
+            "write aborted.txt",
+            TurnOptions {
+                execution_mode: ExecutionMode::Auto,
+                ..Default::default()
+            },
+            ctrl,
+        ),
+    )
+    .await
+    .expect("abort must promptly unblock a writer waiting for writer.lock")
+    .unwrap();
+    assert_eq!(abort_outcome.status, TurnStatus::Aborted);
+    assert!(!path.join("aborted.txt").exists());
+    drop(hold2);
+    let _ = fs::remove_dir_all(path);
 }
 
 #[tokio::test]

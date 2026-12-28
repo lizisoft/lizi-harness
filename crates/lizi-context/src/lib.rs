@@ -550,11 +550,15 @@ impl ContextCompiler {
         if self.hidden_memory_exchange(start, group) {
             return;
         }
+        if paired.len() == 1 {
+            messages.push(paired[0].1.clone());
+            return;
+        }
         let group_tokens: usize = paired
             .iter()
             .map(|(_, message)| message_tokens(message))
             .sum();
-        if paired.len() == 1 || group_tokens <= group_budget {
+        if group_tokens <= group_budget {
             messages.extend(paired.into_iter().map(|(_, message)| message.clone()));
             return;
         }
@@ -569,7 +573,7 @@ impl ContextCompiler {
                 format!("[Assistant text shortened; trace LlmResponse, call_id={call_id}]");
             let summary =
                 shorten_with_reference(&assistant.content, &marker, assistant_text_budget);
-            if summary.len() < assistant.content.len() {
+            if Self::estimate_tokens(&summary) < assistant_text_tokens {
                 assistant.content = summary;
             }
         }
@@ -577,15 +581,23 @@ impl ContextCompiler {
             group_budget.saturating_sub(message_tokens(&assistant)) / (paired.len() - 1);
         messages.push(assistant);
         for (index, result) in paired.into_iter().skip(1) {
-            let mut shortened = result.clone();
             if message_tokens(result) > result_budget {
                 let artifact_id = self.artifact_at(start + index);
                 let summary = summarize_tool_output(result, artifact_id, result_budget);
-                if summary.len() < result.content.len() {
-                    shortened.content = summary;
+                if Self::estimate_tokens(&summary) < Self::estimate_tokens(&result.content) {
+                    // Avoid cloning the full tool payload just to discard it.
+                    messages.push(Message {
+                        role: result.role.clone(),
+                        content: summary,
+                        images: result.images.clone(),
+                        tool_calls: result.tool_calls.clone(),
+                        tool_call_id: result.tool_call_id.clone(),
+                        tool_name: result.tool_name.clone(),
+                    });
+                    continue;
                 }
             }
-            messages.push(shortened);
+            messages.push(result.clone());
         }
     }
 
@@ -651,22 +663,22 @@ impl ContextCompiler {
                     )));
                 }
             }
-            if let Some((position, request)) = &self.active_request {
-                if *position < self.turn_offset {
-                    messages.push(request.clone());
-                }
-            }
-            // Restore corrections once per compilation. This must not depend
-            // on whether any recent assistant/tool result needed shortening.
-            for (position, steer) in &self.active_steers {
-                if *position < self.turn_offset {
-                    messages.push(steer.clone());
-                }
+        }
+        // Both compaction policies can drop the active request and corrections.
+        // Restore only the prefix no longer present in the raw message stream.
+        for (position, message) in self.active_request.iter().chain(&self.active_steers) {
+            if *position < self.turn_offset {
+                messages.push(message.clone());
             }
         }
         let group_budget = if self.adaptive_compaction {
             let count = turn_groups(&self.turns)
-                .filter(|(_, group)| !group[0].tool_calls.is_empty())
+                // Only groups actually projected by compile_group share the budget.
+                .filter(|(start, group)| {
+                    !group[0].tool_calls.is_empty()
+                        && !self.hidden_memory_exchange(*start, group)
+                        && completed_group(group).is_some()
+                })
                 .count()
                 .max(1);
             (self.max_context_tokens / 3).min(self.max_context_tokens / 2 / count)
@@ -738,12 +750,18 @@ impl ContextCompiler {
             self.max_context_tokens / 5
         };
         let threshold = self.max_context_tokens - reserve;
-        let raw_tokens = turn_groups(&self.turns)
+        let mut remaining = threshold;
+        for (_, message) in turn_groups(&self.turns)
+            .filter(|(start, group)| !self.hidden_memory_exchange(*start, group))
             .filter_map(|(_, group)| completed_group(group))
             .flatten()
-            .map(|(_, message)| message_tokens(message))
-            .sum::<usize>();
-        raw_tokens > threshold || self.compile(tools).estimated_tokens > threshold
+        {
+            let Some(rest) = remaining.checked_sub(message_tokens(message)) else {
+                return true;
+            };
+            remaining = rest;
+        }
+        self.compile(tools).estimated_tokens > threshold
     }
 
     /// Compact older complete groups while keeping at least the configured recent messages.
@@ -758,10 +776,8 @@ impl ContextCompiler {
         if dropped == 0 {
             return None;
         }
-        let mut digest_lines = Vec::new();
-        if let Some(prev) = self.compaction_summary.take() {
-            digest_lines.push(prev);
-        }
+        const MAX_LINES: usize = 24;
+        let mut digest_lines = Vec::with_capacity(MAX_LINES);
         let hidden: std::collections::HashSet<usize> = if self.memory_enabled {
             Default::default()
         } else {
@@ -770,7 +786,11 @@ impl ContextCompiler {
                 .flat_map(|(start, group)| start..start + group.len())
                 .collect()
         };
-        for (index, m) in self.turns[..dropped].iter().enumerate() {
+        // Build newest first so a long prefix only formats the entries we keep.
+        for (index, m) in self.turns[..dropped].iter().enumerate().rev() {
+            if digest_lines.len() == MAX_LINES {
+                break;
+            }
             if hidden.contains(&index) {
                 continue;
             }
@@ -794,11 +814,12 @@ impl ContextCompiler {
             }
         }
 
-        // Keep summary bounded
-        if digest_lines.len() > 24 {
-            let keep_from = digest_lines.len() - 24;
-            digest_lines = digest_lines.split_off(keep_from);
+        // Count previous lines individually, not the entire accumulated history as one.
+        if let Some(prev) = &self.compaction_summary {
+            let remaining = MAX_LINES - digest_lines.len();
+            digest_lines.extend(prev.lines().rev().take(remaining).map(str::to_owned));
         }
+        digest_lines.reverse();
         let summary = format!("{source_reference}{}", digest_lines.join("\n"));
         self.drop_prefix(dropped, compaction_artifact(source_reference));
         if source_reference.is_empty() {
@@ -886,6 +907,95 @@ mod tests {
     use super::*;
     use lizi_protocol::new_id;
     use std::env;
+
+    #[test]
+    fn interrupted_group_does_not_shrink_complete_group_after_steers() {
+        let mut cc = ContextCompiler::new("Lizi", 1200);
+        cc.set_adaptive_compaction(true);
+        let call = |id: &str| lizi_protocol::ToolCall {
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({}),
+        };
+        cc.push_message(Message::assistant("", vec![call("interrupted")]));
+        for text in ["keep API", "also keep tests"] {
+            let steer = Message::user(text);
+            cc.set_active_steer(steer.clone());
+            cc.push_message(steer);
+        }
+        cc.push_message(Message::assistant("", vec![call("done")]));
+        let evidence = "x".repeat(990);
+        cc.push_message(Message::tool("done", "read_file", &evidence));
+
+        let messages = cc.compile(&[]).messages;
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0].content, "keep API");
+        assert_eq!(messages[1].content, "also keep tests");
+        assert_eq!(messages[2].tool_calls[0].id, "done");
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("done"));
+        assert_eq!(messages[3].content, evidence);
+    }
+
+    #[test]
+    fn shortening_never_spends_more_estimated_tokens_on_ascii_markers() {
+        let mut cc = ContextCompiler::new("Lizi", 90);
+        let call = lizi_protocol::ToolCall {
+            id: "a".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({}),
+        };
+        let text = "证".repeat(42);
+        cc.push_message(Message::assistant(text.clone(), vec![call]));
+        cc.push_message(Message::tool("a", "read_file", &text));
+        let messages = cc.compile(&[]).messages;
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].content, text);
+        assert_eq!(messages[1].content, text);
+    }
+
+    #[test]
+    fn rolling_digest_keeps_only_the_latest_24_entries() {
+        let mut cc = ContextCompiler::new("Lizi", 8000);
+        cc.set_adaptive_compaction(false);
+        for i in 0..50 {
+            cc.push_message(Message::user(format!("entry {i}")));
+            if i >= 10 {
+                assert_eq!(cc.compact().unwrap().dropped_messages, 1);
+            }
+        }
+        let expected = (16..40)
+            .map(|i| format!("[USER] entry {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(cc.compaction_summary(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn fixed_window_restores_active_instructions_once_across_the_boundary() {
+        let mut cc = ContextCompiler::new("Lizi", 8000);
+        cc.set_adaptive_compaction(false);
+        let request = Message::user("原始要求".repeat(100));
+        let correction = Message::user("最新修正".repeat(100));
+        cc.set_active_request(request.clone());
+        cc.push_message(request.clone());
+        cc.set_active_steer(correction.clone());
+        cc.push_message(correction.clone());
+        for _ in 0..9 {
+            cc.push_message(Message::assistant("progress", vec![]));
+        }
+        for _ in 0..2 {
+            assert_eq!(cc.compact().unwrap().dropped_messages, 1);
+            let compiled = cc.compile(&[]);
+            let instructions: Vec<_> = compiled
+                .messages
+                .iter()
+                .filter(|m| m.content == request.content || m.content == correction.content)
+                .map(|m| m.content.as_str())
+                .collect();
+            assert_eq!(instructions, [request.content.as_str(), correction.content.as_str()]);
+            cc.push_message(Message::assistant("progress", vec![]));
+        }
+    }
 
     #[test]
     fn compaction_preserves_pinned_constraints() {

@@ -29,6 +29,8 @@ pub struct ModelProfile {
     pub model: String,
     #[serde(default)]
     pub available_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,6 +202,7 @@ impl Default for HarnessConfig {
                     api_key: "".into(),
                     model: "".into(),
                     available_models: vec![],
+                    visible_models: vec![],
                 },
                 ModelProfile {
                     id: "openai".into(),
@@ -209,6 +212,7 @@ impl Default for HarnessConfig {
                     api_key: "".into(),
                     model: "".into(),
                     available_models: vec![],
+                    visible_models: vec![],
                 },
                 ModelProfile {
                     id: "anthropic".into(),
@@ -218,6 +222,7 @@ impl Default for HarnessConfig {
                     api_key: "".into(),
                     model: "".into(),
                     available_models: vec![],
+                    visible_models: vec![],
                 },
                 ModelProfile {
                     id: "gemini".into(),
@@ -227,6 +232,7 @@ impl Default for HarnessConfig {
                     api_key: "".into(),
                     model: "".into(),
                     available_models: vec![],
+                    visible_models: vec![],
                 },
                 ModelProfile {
                     id: "dashscope".into(),
@@ -236,6 +242,7 @@ impl Default for HarnessConfig {
                     api_key: "".into(),
                     model: "".into(),
                     available_models: vec![],
+                    visible_models: vec![],
                 },
                 ModelProfile {
                     id: "openrouter".into(),
@@ -245,6 +252,7 @@ impl Default for HarnessConfig {
                     api_key: "".into(),
                     model: "".into(),
                     available_models: vec![],
+                    visible_models: vec![],
                 },
                 ModelProfile {
                     id: "ollama".into(),
@@ -254,6 +262,7 @@ impl Default for HarnessConfig {
                     api_key: "ollama".into(),
                     model: "".into(),
                     available_models: vec![],
+                    visible_models: vec![],
                 },
                 ModelProfile {
                     id: "mock".into(),
@@ -263,6 +272,7 @@ impl Default for HarnessConfig {
                     api_key: "".into(),
                     model: "demo-mock".into(),
                     available_models: vec!["demo-mock".into()],
+                    visible_models: vec![],
                 },
             ],
         }
@@ -326,12 +336,24 @@ impl HarnessConfig {
                             .iter()
                             .any(|old| m.eq_ignore_ascii_case(old))
                     });
+                    p.visible_models.retain(|m| {
+                        !LEGACY_PLACEHOLDER_MODELS
+                            .iter()
+                            .any(|old| m.eq_ignore_ascii_case(old))
+                    });
                 }
 
                 if p.available_models.is_empty() && !d.available_models.is_empty() {
                     p.available_models = d.available_models.clone();
                 }
             }
+            let mut seen_visible = HashSet::new();
+            p.visible_models = p
+                .visible_models
+                .drain(..)
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty() && seen_visible.insert(m.clone()))
+                .collect();
             if !p.model.is_empty() && !p.available_models.contains(&p.model) {
                 p.available_models.insert(0, p.model.clone());
             }
@@ -341,6 +363,7 @@ impl HarnessConfig {
             m.api_key.clear();
             m.model = "demo-mock".into();
             m.available_models = vec!["demo-mock".into()];
+            m.visible_models.clear();
         }
     }
 }
@@ -377,6 +400,25 @@ impl EventStore {
             anyhow!("工作区写入通道暂不可用，请等待当前写入结束或改用只读规划。{e}")
         })?;
         Ok(handle)
+    }
+
+    /// Non-blocking workspace writer acquisition that distinguishes lock contention
+    /// (`Ok(None)`) from real I/O errors (`Err`).
+    pub fn try_writer_if_free(&self) -> Result<Option<fs::File>> {
+        let path = self.root_dir.join("writer.lock");
+        let handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match handle.try_lock() {
+            Ok(()) => Ok(Some(handle)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(e) => Err(anyhow!(
+                "工作区写入通道暂不可用，请等待当前写入结束或改用只读规划。{e}"
+            )),
+        }
     }
 
     pub fn try_turn_writer(&self, session_id: &str) -> Result<fs::File> {
@@ -1075,5 +1117,37 @@ mod v11_settings {
         let restored: HarnessConfig =
             serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert!(!restored.repo_map_enabled);
+    }
+
+    #[test]
+    fn visible_models_defaults_empty_and_round_trips_deduped() {
+        let mut old = serde_json::to_value(HarnessConfig::default()).unwrap();
+        for p in old["profiles"].as_array_mut().unwrap() {
+            p.as_object_mut().unwrap().remove("visible_models");
+        }
+        let mut cfg: HarnessConfig = serde_json::from_value(old).unwrap();
+        assert!(cfg.profiles.iter().all(|p| p.visible_models.is_empty()));
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        assert!(serialized["profiles"][0].get("visible_models").is_none());
+
+        let openai = cfg.profiles.iter_mut().find(|p| p.id == "openai").unwrap();
+        openai.visible_models = vec![
+            " gpt-5.4 ".into(),
+            "gpt-5-mini".into(),
+            "".into(),
+            "gpt-5.4".into(),
+        ];
+        cfg.hydrate_defaults();
+        let openai = cfg.profiles.iter().find(|p| p.id == "openai").unwrap();
+        assert_eq!(openai.visible_models, vec!["gpt-5.4", "gpt-5-mini"]);
+
+        let round_trip: HarnessConfig =
+            serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let openai = round_trip
+            .profiles
+            .iter()
+            .find(|p| p.id == "openai")
+            .unwrap();
+        assert_eq!(openai.visible_models, vec!["gpt-5.4", "gpt-5-mini"]);
     }
 }

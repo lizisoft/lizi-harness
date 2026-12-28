@@ -98,7 +98,10 @@
         actions.append(btn('暂停连接', async () => {
           try { await api('/api/remote/pause', {}); await refresh(); await renderForm(); } catch (err) { report(err); }
         }), btn('撤销配对', async () => {
-          if (!confirm('撤销后旧编号不可再绑定。已经登记的任务仍由定时任务管理，是否继续？')) return;
+          const ok = globalThis.LiziAsk
+            ? await globalThis.LiziAsk('撤销后旧编号不可再绑定。已经登记的任务仍由定时任务管理，是否继续？', { title: '撤销配对', confirmText: '撤销', danger: true })
+            : confirm('撤销后旧编号不可再绑定。已经登记的任务仍由定时任务管理，是否继续？');
+          if (!ok) return;
           try { await api('/api/remote/revoke', {}); await refresh(); await renderForm(); } catch (err) { report(err); }
         }));
       }
@@ -129,8 +132,11 @@
               await refresh(true);
             } catch (err) { report(err); }
           };
-          if (current.binding.enabled && current.binding.allow_requests) actions.append(btn('确认执行只读任务', () => {
-            if (confirm('确认将上述补充要求交给已绑定的只读任务执行？')) review(true);
+          if (current.binding.enabled && current.binding.allow_requests) actions.append(btn('确认执行只读任务', async () => {
+            const ok = globalThis.LiziAsk
+              ? await globalThis.LiziAsk('确认将上述补充要求交给已绑定的只读任务执行？', { title: '确认执行任务' })
+              : confirm('确认将上述补充要求交给已绑定的只读任务执行？');
+            if (ok) review(true);
           }, true));
           actions.append(btn('拒绝要求', () => review(false)));
           card.append(actions);

@@ -194,7 +194,16 @@ const liziKnowledge = (() => {
       }
     }
     const remove = button('删除', 'knowledge-delete btn-outline', async () => {
-      if (!window.confirm('永久删除这条记忆？')) return;
+      const ok = globalThis.LiziConfirm
+        ? await globalThis.LiziConfirm({
+            title: '删除记忆',
+            message: '确定永久删除这条记忆吗？删除后无法恢复。',
+            confirmText: '删除',
+            cancelText: '取消',
+            danger: true,
+          })
+        : window.confirm('永久删除这条记忆？');
+      if (!ok) return;
       remove.disabled = true;
       try {
         await request('/api/memories/' + encodeURIComponent(entry.id), 'DELETE');

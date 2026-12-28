@@ -21,11 +21,11 @@
 .lz-stack, .lz-form, .lz-list { font-size:13.5px; line-height:1.6; }
 .lz-form .field, .lz-stack .field, .lz-grid .field { margin:0; }
 .lz-form .field label, .lz-stack .field label {margin-bottom:5px;}
-.lz-stack :is(input:not([type=checkbox]):not([type=radio]),textarea,select), .lz-form textarea {
+.lz-stack :is(input:not([type=checkbox]):not([type=radio]),textarea), .lz-form textarea {
  width:100%; min-width:0; max-width:100%; border-radius:9px; border:1px solid var(--border-strong); background-color:var(--bg-elev);
  color:var(--text); font-size:13px; font-family:inherit; padding:8px 11px; line-height:1.45; min-height:37px;
 }
-.lz-stack select {padding-right:28px;}
+.lz-stack select { width:100%; min-width:0; max-width:100%; background-color:var(--bg-elev); }
 .lz-stack textarea { resize:vertical; min-height:65px; }
 .lz-stack input[type="checkbox"] { width:15px; height:15px; accent-color:var(--blue); }
 .lz-stack :is(input,textarea,select):focus-visible, .lz-stack button:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
@@ -46,7 +46,7 @@
 .lz-checks .lz-card {padding:13px;}
 .lz-checks .lz-list, .lz-workers .lz-list {gap:10px;}
 .lz-evidence, .lz-resume { width:100%; margin:10px 0; font-size:13px; line-height:1.65; display:flex; flex-direction:column;gap:9px; }
-.lz-evidence summary {cursor:pointer; color:var(--text);font-weight:550;}
+.lz-evidence summary {cursor:pointer; color:var(--text);font-weight:500;}
 .lz-evidence ol { margin:7px 0 0 21px;display:grid;gap:5px; }
 .lz-evidence li {padding-left:2px;overflow-wrap:anywhere;}
 .lz-evidence a {color:var(--blue);text-decoration:none;}

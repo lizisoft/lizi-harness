@@ -1,8 +1,10 @@
   let config = null;
   let workspace = '';
   let projects = [];
+  let generalSessions = [];
   let activeProjectId = null;
-  const session = { id: null, title: '新聊天', events: [], showArchived: false, searchQuery: '' };
+  const expandedWorkspaces = new Set(['__general__']);
+  const session = { id: null, title: '新对话', events: [], showArchived: false, searchQuery: '' };
   let lastGitDiffData = { is_git_repo: false, files: [], diff: '' };
   let editingProfileId = null;
   let modelBinding;
@@ -13,24 +15,28 @@
 
   // Crisp monochrome Lucide-style SVGs (zero emojis anywhere!)
   const ICONS = {
-    pin: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>`,
-    rename: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>`,
-    archive: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>`,
-    trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>`,
-    file: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>`,
-    folder: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
-    check: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`,
-    x: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
-    sun: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>`,
-    moon: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`,
-    shield: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>`,
-    zap: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
-    eye: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`,
-    layers: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>`,
+    pin: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3.5 20.5 10l-1 1-2-1.5L14 13l.5 3-1.2 1.2-6.5-6.5L8 9.5l3 .5 3.5-3.5L13 4.5Z"/><path d="M10 14 4 20"/></svg>`,
+    rename: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h8"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7.5 18.5 3.5 19.5l1-4Z"/></svg>`,
+    archive: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4.5" rx="1.5"/><path d="M5 8.5v9.5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5"/><path d="M10 13h4"/></svg>`,
+    trash: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5h16"/><path d="M9.5 6.5V4.8A1.3 1.3 0 0 1 10.8 3.5h2.4a1.3 1.3 0 0 1 1.3 1.3v1.7"/><path d="M6.5 6.5 7.4 18.6a2 2 0 0 0 2 1.9h5.2a2 2 0 0 0 2-1.9l.9-12.1"/><path d="M10.2 11v5.5"/><path d="M13.8 11v5.5"/></svg>`,
+    copy: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11.5" height="11.5" rx="2.2"/><path d="M5.5 15H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v.5"/></svg>`,
+    fork: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.5" cy="5.5" r="2.5"/><circle cx="17.5" cy="5.5" r="2.5"/><circle cx="12" cy="18.5" r="2.5"/><path d="M6.5 8v1.5A3.5 3.5 0 0 0 10 13h4a3.5 3.5 0 0 0 3.5-3.5V8"/><path d="M12 13v3"/></svg>`,
+    usage: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 19.5v-6"/><path d="M12 19.5V4.5"/><path d="M18.5 19.5v-10"/></svg>`,
+    file: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>`,
+    folder: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
+    check: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`,
+    x: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
+    plus: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
+    sun: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>`,
+    moon: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`,
+    shield: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>`,
+    zap: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
+    eye: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`,
+    layers: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>`,
     chevronDown: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
     chevronRight: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`,
     steer: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/></svg>`,
-    verify: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>`,
+    verify: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>`,
     bookmark: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>`,
   };
 
@@ -268,6 +274,87 @@
     clearTimeout(showToast._t);
     showToast._t = setTimeout(() => t.classList.add('hidden'), 2600);
   }
+
+  function confirmDialog({
+    title = '请确认',
+    message = '',
+    confirmText = '确定',
+    cancelText = '取消',
+    danger = false,
+  } = {}) {
+    if (typeof document === 'undefined' || !document.body || typeof HTMLDialogElement === 'undefined') {
+      return Promise.resolve(typeof confirm === 'function' ? confirm(message) : true);
+    }
+    document.querySelector('.confirm-dialog')?.close();
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      const dialog = document.createElement('dialog');
+      dialog.className = 'confirm-dialog';
+      dialog.setAttribute('aria-labelledby', 'confirmDialogTitle');
+      dialog.innerHTML = `
+        <div class="confirm-head">
+          <div class="confirm-icon${danger ? ' danger' : ''}" aria-hidden="true">${danger ? ICONS.trash : ICONS.shield}</div>
+          <div class="confirm-copy">
+            <h3 id="confirmDialogTitle"></h3>
+            <p class="confirm-message"></p>
+          </div>
+        </div>
+        <div class="confirm-actions">
+          <button type="button" class="btn-outline" data-confirm="cancel"></button>
+          <button type="button" class="${danger ? 'btn-danger-solid' : 'btn-solid'}" data-confirm="ok"></button>
+        </div>
+      `;
+      dialog.querySelector('#confirmDialogTitle').textContent = title;
+      dialog.querySelector('.confirm-message').textContent = message;
+      const cancelBtn = dialog.querySelector('[data-confirm="cancel"]');
+      const okBtn = dialog.querySelector('[data-confirm="ok"]');
+      cancelBtn.textContent = cancelText;
+      okBtn.textContent = confirmText;
+
+      cancelBtn.addEventListener('click', () => {
+        finish(false);
+        dialog.close();
+      });
+      okBtn.addEventListener('click', () => {
+        finish(true);
+        dialog.close();
+      });
+      dialog.addEventListener('cancel', (e) => {
+        e.preventDefault();
+        finish(false);
+        dialog.close();
+      });
+      dialog.addEventListener('click', (e) => {
+        if (e.target === dialog) {
+          finish(false);
+          dialog.close();
+        }
+      });
+      dialog.addEventListener('close', () => {
+        dialog.remove();
+        finish(false);
+      }, { once: true });
+
+      document.body.appendChild(dialog);
+      dialog.showModal();
+      (danger ? cancelBtn : okBtn).focus();
+    });
+  }
+  globalThis.LiziConfirm = confirmDialog;
+  globalThis.LiziAsk = (message, opts = {}) =>
+    confirmDialog({
+      title: opts.title || '请确认',
+      message,
+      confirmText: opts.confirmText || '确认',
+      cancelText: opts.cancelText || '取消',
+      danger: Boolean(opts.danger),
+    });
+  globalThis.LiziToast = showToast;
 
   // ==================== THEME & CONFIG ====================
   function applyTheme(theme) {
@@ -647,10 +734,36 @@
     syncWelcomeOnboarding();
   }
 
+  function visibleModelsForProfile(profile) {
+    if (!profile) return [];
+    const current = String(profile.model || '').trim();
+    const available = Array.isArray(profile.available_models)
+      ? [...new Set(profile.available_models.map((m) => String(m || '').trim()).filter(Boolean))]
+      : [];
+    const curated = Array.isArray(profile.visible_models)
+      ? [...new Set(profile.visible_models.map((m) => String(m || '').trim()).filter(Boolean))]
+      : [];
+    if (curated.length > 0) {
+      const out = [...curated];
+      if (current && !out.includes(current)) out.unshift(current);
+      return out;
+    }
+    if (available.length > 0) {
+      if (current && !available.includes(current)) return [current, ...available];
+      return available;
+    }
+    return current ? [current] : [];
+  }
+
   function renderModelPopover() {
     studioPreferences.popover();
     const list = $('popModelList');
+    const footer = $('popModelFooter');
     list.innerHTML = '';
+    if (footer) {
+      footer.innerHTML = '';
+      footer.classList.add('hidden');
+    }
 
     // Strictly show ONLY the active provider's models!
     const ap = activeProfile();
@@ -661,9 +774,14 @@
       return;
     }
 
-    const models = (ap.available_models && ap.available_models.length > 0)
-      ? ap.available_models
+    const allModels = (ap.available_models && ap.available_models.length > 0)
+      ? [...new Set(ap.available_models.map((m) => String(m || '').trim()).filter(Boolean))]
       : (ap.model ? [ap.model] : []);
+    const rawModels = visibleModelsForProfile(ap);
+    const currentModel = String(ap.model || '').trim();
+    const models = currentModel
+      ? [...rawModels].sort((a, b) => (a === currentModel ? -1 : b === currentModel ? 1 : 0))
+      : rawModels;
 
     if (models.length === 0) {
       list.innerHTML = '<div style="padding:8px;font-size:12px;color:var(--text-3)">暂无模型，请在设置中同步最新模型列表。</div>';
@@ -690,9 +808,40 @@
       });
       list.appendChild(btn);
     }
+
+    const hiddenCount = Math.max(0, allModels.length - models.length);
+    if (!isMockProfile(ap) && allModels.length > 1 && (hiddenCount > 0 || allModels.length > 3)) {
+      const manageBtn = document.createElement('button');
+      manageBtn.type = 'button';
+      manageBtn.className = 'pop-model-manage';
+      manageBtn.textContent = hiddenCount > 0
+        ? `已隐藏 ${hiddenCount} 个模型 · 调整展示`
+        : '筛选常用展示模型…';
+      manageBtn.addEventListener('click', () => {
+        $('modelPopover').classList.add('hidden');
+        openSettingsModal('connections', ap.id);
+        setTimeout(() => $('visibleModelSearch')?.focus?.(), 60);
+      });
+      if (footer) {
+        footer.appendChild(manageBtn);
+        footer.classList.remove('hidden');
+      } else {
+        list.appendChild(manageBtn);
+      }
+    }
   }
 
   // ==================== MULTI-PROJECT WORKSPACES ====================
+  function formatProjectSubpath(rawPath) {
+    const clean = cleanPathDisplay(rawPath).replace(/[\\/]+$/, '');
+    const desktopMatch = clean.match(/[\\/]Desktop[\\/](.+)$/i);
+    if (desktopMatch) return `Desktop\\${desktopMatch[1]}`;
+    const sep = clean.includes('\\') ? '\\' : '/';
+    const parts = clean.split(/[\\/]/).filter(Boolean);
+    if (parts.length <= 2) return clean;
+    return `…${sep}${parts[parts.length - 2]}${sep}${parts[parts.length - 1]}`;
+  }
+
   async function loadProjects() {
     const res = await fetch('/api/projects');
     if (!res.ok) return;
@@ -700,6 +849,8 @@
     workspace = data.active_workspace || '';
     activeProjectId = data.active_project_id || null;
     projects = data.projects || [];
+    generalSessions = data.general_sessions || [];
+    expandedWorkspaces.add(activeProjectId || '__general__');
     if (config) {
       config.projects = projects;
       config.active_project_id = activeProjectId;
@@ -716,13 +867,13 @@
     const generalBtn = $('btnGeneralMode');
     const promptInput = $('promptInput');
     $('btnProjectTools')?.classList.toggle('hidden', !active);
-    $('btnProjectTools')?.classList.remove('is-trusted');
+    $('btnProjectTools')?.classList.toggle('is-trusted', Boolean(active && config?.sandbox_mode === 'trusted_local'));
 
     if (generalBtn) generalBtn.classList.toggle('active', !active);
 
     if (active) {
       $('activeProjectName').textContent = active.name;
-      badge.title = active.path;
+      badge.title = cleanPathDisplay(active.display_path || active.path);
       badge.classList.remove('hidden');
       if (gitBtn) gitBtn.classList.remove('hidden');
       if (modeAnchor) modeAnchor.classList.remove('hidden');
@@ -739,58 +890,221 @@
     }
   }
 
-  function renderProjectList() {
-    const el = $('projectList');
-    el.innerHTML = '';
-    syncActiveProjectBadge();
+  async function switchAndOpenSession(projectOrNull, sid, title) {
+    const targetId = projectOrNull?.id || null;
+    if (targetId !== activeProjectId) {
+      if (conversation.hasAnyStreaming()) {
+        showToast('有任务正在运行，暂不支持切换工作空间（同工作空间内可自由切换对话）');
+        return;
+      }
+      const res = await fetch('/api/projects/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project_id: targetId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || '切换失败');
+        return;
+      }
+      workspace = data.active_workspace || '';
+      activeProjectId = data.active_project_id || null;
+      projects = data.projects || [];
+      generalSessions = data.general_sessions || [];
+      expandedWorkspaces.add(activeProjectId || '__general__');
+      if (config) {
+        config.projects = projects;
+        config.active_project_id = activeProjectId;
+      }
+      $('settingsWorkspacePath').textContent = workspace || '通用对话（未绑定项目目录）';
+      session.showArchived = false;
+      $('btnShowArchived').classList.remove('active');
+      renderProjectList();
+      await loadSessions();
+      if (activeProjectId) loadGitDiff();
+    }
+    await sessions.openSession(sid, title);
+  }
 
-    if (projects.length === 0) {
-      el.innerHTML = '<div style="padding:6px 10px;font-size:12px;color:var(--text-3)">点右上角 + 打开本地文件夹</div>';
+  function renderNestedSessions(container, projectOrNull, list, q) {
+    const filtered = q
+      ? list.filter((s) => String(s.title || '').toLowerCase().includes(q))
+      : list;
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'ws-empty';
+      empty.textContent = q ? '没有匹配的对话' : '暂无对话';
+      container.appendChild(empty);
       return;
     }
+    const runningIds = conversation.runningSessionIds();
+    for (const s of filtered) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.dataset.sid = s.session_id;
+      item.className = 'ws-child-row' + (runningIds.has(s.session_id) ? ' is-running' : '');
+      item.title = s.title || '对话';
+      item.innerHTML = `<span class="session-running-dot" aria-label="运行中" title="运行中"></span><span class="ws-child-title">${escapeHtml(s.title || '对话')}</span>`;
+      item.addEventListener('click', () => switchAndOpenSession(projectOrNull, s.session_id, s.title));
+      container.appendChild(item);
+    }
+  }
 
-    for (const p of projects) {
-      const isActive = p.id === activeProjectId;
-      const row = document.createElement('div');
-      row.className = 'project-row' + (isActive ? ' active' : '');
-      row.title = p.path;
-      row.innerHTML = `
-        <div class="project-main">
-          <span class="btn-svg">${ICONS.folder}</span>
-          <span class="project-name">${escapeHtml(p.name)}</span>
-        </div>
-        <div class="project-ops">
-          <button class="op-btn danger" data-op="del" title="从列表移除项目">${ICONS.x}</button>
-        </div>
-      `;
+  function renderProjectList() {
+    const el = $('projectList');
+    const sessionListEl = $('sessionList');
+    const genGroup = $('generalWsGroup');
+    const genChildren = $('generalWsChildren');
+    const genCount = $('generalWsCount');
+    const q = (session.searchQuery || '').trim().toLowerCase();
 
-      row.querySelector('.project-main').addEventListener('click', () => {
-        if (isActive) {
-          exitProjectMode();
-        } else {
-          selectProject(p);
-        }
-      });
+    syncActiveProjectBadge();
 
-      const delBtn = row.querySelector('[data-op="del"]');
-      if (delBtn) {
-        delBtn.addEventListener('click', async (e) => {
-          e.stopPropagation();
-          await removeProject(p);
-        });
+    // Dock #sessionList safely before clearing containers so its DOM node is never discarded.
+    if (sessionListEl && sessionListEl.parentNode) {
+      sessionListEl.parentNode.removeChild(sessionListEl);
+    }
+
+    // Update General Chat group
+    const genActive = !activeProjectId;
+    const genMatches = q
+      ? generalSessions.filter((s) => String(s.title || '').toLowerCase().includes(q))
+      : generalSessions;
+    const genExpanded = expandedWorkspaces.has('__general__') || (q.length > 0 && genMatches.length > 0);
+    if (genCount) {
+      genCount.textContent = String(generalSessions.length);
+      genCount.classList.toggle('hidden', generalSessions.length === 0);
+    }
+    genGroup?.classList.toggle('expanded', genExpanded);
+    if (genChildren) {
+      genChildren.innerHTML = '';
+      genChildren.classList.toggle('hidden', !genExpanded);
+      if (genActive && sessionListEl) {
+        genChildren.appendChild(sessionListEl);
+      } else {
+        renderNestedSessions(genChildren, null, generalSessions, q);
       }
+    }
 
-      el.appendChild(row);
+    // Rebuild project groups
+    el.innerHTML = '';
+    if (projects.length === 0) {
+      const hint = document.createElement('div');
+      hint.className = 'ws-empty';
+      hint.style.padding = '8px 10px';
+      hint.textContent = '点上方 + 打开本地文件夹';
+      el.appendChild(hint);
+    } else {
+      for (const p of projects) {
+        const isActive = p.id === activeProjectId;
+        const pSessions = Array.isArray(p.sessions) ? p.sessions : [];
+        const pMatches = q
+          ? pSessions.filter((s) => String(s.title || '').toLowerCase().includes(q))
+          : pSessions;
+        const isExpanded = expandedWorkspaces.has(p.id) || (q.length > 0 && pMatches.length > 0);
+        const fullPath = cleanPathDisplay(p.display_path || p.path);
+        const subPath = formatProjectSubpath(fullPath);
+
+        const group = document.createElement('div');
+        group.className = 'ws-group' + (isExpanded ? ' expanded' : '');
+        group.dataset.ws = p.id;
+
+        const row = document.createElement('div');
+        row.className = 'project-row' + (isActive ? ' active' : '');
+        row.title = fullPath;
+        row.innerHTML = `
+          <button type="button" class="ws-chevron" data-op="toggle" aria-label="展开或收起对话" title="${isExpanded ? '收起' : '展开'}对话">${ICONS.chevronRight}</button>
+          <div class="project-main">
+            <span class="btn-svg">${ICONS.folder}</span>
+            <div class="project-meta">
+              <span class="project-name">${escapeHtml(p.name)}</span>
+              <span class="project-path">${escapeHtml(subPath)}</span>
+            </div>
+          </div>
+          <span class="ws-count${pSessions.length === 0 ? ' hidden' : ''}">${pSessions.length}</span>
+          <div class="project-ops">
+            <button type="button" class="op-btn" data-op="new-chat" title="在此项目新建对话">${ICONS.plus}</button>
+            <button type="button" class="op-btn danger" data-op="del" title="移除工作空间（不删除本地文件）">${ICONS.x}</button>
+          </div>
+        `;
+
+        const toggleExpand = (e) => {
+          e?.stopPropagation?.();
+          if (expandedWorkspaces.has(p.id)) expandedWorkspaces.delete(p.id);
+          else expandedWorkspaces.add(p.id);
+          renderProjectList();
+        };
+        row.querySelector('[data-op="toggle"]')?.addEventListener('click', toggleExpand);
+
+        const onSelect = () => {
+          if (!isActive) selectProject(p);
+          else if (!expandedWorkspaces.has(p.id)) {
+            expandedWorkspaces.add(p.id);
+            renderProjectList();
+          }
+        };
+        row.addEventListener('click', (e) => {
+          if (e?.target?.closest?.('.project-ops, .ws-chevron')) return;
+          onSelect();
+        });
+        row.querySelector('.project-main').addEventListener('click', (e) => {
+          e?.stopPropagation?.();
+          onSelect();
+        });
+
+        row.querySelector('[data-op="new-chat"]')?.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          if (!isActive) {
+            if (conversation.hasAnyStreaming()) {
+              showToast('有任务正在运行，暂不支持切换工作空间（同工作空间内可自由新建对话）');
+              return;
+            }
+            await selectProject(p);
+          } else {
+            expandedWorkspaces.add(p.id);
+            renderProjectList();
+            resetToNewChat();
+          }
+          $('promptInput')?.focus();
+        });
+
+        const delBtn = row.querySelector('[data-op="del"]');
+        if (delBtn) {
+          delBtn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            await removeProject(p);
+          });
+        }
+
+        const children = document.createElement('div');
+        children.className = 'ws-children' + (isExpanded ? '' : ' hidden');
+        if (isActive && sessionListEl) {
+          children.appendChild(sessionListEl);
+        } else {
+          renderNestedSessions(children, p, pSessions, q);
+        }
+
+        group.appendChild(row);
+        group.appendChild(children);
+        el.appendChild(group);
+      }
+    }
+
+    // Safety net: guarantee #sessionList stays mounted in the document.
+    if (sessionListEl && !sessionListEl.parentNode && genChildren) {
+      genChildren.appendChild(sessionListEl);
     }
   }
 
   async function exitProjectMode() {
+    expandedWorkspaces.add('__general__');
     if (!activeProjectId) {
+      renderProjectList();
       resetToNewChat();
       return;
     }
-    if (isStreaming()) {
-      showToast('当前有运行中的任务，请先停止后再切换');
+    if (conversation.hasAnyStreaming()) {
+      showToast('有任务正在运行，暂不支持切换工作空间');
       return;
     }
     const res = await fetch('/api/projects/select', {
@@ -806,6 +1120,7 @@
     workspace = '';
     activeProjectId = null;
     projects = data.projects || [];
+    generalSessions = data.general_sessions || [];
     if (config) {
       config.projects = projects;
       config.active_project_id = null;
@@ -820,8 +1135,8 @@
   }
 
   async function selectProject(p) {
-    if (isStreaming()) {
-      showToast('当前有运行中的任务，请先停止后再切换项目');
+    if (conversation.hasAnyStreaming()) {
+      showToast('有任务正在运行，暂不支持切换工作空间');
       return;
     }
     const res = await fetch('/api/projects/select', {
@@ -837,6 +1152,8 @@
     workspace = data.active_workspace || '';
     activeProjectId = data.active_project_id || null;
     projects = data.projects || [];
+    generalSessions = data.general_sessions || [];
+    expandedWorkspaces.add(p.id);
     if (config) {
       config.projects = projects;
       config.active_project_id = activeProjectId;
@@ -852,8 +1169,8 @@
   }
 
   async function pickLocalProjectFolder() {
-    if (isStreaming()) {
-      showToast('当前有运行中的任务，请先停止后再切换项目');
+    if (conversation.hasAnyStreaming()) {
+      showToast('有任务正在运行，暂不支持切换工作空间');
       return;
     }
     if (isPickingProject) return;
@@ -877,8 +1194,10 @@
       if (data.cancelled) return;
 
       projects = data.projects || [];
+      generalSessions = data.general_sessions || [];
       activeProjectId = data.active_project_id || null;
       workspace = data.active_workspace || workspace;
+      if (activeProjectId) expandedWorkspaces.add(activeProjectId);
       if (config) {
         config.projects = projects;
         config.active_project_id = activeProjectId;
@@ -923,6 +1242,8 @@
     workspace = data.active_workspace;
     activeProjectId = data.active_project_id;
     projects = data.projects || [];
+    generalSessions = data.general_sessions || [];
+    if (activeProjectId) expandedWorkspaces.add(activeProjectId);
     if (config) {
       config.projects = projects;
       config.active_project_id = activeProjectId;
@@ -939,7 +1260,26 @@
   }
 
   async function removeProject(p) {
-    if(isStreaming()) return showToast('请先完成或停止当前任务，再移除项目。');
+    if (conversation.hasAnyStreaming()) return showToast('请先完成或停止当前任务，再移除项目。');
+    const loadedCount = p.id === activeProjectId && Array.isArray(p.sessions)
+      ? p.sessions.length
+      : 0;
+    const totalCount = Math.max(
+      Number(p.total_sessions) || 0,
+      Array.isArray(p.sessions) ? p.sessions.length : 0,
+      loadedCount,
+    );
+    const message = totalCount > 0
+      ? `该工作空间下有 ${totalCount} 个对话。\n\n移除只会将此工作空间从侧边栏取消关联，不会删除本地文件，也不会把这些对话归入「通用对话」。\n\n之后重新添加同一文件夹，即可恢复这些历史对话。`
+      : '移除只会将此工作空间从侧边栏取消关联，不会删除本地文件。';
+    const ok = await confirmDialog({
+      title: `移除工作空间「${p.name}」`,
+      message,
+      confirmText: '确认移除',
+      cancelText: '取消',
+      danger: true,
+    });
+    if (!ok) return;
     const res = await fetch(`/api/projects/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
     const data = await res.json();
     if (!res.ok) {
@@ -951,6 +1291,9 @@
     workspace = data.active_workspace;
     activeProjectId = data.active_project_id;
     projects = data.projects || [];
+    generalSessions = data.general_sessions || [];
+    expandedWorkspaces.delete(p.id);
+    if (switched) expandedWorkspaces.add(activeProjectId || '__general__');
     if (config) {
       config.projects = projects;
       config.active_project_id = activeProjectId;
@@ -1160,7 +1503,7 @@
     }
     switchSettingsTab(tab);
     $('settingsModal').classList.remove('hidden');
-    $('btnCloseSettings').focus({preventScroll:true});
+    ($('settingsModal').querySelector('.modal') || $('btnCloseSettings')).focus({preventScroll:true});
   }
 
   function updateMockFields() {
@@ -1170,6 +1513,83 @@
   }
 
   let editorProfiles=[], editorCapabilities=new Map();
+  function updateVisibleModelsCount(p, allCount) {
+    const countEl = $('visibleModelsCount');
+    if (!countEl) return;
+    const curated = Array.isArray(p?.visible_models) ? p.visible_models.filter(Boolean) : [];
+    countEl.textContent = curated.length > 0
+      ? `已选 ${curated.length} / ${allCount}`
+      : `全部展示（${allCount}）`;
+  }
+
+  function renderVisibleModelsEditor(p, query = '') {
+    const field = $('visibleModelsField');
+    const listEl = $('visibleModelsList');
+    if (!field || !listEl) return;
+    const available = p && Array.isArray(p.available_models)
+      ? [...new Set(p.available_models.map((m) => String(m || '').trim()).filter(Boolean))]
+      : [];
+    if (!p || p.provider === 'mock' || available.length <= 1) {
+      field.classList.add('hidden');
+      listEl.innerHTML = '';
+      return;
+    }
+    if (!Array.isArray(p.visible_models)) p.visible_models = [];
+    const selectedSet = new Set(p.visible_models.filter((m) => available.includes(m)));
+    p.visible_models = available.filter((m) => selectedSet.has(m));
+    field.classList.remove('hidden');
+    updateVisibleModelsCount(p, available.length);
+
+    const q = String(query || '').trim().toLowerCase();
+    const currentModel = String(p.model || '').trim();
+    let ordered = q
+      ? available.filter((m) => m.toLowerCase().includes(q))
+      : [...available].sort((a, b) => {
+          const rank = (m) => (m === currentModel ? 0 : selectedSet.has(m) ? 1 : 2);
+          return rank(a) - rank(b);
+        });
+
+    listEl.replaceChildren();
+    if (ordered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'vm-empty';
+      empty.textContent = '没有匹配的模型';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const m of ordered) {
+      const row = document.createElement('label');
+      const isSelected = selectedSet.has(m);
+      row.className = 'vm-row' + (isSelected ? ' is-selected' : '');
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = m;
+      box.checked = isSelected;
+      box.addEventListener('change', () => {
+        if (box.checked) {
+          if (!p.visible_models.includes(m)) p.visible_models.push(m);
+        } else {
+          p.visible_models = p.visible_models.filter((x) => x !== m);
+        }
+        row.classList.toggle('is-selected', box.checked);
+        updateVisibleModelsCount(p, available.length);
+      });
+      const name = document.createElement('span');
+      name.className = 'vm-name';
+      name.textContent = m;
+      row.appendChild(box);
+      row.appendChild(name);
+      if (m === currentModel) {
+        const tag = document.createElement('span');
+        tag.className = 'vm-current-tag';
+        tag.textContent = '当前';
+        row.appendChild(tag);
+      }
+      listEl.appendChild(row);
+    }
+  }
+
   function renderProfileEditor() {
     const list = $('profileList');
     list.innerHTML = '';
@@ -1218,6 +1638,8 @@
       p.available_models && p.available_models.length > 0
         ? `已同步 ${p.available_models.length} 个模型：${p.available_models.slice(0, 5).join(', ')}${p.available_models.length > 5 ? ' …' : ''}`
         : '填入密钥后可直接保存。未指定模型时，栗子会从服务商返回的列表中选择。';
+    if ($('visibleModelSearch')) $('visibleModelSearch').value = '';
+    renderVisibleModelsEditor(p, '');
     $('btnDeleteProfile').classList.toggle('hidden', p.id === 'mock');
     updateMockFields();
   }
@@ -1228,6 +1650,7 @@
     if(p.api_base!==$('editApiBase').value.trim() || p.provider!==$('editProvider').value ||
        p.api_key!==$('editApiKey').value.trim()){
       p.available_models=[];
+      p.visible_models=[];
       editorCapabilities.delete(p.id);
     }
     p.label=$('editLabel').value.trim()||p.id;
@@ -1236,6 +1659,7 @@
     p.api_key = $('editApiKey').value.trim();
     p.model = $('editModel').value.trim();
     if (!p.available_models) p.available_models = [];
+    if (!Array.isArray(p.visible_models)) p.visible_models = [];
     if (p.model && !p.available_models.includes(p.model)) {
       p.available_models.unshift(p.model);
     }
@@ -1424,15 +1848,28 @@
     });
 
     $('btnNewChat').addEventListener('click', () => {
-      if(isStreaming())return showToast('请先完成或停止当前任务，再开始新对话。');
       session.showArchived = false;
       $('btnShowArchived').classList.remove('active');
       resetToNewChat();
       loadSessions();
+      $('promptInput')?.focus();
     });
 
     $('btnGeneralMode').addEventListener('click', () => {
       exitProjectMode();
+    });
+    const toggleGeneralExpand = (e) => {
+      e?.stopPropagation?.();
+      if (expandedWorkspaces.has('__general__')) expandedWorkspaces.delete('__general__');
+      else expandedWorkspaces.add('__general__');
+      renderProjectList();
+    };
+    $('generalWsChevron')?.addEventListener('click', toggleGeneralExpand);
+    $('generalWsChevron')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleGeneralExpand(e);
+      }
     });
 
     $('btnExitProject')?.addEventListener('click', (e) => {
@@ -1451,13 +1888,67 @@
       session.searchQuery = e.target.value || '';
       $('btnClearSessionSearch').classList.toggle('hidden', session.searchQuery.length === 0);
       renderSessionList();
+      renderProjectList();
     });
     $('btnClearSessionSearch').addEventListener('click', () => {
       session.searchQuery = '';
       $('inputSessionSearch').value = '';
       $('btnClearSessionSearch').classList.add('hidden');
       renderSessionList();
+      renderProjectList();
       $('inputSessionSearch').focus();
+    });
+    $('inputSessionSearch').addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (session.searchQuery) {
+          e.stopPropagation();
+          session.searchQuery = '';
+          $('inputSessionSearch').value = '';
+          $('btnClearSessionSearch').classList.add('hidden');
+          renderSessionList();
+          renderProjectList();
+        }
+        $('inputSessionSearch').blur();
+      }
+    });
+
+    // Global keyboard polish: Ctrl/Cmd+K focuses search, Esc dismisses popovers/forms
+    document.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 'k') {
+        if (!$('settingsModal').classList.contains('hidden')) return;
+        e.preventDefault();
+        if ($('sidebar').classList.contains('collapsed')) {
+          $('sidebar').classList.remove('collapsed');
+          $('btnExpandSidebar').classList.add('hidden');
+        }
+        const search = $('inputSessionSearch');
+        search.focus();
+        search.select?.();
+        return;
+      }
+      if (e.key === 'Escape') {
+        $('modelPopover')?.classList?.add('hidden');
+        $('modePopover')?.classList?.add('hidden');
+        $('cpPopover')?.classList?.add('hidden');
+        if (!$('addProjectForm')?.classList?.contains('hidden')) {
+          $('addProjectForm').classList.add('hidden');
+        }
+      }
+    });
+
+    // Floating scroll-to-bottom button
+    const syncScrollBottomBtn = () => {
+      const tl = $('timeline');
+      const btn = $('btnScrollBottom');
+      if (!tl || !btn) return;
+      const isEmpty = $('mainPane')?.classList?.contains('is-empty');
+      const gap = tl.scrollHeight - tl.scrollTop - tl.clientHeight;
+      btn.classList.toggle('hidden', Boolean(isEmpty) || gap < 180);
+    };
+    $('timeline')?.addEventListener('scroll', syncScrollBottomBtn, { passive: true });
+    $('btnScrollBottom')?.addEventListener('click', () => {
+      const tl = $('timeline');
+      tl?.scrollTo?.({ top: tl.scrollHeight, behavior: 'smooth' });
     });
 
     // Git Diff Drawer
@@ -1545,7 +2036,16 @@
     document.querySelectorAll('#modePopover .pop-mode-item').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const nextMode = btn.dataset.mode;
-        if(nextMode==='auto'&&config.execution_mode!=='auto'&&!confirm('开启后，栗子可以在已授权范围内直接修改项目文件和执行命令。确认开启自动执行？'))return;
+        if (nextMode === 'auto' && config.execution_mode !== 'auto') {
+          const ok = await confirmDialog({
+            title: '开启自动执行',
+            message: '开启后，栗子将直接执行文件修改、子任务合并、命令、办公文档与浏览器操作，不再逐次弹窗确认。确认开启自动执行？',
+            confirmText: '确认开启',
+            cancelText: '取消',
+            danger: false,
+          });
+          if (!ok) return;
+        }
         try{await saveConfigToServer({...config,execution_mode:nextMode});}catch(e){return showToast(e.message);}
         $('modePopover').classList.add('hidden');
         showToast(`已切换：${MODE_META[nextMode]?.full || nextMode}`);
@@ -1644,7 +2144,15 @@
       if (e.dataTransfer?.files?.length) await handleFilesSelected(e.dataTransfer.files);
     });
 
-    $('promptInput').addEventListener('input', autoResize);
+    const syncSendDraftState = () => {
+      const hasDraft = Boolean($('promptInput')?.value?.trim());
+      $('btnSend')?.classList?.toggle('has-draft', hasDraft);
+    };
+    $('promptInput').addEventListener('input', () => {
+      autoResize();
+      syncSendDraftState();
+    });
+    syncSendDraftState();
     $('promptInput').addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
@@ -1676,14 +2184,41 @@
         api_key: '',
         model: '',
         available_models: [],
+        visible_models: [],
       });
       editingProfileId = id;
       renderProfileEditor();
     });
 
+    $('visibleModelSearch')?.addEventListener('input', (e) => {
+      const p = editorProfiles.find((x) => x.id === editingProfileId);
+      if (p) renderVisibleModelsEditor(p, e.target.value || '');
+    });
+    $('btnVisibleOnlyCurrent')?.addEventListener('click', () => {
+      const p = editorProfiles.find((x) => x.id === editingProfileId);
+      if (!p) return;
+      const cur = $('editModel').value.trim() || p.model;
+      p.model = cur;
+      p.visible_models = cur ? [cur] : [];
+      renderVisibleModelsEditor(p, $('visibleModelSearch')?.value || '');
+    });
+    $('btnVisibleShowAll')?.addEventListener('click', () => {
+      const p = editorProfiles.find((x) => x.id === editingProfileId);
+      if (!p) return;
+      p.visible_models = [];
+      renderVisibleModelsEditor(p, $('visibleModelSearch')?.value || '');
+    });
+
     $('btnDeleteProfile').addEventListener('click', async () => {
       const deleted=editingProfileId;
-      if(!confirm('移除此连接和它的模型配置？'))return;
+      const ok = await confirmDialog({
+        title: '移除模型连接',
+        message: '移除此连接和它的模型配置？',
+        confirmText: '移除',
+        cancelText: '取消',
+        danger: true,
+      });
+      if (!ok) return;
       if(config.profiles.some(p=>p.id===deleted)){
         const profiles=config.profiles.filter(p=>p.id!==deleted);
         const model_policies={...config.model_policies};
@@ -1706,6 +2241,9 @@
       const chosen=selectOnboardingModel(list,MODEL_ONBOARDING[p.id]?.preferred||[],p.model);
       if(!chosen)throw Error('未找到可对话的模型，请手动填写模型名称。');
       p.available_models=list;
+      if (Array.isArray(p.visible_models) && p.visible_models.length > 0) {
+        p.visible_models = p.visible_models.filter((m) => list.includes(m));
+      }
       if(data.capabilities)editorCapabilities.set(p.id,data.capabilities);
       p.model=chosen;
       return list;
@@ -1732,7 +2270,8 @@
         }
         picker.classList.remove('hidden');
         picker.onchange = () => { $('editModel').value = picker.value; };
-        $('availModelsHint').textContent = `已同步 ${list.length} 个最新模型，保存后可在输入框右下角随时切换。`;
+        $('availModelsHint').textContent = `已同步 ${list.length} 个最新模型，可在下方勾选常用展示模型。`;
+        renderVisibleModelsEditor(p, $('visibleModelSearch')?.value || '');
         showToast(`已同步 ${list.length} 个最新模型`);
       } catch (e) {
         showToast(e.message);
@@ -1846,13 +2385,51 @@
   const sessions = createSessions({
     $, session, ICONS, escapeHtml, showToast, renderTimeline, loadGitDiff,
     isStreaming:()=>conversation.isStreaming(),
+    attachRunningSession:(sid)=>conversation.attachRunningSession(sid),
+    onViewChanged:()=>conversation.syncStreamingUI(),
+    getRunningSessionIds:()=>conversation.runningSessionIds(),
     onScopeChange:()=>conversation.clearDraft(),
+    onSessionsChange: (list, archived) => {
+      if (archived) return;
+      const compact = list.map((s) => ({
+        session_id: s.session_id,
+        title: s.title,
+        pinned: s.pinned,
+        updated_at: s.updated_at,
+      }));
+      if (!activeProjectId) {
+        generalSessions = compact;
+        const gc = $('generalWsCount');
+        if (gc) {
+          gc.textContent = String(compact.length);
+          gc.classList.toggle('hidden', compact.length === 0);
+        }
+      } else {
+        const active = projects.find((p) => p.id === activeProjectId);
+        if (active) {
+          active.sessions = compact;
+          const rowCount = document.querySelector(`.ws-group[data-ws="${activeProjectId}"] .ws-count`);
+          if (rowCount) {
+            rowCount.textContent = String(compact.length);
+            rowCount.classList.toggle('hidden', compact.length === 0);
+          }
+        }
+      }
+    },
+    confirmDialog,
   });
   const { loadSessions, renderSessionList, resetToNewChat, syncCheckpointsHeader } = sessions;
   const conversation = createConversation({
     $, session, ICONS, timeline, showToast, escapeHtml, renderMarkdown, wireCopyButtons,
     activeProfile, profileReady, openSettingsModal, loadSessions, loadGitDiff, syncCheckpointsHeader,
     getModelDestinationKey:studioPreferences.destination,
+    onRunsChange: (ids) => {
+      sessions.syncRunningDots(ids);
+      document.querySelectorAll('.ws-child-row[data-sid]').forEach((el) => {
+        el.classList.toggle('is-running', ids.has(el.dataset.sid));
+      });
+    },
+    onSessionStarted: (sid, title) => sessions.upsertRunningSession(sid, title),
     runSettings: () => ({
       project_id:activeProjectId||'',
       use_routing:studioPreferences.usesRouting(),

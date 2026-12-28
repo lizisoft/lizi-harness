@@ -1,10 +1,16 @@
-<h1 align="center">🌰 Lizi Harness 2.2</h1>
+<h1 align="center">🌰 Lizi Harness 2.3</h1>
 
 <p align="center"><strong>Ask a question, edit a file, and review the change in one window.</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 <p align="center"><a href="https://github.com/lizisoft/lizi-harness/releases">Published versions</a> · <a href="LICENSE">MIT license</a></p>
 
-This branch contains **2.2.0**. Check the version on the Releases page before downloading. If the matching binary is unavailable, follow the build instructions below. Earlier screenshots show the 1.1 offline example.
+This branch contains **2.3.0**. Check the version on the Releases page before downloading. If the matching binary is unavailable, follow the build instructions below. Earlier screenshots show the 1.1 offline example.
+
+## What’s new in 2.3
+
+- **Direct strong-model mode (`--autonomy direct` / Settings → Advanced)**: trims prescriptive runtime prompts and micro-window pauses while keeping hard budgets, approvals, sandboxing, automatic checks, and repeat guards.
+- **Stronger deliverable checks & review**: flags unresolved failing `exec_cmd` checks after writes until retested, and checks committed files for merge conflict markers, empty/whitespace code deliverables, ragged CSV rows, and unbalanced HTML `<script>`/`<style>` tags.
+- **Executable practical benchmark (`evals/practical.py`)**: 10 real-world multi-file tasks across coding, refactoring, data reconciliation, OOXML Excel reporting, and CLI building, with `--self-test` and `--live --use-local-config` comparison across `basic`, `adaptive`, and `direct`.
 
 ## What's new in 2.2
 

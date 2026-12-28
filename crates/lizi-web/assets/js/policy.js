@@ -46,7 +46,7 @@ globalThis.LiziPolicy=(()=>{
     const panel=el('div','lz-stack'),title=el('div','lz-topline');
     title.append(el('strong','',p.label+'  /  '+(p.model||'尚未选择模型')),button('切换模型',()=>switchSettingsTab('models')));
     panel.append(title);
-    const mode=select('policyMode',[['adaptive','自适应执行'],['basic','基础执行 · 兼容 1.2']],a.mode||'adaptive');
+    const mode=select('policyMode',[['adaptive','自适应执行'],['direct','强模型直驱 · 减少框架干预'],['basic','基础执行 · 兼容 1.2']],a.mode||'adaptive');
     const cap=number('policySteps',config.max_steps??60,1,1000000),cost=number('policyCost',config.max_cost_usd??2,0.000001,1000000,'any');
     const base=el('div','lz-stack lz-panel');
     const blurb=el('p','lz-help');base.append(field('工作方式',mode),blurb,row(field('单次任务步数上限',cap),field('会话费用上限（美元，估算）',cost)),
@@ -74,8 +74,11 @@ globalThis.LiziPolicy=(()=>{
     updateAuto();
     const modeChanged=()=>{
       tune.n.hidden=mode.value==='basic';
-      blurb.textContent=tune.n.hidden?'固定步数预算，最多验收两次。用于重现旧版行为和对照测试。':
-        '模型自行决定是否分工和规划。出现新进展时可追加步数，始终受你设置的上限约束。';
+      blurb.textContent=mode.value==='basic'
+        ?'固定步数预算，最多验收两次。用于重现旧版行为和对照测试。'
+        :mode.value==='direct'
+          ?'减少提示和分窗干预，把规划与策略权交给强模型；仍保留硬预算、审批、命令隔离、自动文件检查和防死循环保护。'
+          :'模型自行决定是否分工和规划。出现新进展时可追加步数，始终受你设置的上限约束。';
     };
     mode.onchange=modeChanged;modeChanged();base.append(tune.n);panel.append(base);
     const isMock=isMockProfile(p);

@@ -1,4 +1,7 @@
-use crate::{api_error, folder_picker, state::AppState};
+use crate::{
+    api_error, folder_picker,
+    state::{clean_display_path, AppState},
+};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -41,14 +44,73 @@ fn infer_project_name(path: &std::path::Path) -> String {
         .to_string()
 }
 
+fn compact_session_items(sessions: Vec<lizi_protocol::SessionSummary>) -> Vec<Value> {
+    sessions
+        .into_iter()
+        .filter(|s| !s.archived)
+        .map(|s| {
+            json!({
+                "session_id": s.session_id,
+                "title": s.title,
+                "pinned": s.pinned,
+                "updated_at": s.updated_at,
+            })
+        })
+        .collect()
+}
+
+async fn build_projects_payload(state: &AppState, cfg: &HarnessConfig) -> (Value, Value) {
+    let state_bg = state.clone();
+    let projects_cfg = cfg.projects.clone();
+    tokio::task::spawn_blocking(move || {
+        let general_raw = state_bg.root_store.list_sessions().unwrap_or_default();
+        let general_sessions =
+            compact_session_items(state_bg.filter_sessions_for_scope(None, general_raw));
+
+        let projects: Vec<Value> = projects_cfg
+            .into_iter()
+            .map(|p| {
+                let pb = PathBuf::from(&p.path);
+                let display_path = clean_display_path(&pb);
+                let (sessions, total_sessions) = if pb.is_dir() {
+                    EventStore::default_in_workspace(&pb)
+                        .and_then(|s| s.list_sessions())
+                        .map(|list| {
+                            let scoped = state_bg.filter_sessions_for_scope(Some(&pb), list);
+                            let total = scoped.len();
+                            (compact_session_items(scoped), total)
+                        })
+                        .unwrap_or_else(|_| (Vec::new(), 0))
+                } else {
+                    (Vec::new(), 0)
+                };
+                json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "path": p.path,
+                    "display_path": display_path,
+                    "sessions": sessions,
+                    "total_sessions": total_sessions,
+                })
+            })
+            .collect();
+
+        (Value::Array(projects), Value::Array(general_sessions))
+    })
+    .await
+    .unwrap_or_else(|_| (Value::Array(Vec::new()), Value::Array(Vec::new())))
+}
+
 pub(super) async fn list_projects(State(state): State<AppState>) -> Json<Value> {
     let cfg = state.root_store.load_config();
     let has_project = state.current_project_workspace().is_some();
+    let (projects, general_sessions) = build_projects_payload(&state, &cfg).await;
     Json(json!({
         "has_project": has_project,
         "active_workspace": state.current_workspace_display(),
         "active_project_id": cfg.active_project_id,
-        "projects": cfg.projects,
+        "projects": projects,
+        "general_sessions": general_sessions,
     }))
 }
 
@@ -128,15 +190,19 @@ pub(super) async fn add_project(
     Json(req): Json<AddProjectReq>,
 ) -> Response {
     match register_project_dir(&state, &req.path, req.name.as_deref()) {
-        Ok((project, cfg)) => Json(json!({
-            "ok": true,
-            "has_project": true,
-            "project": project,
-            "active_workspace": state.current_workspace_display(),
-            "active_project_id": cfg.active_project_id,
-            "projects": cfg.projects,
-        }))
-        .into_response(),
+        Ok((project, cfg)) => {
+            let (projects, general_sessions) = build_projects_payload(&state, &cfg).await;
+            Json(json!({
+                "ok": true,
+                "has_project": true,
+                "project": project,
+                "active_workspace": state.current_workspace_display(),
+                "active_project_id": cfg.active_project_id,
+                "projects": projects,
+                "general_sessions": general_sessions,
+            }))
+            .into_response()
+        }
         Err((status, msg)) => api_error(status, msg),
     }
 }
@@ -159,16 +225,20 @@ pub(super) async fn pick_project_folder(State(state): State<AppState>) -> Respon
         Ok(Ok(Some(dir))) => {
             let path_str = dir.to_string_lossy().to_string();
             match register_project_dir(&state, &path_str, None) {
-                Ok((project, cfg)) => Json(json!({
-                    "ok": true,
-                    "cancelled": false,
-                    "has_project": true,
-                    "project": project,
-                    "active_workspace": state.current_workspace_display(),
-                    "active_project_id": cfg.active_project_id,
-                    "projects": cfg.projects,
-                }))
-                .into_response(),
+                Ok((project, cfg)) => {
+                    let (projects, general_sessions) = build_projects_payload(&state, &cfg).await;
+                    Json(json!({
+                        "ok": true,
+                        "cancelled": false,
+                        "has_project": true,
+                        "project": project,
+                        "active_workspace": state.current_workspace_display(),
+                        "active_project_id": cfg.active_project_id,
+                        "projects": projects,
+                        "general_sessions": general_sessions,
+                    }))
+                    .into_response()
+                }
                 Err((status, msg)) => api_error(status, msg),
             }
         }
@@ -193,8 +263,11 @@ pub(super) async fn select_project(
     State(state): State<AppState>,
     Json(req): Json<SelectProjectReq>,
 ) -> Response {
-    let Ok(_scope) = state.project_lease.try_write() else {
-        return api_error(StatusCode::CONFLICT, "请先完成或停止当前任务，再切换项目。");
+    let scope = match state.project_lease.try_write() {
+        Ok(scope) => scope,
+        Err(_) => {
+            return api_error(StatusCode::CONFLICT, "请先完成或停止当前任务，再切换项目。");
+        }
     };
     let mut cfg = state.root_store.load_config();
     let target_id = req
@@ -213,13 +286,16 @@ pub(super) async fn select_project(
         if let Ok(mut guard) = state.active_workspace.write() {
             *guard = None;
         }
+        drop(scope);
+        let (projects, general_sessions) = build_projects_payload(&state, &cfg).await;
         return Json(json!({
             "ok": true,
             "has_project": false,
             "project": Value::Null,
             "active_workspace": "",
             "active_project_id": Value::Null,
-            "projects": cfg.projects,
+            "projects": projects,
+            "general_sessions": general_sessions,
         }))
         .into_response();
     };
@@ -253,6 +329,8 @@ pub(super) async fn select_project(
     if let Ok(mut guard) = state.active_workspace.write() {
         *guard = Some(canon);
     }
+    drop(scope);
+    let (projects, general_sessions) = build_projects_payload(&state, &cfg).await;
 
     Json(json!({
         "ok": true,
@@ -260,7 +338,8 @@ pub(super) async fn select_project(
         "project": project,
         "active_workspace": state.current_workspace_display(),
         "active_project_id": cfg.active_project_id,
-        "projects": cfg.projects,
+        "projects": projects,
+        "general_sessions": general_sessions,
     }))
     .into_response()
 }
@@ -269,8 +348,11 @@ pub(super) async fn delete_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    let Ok(_scope) = state.project_lease.try_write() else {
-        return api_error(StatusCode::CONFLICT, "请先完成或停止当前任务，再移除项目。");
+    let scope = match state.project_lease.try_write() {
+        Ok(scope) => scope,
+        Err(_) => {
+            return api_error(StatusCode::CONFLICT, "请先完成或停止当前任务，再移除项目。");
+        }
     };
     let mut cfg = state.root_store.load_config();
     let before = cfg.projects.len();
@@ -294,13 +376,16 @@ pub(super) async fn delete_project(
             *guard = None;
         }
     }
+    drop(scope);
+    let (projects, general_sessions) = build_projects_payload(&state, &cfg).await;
 
     Json(json!({
         "ok": true,
         "has_project": state.current_project_workspace().is_some(),
         "active_workspace": state.current_workspace_display(),
         "active_project_id": cfg.active_project_id,
-        "projects": cfg.projects,
+        "projects": projects,
+        "general_sessions": general_sessions,
     }))
     .into_response()
 }

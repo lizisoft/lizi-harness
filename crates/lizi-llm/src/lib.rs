@@ -12,6 +12,8 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 mod capabilities;
+mod completion_guard;
+use completion_guard::{chat_calls, checked_calls, stop_reason, tool_arguments};
 mod pricing;
 mod responses;
 mod retry;
@@ -89,6 +91,7 @@ pub struct OpenAiCompatProvider {
     model: String,
     capabilities: ModelCapabilities,
     history: responses::NativeOutputCache,
+    responses_fallback: std::sync::Arc<tokio::sync::Mutex<Option<OpenAiResponsesProvider>>>,
 }
 
 impl OpenAiCompatProvider {
@@ -107,6 +110,7 @@ impl OpenAiCompatProvider {
             model,
             capabilities,
             history: responses::NativeOutputCache::default(),
+            responses_fallback: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -562,6 +566,14 @@ impl LlmProvider for OpenAiCompatProvider {
         on_reasoning_delta: &mut (dyn for<'a> FnMut(&'a str) + Send),
     ) -> Result<LlmCompletion> {
         self.capabilities.validate_input(ctx, tools)?;
+        {
+            let guard = self.responses_fallback.lock().await;
+            if let Some(native) = guard.as_ref() {
+                return native
+                    .complete(ctx, tools, opts, on_delta, on_reasoning_delta)
+                    .await;
+            }
+        }
         let start = Instant::now();
         let url = format!("{}/chat/completions", self.api_base);
         let eff_model = self.effective_model(opts.reasoning_effort);
@@ -639,6 +651,8 @@ impl LlmProvider for OpenAiCompatProvider {
             &self.capabilities,
         );
 
+        let has_tools = !tools.is_empty();
+        let has_reasoning_effort = body.get("reasoning_effort").is_some();
         let mut retry = Retry::new();
         loop {
             let request = self
@@ -659,19 +673,61 @@ impl LlmProvider for OpenAiCompatProvider {
                 )
                 .await
             };
-            if let Some(mut completion) = retry.attempt(attempt).await? {
-                // Failed requests have no reliable usage receipt.
-                completion.usage.estimated |= retry.retried();
-                if self.replays_reasoning_content() {
-                    if let Some(reasoning) = &completion.reasoning {
-                        self.history
-                            .record_all(ctx, &completion, vec![json!(reasoning)]);
+            let result = retry.attempt(attempt).await;
+            match result {
+                Ok(Some(mut completion)) => {
+                    // Failed requests have no reliable usage receipt.
+                    completion.usage.estimated |= retry.retried();
+                    if self.replays_reasoning_content() {
+                        if let Some(reasoning) = &completion.reasoning {
+                            self.history
+                                .record_all(ctx, &completion, vec![json!(reasoning)]);
+                        }
+                    }
+                    return Ok(completion);
+                }
+                Ok(None) => continue,
+                Err(err)
+                    if should_upgrade_to_responses(&err, has_tools, has_reasoning_effort) =>
+                {
+                    let native = OpenAiResponsesProvider::new(&self.api_base, &self.api_key, &eff_model)
+                        .with_capabilities(self.capabilities.clone())
+                        .with_client(self.client.clone());
+                    let mut guard = self.responses_fallback.lock().await;
+                    let res = native
+                        .complete(ctx, tools, opts, on_delta, on_reasoning_delta)
+                        .await;
+                    match res {
+                        Ok(completion) => {
+                            *guard = Some(native);
+                            return Ok(completion);
+                        }
+                        Err(fallback_err) => {
+                            *guard = None;
+                            return Err(anyhow!(
+                                "{err}\n已尝试自动切换至 /v1/responses，但仍失败：{fallback_err}\n建议在「设置 → 模型连接」中将兼容格式改为「OpenAI · Responses」，或关闭思考强度。"
+                            ));
+                        }
                     }
                 }
-                return Ok(completion);
+                Err(err) => return Err(err),
             }
         }
     }
+}
+
+fn should_upgrade_to_responses(
+    err: &anyhow::Error,
+    has_tools: bool,
+    has_reasoning_effort: bool,
+) -> bool {
+    if !has_tools || !has_reasoning_effort {
+        return false;
+    }
+    let text = format!("{err:#}").to_ascii_lowercase();
+    text.contains("400")
+        && text.contains("reasoning_effort")
+        && (text.contains("responses") || text.contains("conflict"))
 }
 
 fn estimated_output_tokens(content: &str, reasoning: &str, tools: &[ToolCall]) -> u64 {
@@ -707,7 +763,9 @@ async fn read_openai_response(
         if let Some(error) = parsed.get("error").filter(|error| !error.is_null()) {
             return Err(AttemptError::provider_error(error, false));
         }
-        let msg = &parsed["choices"][0]["message"];
+        let choice = &parsed["choices"][0];
+        stop_reason(&choice["finish_reason"], false)?;
+        let msg = &choice["message"];
         if !msg.is_object() {
             return Err(anyhow!("OpenAI-compatible response has no completion message").into());
         }
@@ -722,17 +780,18 @@ async fn read_openai_response(
             content.push_str(value);
             on_delta(value);
         }
-        if let Some(calls) = msg["tool_calls"].as_array() {
+        if let Some(calls) = chat_calls(msg)? {
             for (index, call) in calls.iter().enumerate() {
                 partial_calls.insert(
                     index,
                     (
                         call["id"].as_str().unwrap_or_default().into(),
                         call["function"]["name"].as_str().unwrap_or_default().into(),
-                        call["function"]["arguments"]
-                            .as_str()
-                            .unwrap_or("{}")
-                            .into(),
+                        match &call["function"]["arguments"] {
+                            Value::String(raw) => raw.clone(),
+                            input @ Value::Object(_) => input.to_string(),
+                            _ => return Err(anyhow!("工具调用缺少有效参数。 ").into()),
+                        },
                     ),
                 );
             }
@@ -753,11 +812,11 @@ async fn read_openai_response(
                     false
                 }
                 None => {
-                    buffer.push(b"\n");
+                    buffer.finish();
                     true
                 }
             };
-            while let Some(data) = buffer.next() {
+            while let Some(data) = buffer.next()? {
                 let SseData::Json(parsed) = data else {
                     completed = true;
                     break 'stream;
@@ -767,7 +826,7 @@ async fn read_openai_response(
                 }
                 usage.update(format, &parsed["usage"]);
                 let choice = &parsed["choices"][0];
-                completed |= choice["finish_reason"].as_str().is_some();
+                completed |= stop_reason(&choice["finish_reason"], false)?;
                 let delta = &choice["delta"];
                 if let Some(value) = delta["reasoning_content"]
                     .as_str()
@@ -783,15 +842,18 @@ async fn read_openai_response(
                     content.push_str(value);
                     on_delta(value);
                 }
-                if let Some(calls) = delta["tool_calls"].as_array() {
+                if let Some(calls) = chat_calls(delta)? {
                     for call in calls {
-                        let index = call["index"].as_u64().unwrap_or(0) as usize;
+                        let index = completion_guard::stream_index(call, calls.len())?;
                         let entry = partial_calls.entry(index).or_default();
                         for (target, field) in [
                             (&mut entry.0, &call["id"]),
                             (&mut entry.1, &call["function"]["name"]),
                             (&mut entry.2, &call["function"]["arguments"]),
                         ] {
+                            if !field.is_null() && !field.is_string() {
+                                return Err(anyhow!("工具调用增量格式错误。").into());
+                            }
                             if let Some(value) = field.as_str().filter(|text| !text.is_empty()) {
                                 received_output = true;
                                 target.push_str(value);
@@ -809,15 +871,9 @@ async fn read_openai_response(
         }
     }
 
-    let tool_calls: Vec<_> = partial_calls
-        .into_values()
-        .filter(|(_, name, _)| !name.is_empty())
-        .map(|(id, name, arguments)| ToolCall {
-            id: if id.is_empty() { new_id("call") } else { id },
-            name,
-            arguments: serde_json::from_str(&arguments).unwrap_or_else(|_| json!({})),
-        })
-        .collect();
+    let tool_calls = checked_calls(partial_calls.into_values().map(|(id, name, raw)| {
+        Ok((id, name, tool_arguments(&raw)?))
+    }))?;
     let approximate_output = estimated_output_tokens(&content, &reasoning, &tool_calls);
     let usage = usage.finish(format, model, api_base, estimated_input, approximate_output);
     Ok(LlmCompletion {
@@ -1061,19 +1117,18 @@ impl AnthropicStreamState {
                         }
                     }
                     Some("input_json_delta") => {
-                        if let (Some(value), Some(entry)) = (
-                            delta["partial_json"].as_str(),
-                            self.tool_blocks.get_mut(&idx),
-                        ) {
-                            entry.2.push_str(value);
-                        }
+                        let value = delta["partial_json"]
+                            .as_str()
+                            .context("工具参数增量不是字符串。")?;
+                        let entry = self.tool_blocks.get_mut(&idx).context("缺少工具调用起始块。")?;
+                        entry.2.push_str(value);
                     }
                     _ => {}
                 }
             }
             Some("message_delta") => {
                 self.usage.update(format, &parsed["usage"]);
-                self.completed |= parsed["delta"]["stop_reason"].as_str().is_some();
+                self.completed |= stop_reason(&parsed["delta"]["stop_reason"], true)?;
             }
             Some("message_stop") => self.completed = true,
             Some("error") => {
@@ -1131,28 +1186,21 @@ impl AnthropicStreamState {
         api_base: &str,
         estimated_input: usize,
         latency_ms: u64,
-    ) -> LlmCompletion {
-        let tool_calls: Vec<_> = self
-            .tool_blocks
-            .into_values()
-            .filter(|(_, name, _, _)| !name.is_empty())
-            .map(|(id, name, partial_json, fallback_input)| {
-                let arguments = if partial_json.trim().is_empty() {
-                    fallback_input.unwrap_or_else(|| json!({}))
+    ) -> Result<LlmCompletion> {
+        let tool_calls = checked_calls(self.tool_blocks.into_values().map(
+            |(id, name, raw, input)| {
+                let arguments = if raw.is_empty() {
+                    input.context("工具调用缺少 input。")?
                 } else {
-                    serde_json::from_str(&partial_json).unwrap_or_else(|_| json!({}))
+                    tool_arguments(&raw)?
                 };
-                ToolCall {
-                    id: if id.is_empty() { new_id("call") } else { id },
-                    name,
-                    arguments,
-                }
-            })
-            .collect();
+                Ok((id, name, arguments))
+            },
+        ))?;
         let approximate_output =
             estimated_output_tokens(&self.content, &self.reasoning, &tool_calls);
 
-        LlmCompletion {
+        Ok(LlmCompletion {
             content: self.content,
             reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
             tool_calls,
@@ -1164,7 +1212,7 @@ impl AnthropicStreamState {
                 approximate_output,
             ),
             latency_ms,
-        }
+        })
     }
 }
 
@@ -1339,6 +1387,7 @@ async fn read_anthropic_response(
         if let Some(error) = parsed.get("error").filter(|error| !error.is_null()) {
             return Err(AttemptError::provider_error(error, false));
         }
+        stop_reason(&parsed["stop_reason"], true)?;
         let blocks = parsed["content"]
             .as_array()
             .ok_or_else(|| anyhow!("Anthropic response has no content blocks"))?;
@@ -1358,13 +1407,12 @@ async fn read_anthropic_response(
                     false
                 }
                 None => {
-                    buffer.push(b"\n");
+                    buffer.finish();
                     true
                 }
             };
-            while let Some(data) = buffer.next() {
+            while let Some(data) = buffer.next()? {
                 let SseData::Json(parsed) = data else {
-                    state.completed = true;
                     break 'stream;
                 };
                 state.feed_event(&parsed, on_delta, on_reasoning_delta)?;
@@ -1388,7 +1436,7 @@ async fn read_anthropic_response(
             api_base,
             estimated_input,
             start.elapsed().as_millis() as u64,
-        ),
+        )?,
         native_items,
     ))
 }
@@ -1628,7 +1676,7 @@ mod tests {
             json!({"type":"thinking","thinking":"Inspect fixture","signature":"synthetic-signature"})
         );
         assert_eq!(items[1]["input"], json!({"path":"fixture.txt"}));
-        let completion = state.finish("fixture", "", 10, 0);
+        let completion = state.finish("fixture", "", 10, 0).unwrap();
         let mut ctx = sample_multimodal_ctx();
         let history = responses::NativeOutputCache::default();
         history.record(&ctx, &completion, items.clone());
@@ -1844,7 +1892,7 @@ mod tests {
                 .unwrap();
         }
 
-        let comp = state.finish("claude-sonnet-4-6", "https://api.anthropic.com", 100, 250);
+        let comp = state.finish("claude-sonnet-4-6", "https://api.anthropic.com", 100, 250).unwrap();
         assert_eq!(streamed_text, "Hello Claude!");
         assert_eq!(streamed_reason, "Step 1. ");
         assert_eq!(comp.content, "Hello Claude!");

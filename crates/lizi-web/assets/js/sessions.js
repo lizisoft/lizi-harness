@@ -1,5 +1,27 @@
-function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeline, loadGitDiff, isStreaming=()=>false, onScopeChange=()=>{} }) {
+function createSessions({
+  $, session, ICONS, escapeHtml, showToast, renderTimeline, loadGitDiff,
+  isStreaming = () => false,
+  attachRunningSession = () => false,
+  onViewChanged = () => {},
+  getRunningSessionIds = () => new Set(),
+  onScopeChange = () => {},
+  onSessionsChange = () => {},
+  confirmDialog = ({ message }) => Promise.resolve(typeof confirm === 'function' ? confirm(message) : true),
+}) {
   let allSessions = [];
+  let openSeq = 0;
+  let openAbort = null;
+
+  function syncActiveSessionRow(activeId, loading = false) {
+    const el = $('sessionList');
+    const rows = el?.querySelectorAll?.('.session-row');
+    if (!rows) return;
+    for (const r of rows) {
+      const match = r.dataset?.sid === activeId;
+      r.classList.toggle('active', match);
+      r.classList.toggle('is-loading', loading && match);
+    }
+  }
 
   // ==================== CLEAN SESSIONS SIDEBAR (Pinned / Recent / Archived) ====================
   async function loadSessions() {
@@ -7,6 +29,7 @@ function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeli
     const data = await res.json();
     allSessions = data.sessions || [];
     renderSessionList();
+    onSessionsChange(allSessions, session.showArchived);
     return allSessions.reduce((latest,item)=>!latest||Date.parse(item.updated_at)>Date.parse(latest.updated_at)?item:latest,null);
   }
 
@@ -20,8 +43,8 @@ function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeli
       : allSessions;
 
     if (sessions.length === 0) {
-      el.innerHTML = `<div style="padding:18px 12px;font-size:12.5px;color:var(--text-3)">${
-        q ? '没有匹配的对话' : (session.showArchived ? '没有已归档对话' : '还没有历史对话')
+      el.innerHTML = `<div class="ws-empty">${
+        q ? '没有匹配的对话' : (session.showArchived ? '没有已归档对话' : '暂无对话')
       }</div>`;
       return;
     }
@@ -36,19 +59,31 @@ function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeli
       h.textContent = label;
       el.appendChild(h);
 
+      const runningIds = getRunningSessionIds();
       for (const s of items) {
         const row = document.createElement('div');
-        row.className = 'session-row' + (s.session_id === session.id ? ' active' : '');
+        row.className = 'session-row'
+          + (s.session_id === session.id ? ' active' : '')
+          + (runningIds.has(s.session_id) ? ' is-running' : '');
+        row.dataset.sid = s.session_id;
         row.innerHTML = `
+          <span class="session-running-dot" aria-label="运行中" title="运行中"></span>
           <div class="session-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</div>
           <div class="session-ops">
-            <button class="op-btn" data-op="pin" title="${s.pinned ? '取消置顶' : '置顶'}">${ICONS.pin}</button>
+            <button class="op-btn${s.pinned ? ' is-pinned' : ''}" data-op="pin" title="${s.pinned ? '取消置顶' : '置顶'}">${ICONS.pin}</button>
             <button class="op-btn" data-op="rename" title="重命名">${ICONS.rename}</button>
             <button class="op-btn" data-op="archive" title="${s.archived ? '移出归档' : '归档'}">${ICONS.archive}</button>
             <button class="op-btn danger" data-op="delete" title="删除">${ICONS.trash}</button>
           </div>
         `;
-        row.querySelector('.session-title').addEventListener('click', () => openSession(s.session_id, s.title));
+        row.addEventListener('click', (e) => {
+          if (e?.target?.closest?.('.session-ops, .session-rename-input')) return;
+          return openSession(s.session_id, s.title);
+        });
+        row.querySelector('.session-title').addEventListener('click', (e) => {
+          e?.stopPropagation?.();
+          return openSession(s.session_id, s.title);
+        });
         row.querySelector('[data-op="pin"]').addEventListener('click', async (e) => {
           e.stopPropagation();
           await patchSession(s.session_id, { pinned: !s.pinned });
@@ -56,6 +91,7 @@ function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeli
         row.querySelector('[data-op="rename"]').addEventListener('click', (e) => {
           e.stopPropagation();
           const titleEl = row.querySelector('.session-title');
+          row.classList.add('is-renaming');
           const inp = document.createElement('input');
           inp.type = 'text';
           inp.className = 'session-rename-input';
@@ -64,6 +100,7 @@ function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeli
           inp.focus();
           inp.select();
           const commit = async () => {
+            row.classList.remove('is-renaming');
             const val = inp.value.trim();
             if (val && val !== s.title) {
               await patchSession(s.session_id, { title: val });
@@ -78,7 +115,7 @@ function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeli
           inp.addEventListener('blur', commit);
           inp.addEventListener('keydown', (ev) => {
             if (ev.key === 'Enter') { ev.preventDefault(); inp.blur(); }
-            if (ev.key === 'Escape') { inp.removeEventListener('blur', commit); loadSessions(); }
+            if (ev.key === 'Escape') { inp.removeEventListener('blur', commit); row.classList.remove('is-renaming'); loadSessions(); }
           });
         });
         row.querySelector('[data-op="archive"]').addEventListener('click', async (e) => {
@@ -88,14 +125,21 @@ function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeli
         });
         row.querySelector('[data-op="delete"]').addEventListener('click', async (e) => {
           e.stopPropagation();
-          if(isStreaming() && s.session_id===session.id) return showToast('请先停止当前任务。');
-          if (!confirm(`确定删除对话「${s.title}」？`)) return;
+          if (getRunningSessionIds().has(s.session_id)) return showToast('请先停止该对话的运行任务。');
+          const ok = await confirmDialog({
+            title: '删除对话',
+            message: `确定要删除「${s.title}」吗？删除后将无法恢复。`,
+            confirmText: '删除',
+            cancelText: '取消',
+            danger: true,
+          });
+          if (!ok) return;
           const r = await fetch(`/api/sessions/${encodeURIComponent(s.session_id)}`, { method: 'DELETE' });
           if (r.ok) {
             if (session.id === s.session_id) resetToNewChat();
             showToast('已删除');
             loadSessions();
-          } else { const data=await r.json().catch(()=>({}));showToast(data.error||'未删除该会话，请稍后重试。'); }
+          } else { const data = await r.json().catch(() => ({})); showToast(data.error || '未删除该会话，请稍后重试。'); }
         });
         el.appendChild(row);
       }
@@ -118,31 +162,93 @@ function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeli
     if (r.ok) loadSessions();
   }
 
+  function upsertRunningSession(sid, title) {
+    if (!sid || session.showArchived) return;
+    if (!allSessions.some((s) => s.session_id === sid)) {
+      allSessions.unshift({
+        session_id: sid,
+        title: title || '新对话',
+        pinned: false,
+        archived: false,
+        updated_at: new Date().toISOString(),
+      });
+      renderSessionList();
+      onSessionsChange(allSessions, false);
+    }
+  }
+
+  function syncRunningDots(runningIds) {
+    const el = $('sessionList');
+    const rows = el?.querySelectorAll?.('.session-row');
+    if (!rows) return;
+    for (const r of rows) {
+      r.classList.toggle('is-running', runningIds.has(r.dataset?.sid));
+    }
+  }
+
   function resetToNewChat() {
     onScopeChange();
     session.id = null;
-    session.title = '新聊天';
+    session.title = '新对话';
     session.events = [];
-    $('chatTitle').textContent = '新聊天';
+    $('chatTitle').textContent = '新对话';
     renderTimeline();
     syncCheckpointsHeader();
+    onViewChanged();
   }
 
   async function openSession(sid, title) {
-    if(isStreaming())return showToast('任务仍在运行。请先完成审批或停止任务。');
+    if (sid === session.id && isStreaming()) return;
+    const reqSeq = ++openSeq;
+    openAbort?.abort?.();
+    openAbort = null;
+    const prevId = session.id;
+    const prevTitle = session.title;
+    const prevEvents = session.events;
     if (session.id !== sid) onScopeChange();
+    $('cpPopover')?.classList?.add('hidden');
+    $('modelPopover')?.classList?.add('hidden');
+    $('modePopover')?.classList?.add('hidden');
+    if (attachRunningSession(sid)) {
+      $('chatTitle').textContent = session.title || title || '对话';
+      syncActiveSessionRow(sid, false);
+      syncCheckpointsHeader();
+      return;
+    }
     session.id = sid;
     session.title = title || '对话';
     $('chatTitle').textContent = session.title;
-    const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/events`);
-    const data = await res.json();
-    if (session.id !== sid) return;
-    if (!res.ok) return showToast(data.error || '读取会话失败');
-    session.events = data.events || [];
-    renderTimeline(data.running);
-    globalThis.LiziContinuity?.render(sid, data.interruption);
-    syncCheckpointsHeader();
-    loadSessions();
+    syncActiveSessionRow(sid, true);
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    openAbort = ctrl;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 15000) : null;
+    try {
+      const res = await fetch(
+        `/api/sessions/${encodeURIComponent(sid)}/events`,
+        ctrl ? { signal: ctrl.signal, cache: 'no-store' } : undefined,
+      );
+      const data = await res.json().catch(() => ({}));
+      if (reqSeq !== openSeq) return;
+      if (!res.ok) throw new Error(data.error || '读取会话失败');
+      session.events = data.events || [];
+      renderTimeline(data.running);
+      globalThis.LiziContinuity?.render(sid, data.interruption);
+      syncCheckpointsHeader();
+      syncActiveSessionRow(sid, false);
+      onViewChanged();
+    } catch (err) {
+      if (reqSeq !== openSeq) return;
+      session.id = prevId;
+      session.title = prevTitle;
+      session.events = prevEvents;
+      $('chatTitle').textContent = prevTitle;
+      syncActiveSessionRow(prevId, false);
+      onViewChanged();
+      showToast(err?.name === 'AbortError' ? '读取会话超时，请重试' : (err?.message || '读取会话失败'));
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (openAbort === ctrl) openAbort = null;
+    }
   }
 
   function syncCheckpointsHeader() {
@@ -165,6 +271,12 @@ function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeli
     all.textContent = '恢复历史版本 / 回合';
     all.addEventListener('click', () => openRecovery());
     list.appendChild(all);
+    if (cps.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'cp-pop-empty';
+      empty.textContent = '当前对话暂无文件修改检查点，可直接按回合恢复对话分支。';
+      list.appendChild(empty);
+    }
     for (const cp of cps.slice().reverse()) {
       const row = document.createElement('div');
       row.className = 'cp-pop-row';
@@ -402,7 +514,14 @@ function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeli
         parts.push(`恢复所选 ${changed} 个文件${deleted ? `（包含删除 ${deleted} 个文件）` : ''}。`);
       }
       if (mode.value !== 'files') parts.push('创建所选回合之前的对话分支，原对话记录保留。');
-      if (!confirm(parts.join('\n') + '\n\n确认执行恢复？')) return;
+      const ok = await confirmDialog({
+        title: '确认恢复历史版本',
+        message: parts.join('\n'),
+        confirmText: '确认恢复',
+        cancelText: '取消',
+        danger: true,
+      });
+      if (!ok) return;
       committing = true;
       submit.textContent = '正在恢复…';
       renderSummary();
@@ -414,6 +533,7 @@ function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeli
         });
         dialog.close();
         await openSession(result.session_id, result.session_id === sid ? title : `分支 · ${title}`);
+        if (result.session_id !== sid) loadSessions();
         loadGitDiff();
         showToast(result.warning || `${result.session_id !== sid ? '已创建历史对话分支，' : ''}已恢复 ${result.restored_files} 个文件`);
       } catch (error) {
@@ -464,7 +584,8 @@ function createSessions({ $, session, ICONS, escapeHtml, showToast, renderTimeli
     if (!res.ok) return showToast(`分叉失败: ${data.error}`);
     showToast('已创建对话分支');
     await openSession(data.session_id, `分支 · ${session.title}`);
+    loadSessions();
   }
 
-  return { loadSessions, openSession, renderSessionList, resetToNewChat, syncCheckpointsHeader, forkCurrentSession };
+  return { loadSessions, openSession, renderSessionList, resetToNewChat, syncCheckpointsHeader, forkCurrentSession, upsertRunningSession, syncRunningDots };
 }

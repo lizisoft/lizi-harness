@@ -600,3 +600,294 @@ async fn user_steering_can_explicitly_supersede_a_multi_step_goal() {
     assert!(!dir.join("one.txt").exists() && !dir.join("two.txt").exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn direct_mode_omits_verbose_first_failure_advice_and_keeps_repeat_guard() {
+    let dir = env::temp_dir().join(new_id("lizi_direct_mode"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("sample.txt"), "alpha\nalpha\n").unwrap();
+    let n = AtomicUsize::new(0);
+    let saw_first_advice = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = saw_first_advice.clone();
+    let provider = Arc::new(ScriptedProvider {
+        handler: Arc::new(move |ctx, _| {
+            let step = n.fetch_add(1, Ordering::SeqCst);
+            if step == 1 {
+                let text = ctx
+                    .messages
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.contains("唯一定位") || text.contains("匹配位置") {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+            if step < 4 {
+                answer(
+                    "",
+                    vec![call(
+                        &format!("p{step}"),
+                        "apply_patch",
+                        json!({"path": "sample.txt", "target": "alpha", "replacement": "beta"}),
+                    )],
+                )
+            } else {
+                answer("Done", vec![])
+            }
+        }),
+    });
+    let mut rt = runtime(&dir, provider, AutonomyConfig::direct(), 10);
+    let outcome = rt
+        .run_turn_with_control(
+            "Update sample.txt",
+            TurnOptions {
+                execution_mode: ExecutionMode::Auto,
+                ..Default::default()
+            },
+            RunControl::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!saw_first_advice.load(Ordering::SeqCst));
+    assert_eq!(outcome.status, TurnStatus::Error);
+    assert!(outcome.final_answer.contains("同类修复失败"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn task_review_flags_unresolved_failed_command_after_write_until_retest_passes() {
+    let dir = env::temp_dir().join(new_id("lizi_review_cmd"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("flag.txt"), "old\n").unwrap();
+    let fail_cmd = if cfg!(windows) {
+        "Write-Output fail-check; exit 1"
+    } else {
+        "echo fail-check; exit 1"
+    };
+    let pass_cmd = if cfg!(windows) {
+        "Write-Output ok-check; exit 0"
+    } else {
+        "echo ok-check; exit 0"
+    };
+    let n = AtomicUsize::new(0);
+    let provider = Arc::new(ScriptedProvider {
+        handler: Arc::new(move |ctx, _| match n.fetch_add(1, Ordering::SeqCst) {
+            0 => answer(
+                "",
+                vec![call(
+                    "w1",
+                    "apply_patch",
+                    json!({"path": "flag.txt", "target": "old", "replacement": "new"}),
+                )],
+            ),
+            1 => answer("", vec![call("c1", "exec_cmd", json!({"command": fail_cmd}))]),
+            2 => answer("All good!", vec![]),
+            3 => {
+                let fb = &ctx.messages.last().unwrap().content;
+                assert!(fb.contains("[Lizi task review]") && fb.contains("尚未通过复测"));
+                answer("", vec![call("c2", "exec_cmd", json!({"command": pass_cmd}))])
+            }
+            4 => answer("Verified after retest.", vec![]),
+            _ => panic!("unexpected extra step"),
+        }),
+    });
+    let mut rt = runtime(&dir, provider, AutonomyConfig::direct(), 10);
+    let outcome = rt
+        .run_turn_with_control(
+            "Update flag and verify.",
+            TurnOptions {
+                execution_mode: ExecutionMode::Auto,
+                ..Default::default()
+            },
+            RunControl::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, TurnStatus::Unverified);
+    assert_eq!(outcome.final_answer, "Verified after retest.");
+    let states = rt
+        .store
+        .load_events(&rt.session_id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            EventKind::TaskReview { state, .. } => Some(state),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(states, ["reviewing", "resolved"]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn continue_turn_preserves_auto_mode_without_approval() {
+    let dir = env::temp_dir().join(new_id("lizi_resume_auto_mode"));
+    let step = AtomicUsize::new(0);
+    let provider = Arc::new(ScriptedProvider {
+        handler: Arc::new(move |_, _| match step.fetch_add(1, Ordering::SeqCst) {
+            0 => answer(
+                "",
+                vec![call(
+                    "p1",
+                    "apply_patch",
+                    json!({"path": "first.txt", "full_content": "part1"}),
+                )],
+            ),
+            1 => answer(
+                "",
+                vec![call(
+                    "p2",
+                    "apply_patch",
+                    json!({"path": "second.txt", "full_content": "part2"}),
+                )],
+            ),
+            _ => answer("Done after resume.", vec![]),
+        }),
+    });
+    let mut rt = runtime(&dir, provider.clone(), AutonomyConfig::basic(), 1);
+    let outcome = rt
+        .run_turn_with_control(
+            "Create both files.",
+            TurnOptions {
+                execution_mode: ExecutionMode::Auto,
+                ..Default::default()
+            },
+            RunControl::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, TurnStatus::BudgetExhausted);
+    assert_eq!(fs::read_to_string(dir.join("first.txt")).unwrap(), "part1");
+    assert!(!dir.join("second.txt").exists());
+
+    let mut resumed = LiziRuntime::resume(
+        rt.session_id.clone(),
+        rt.store.clone(),
+        provider,
+        rt.tools.clone(),
+        rt.sandbox.clone(),
+        BudgetConfig {
+            max_steps: 5,
+            ..rt.budget.clone()
+        },
+        None,
+    )
+    .unwrap();
+    let resumed_outcome = resumed
+        .continue_turn_with_control(
+            TurnOptions {
+                execution_mode: ExecutionMode::Auto,
+                ..Default::default()
+            },
+            RunControl::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed_outcome.status, TurnStatus::Unverified);
+    assert_eq!(fs::read_to_string(dir.join("second.txt")).unwrap(), "part2");
+    let history = rt.store.load_events(&rt.session_id).unwrap();
+    assert!(!history
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::ToolApprovalRequested { .. })));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn office_create_skips_approval_in_auto_and_requires_it_in_ask() {
+    let dir = env::temp_dir().join(new_id("lizi_office_auto_mode"));
+    let auto_step = AtomicUsize::new(0);
+    let auto_provider = Arc::new(ScriptedProvider {
+        handler: Arc::new(move |_, _| match auto_step.fetch_add(1, Ordering::SeqCst) {
+            0 => answer(
+                "",
+                vec![call(
+                    "doc_auto",
+                    "office_create",
+                    json!({
+                        "path": "report.docx",
+                        "content": {
+                            "blocks": [
+                                {"type": "title", "text": "Report"},
+                                {"type": "paragraph", "text": "Auto generated"}
+                            ]
+                        }
+                    }),
+                )],
+            ),
+            _ => answer("Created report.docx.", vec![]),
+        }),
+    });
+    let mut auto_rt = runtime(&dir, auto_provider, AutonomyConfig::basic(), 5);
+    let auto_outcome = auto_rt
+        .run_turn_with_control(
+            "Create report.docx",
+            TurnOptions {
+                execution_mode: ExecutionMode::Auto,
+                ..Default::default()
+            },
+            RunControl::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auto_outcome.status, TurnStatus::Unverified);
+    assert!(dir.join("report.docx").is_file());
+    let auto_history = auto_rt.store.load_events(&auto_rt.session_id).unwrap();
+    assert!(!auto_history
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::ToolApprovalRequested { .. })));
+
+    let ask_step = AtomicUsize::new(0);
+    let ask_provider = Arc::new(ScriptedProvider {
+        handler: Arc::new(move |_, _| match ask_step.fetch_add(1, Ordering::SeqCst) {
+            0 => answer(
+                "",
+                vec![call(
+                    "doc_ask",
+                    "office_create",
+                    json!({
+                        "path": "ask_report.docx",
+                        "content": {
+                            "blocks": [
+                                {"type": "title", "text": "Report"},
+                                {"type": "paragraph", "text": "Ask generated"}
+                            ]
+                        }
+                    }),
+                )],
+            ),
+            _ => answer("Denied.", vec![]),
+        }),
+    });
+    let mut ask_rt = runtime(&dir, ask_provider, AutonomyConfig::basic(), 5);
+    let control = RunControl::new();
+    let mut events = ask_rt.subscribe();
+    let run = ask_rt.run_turn_with_control(
+        "Create ask_report.docx",
+        TurnOptions {
+            execution_mode: ExecutionMode::Ask,
+            ..Default::default()
+        },
+        control.clone(),
+    );
+    let deny = async {
+        loop {
+            if let EventKind::ToolApprovalRequested {
+                request_id, call, ..
+            } = events.recv().await.unwrap().kind
+            {
+                assert_eq!(call.name, "office_create");
+                assert!(control.resolve_approval(&request_id, ApprovalDecision::Deny));
+                break;
+            }
+        }
+    };
+    let (ask_outcome, _) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(run, deny)
+    })
+    .await
+    .expect("Ask mode must still request approval for office_create");
+    assert!(ask_outcome.is_ok());
+    assert!(!dir.join("ask_report.docx").exists());
+    fs::remove_dir_all(dir).unwrap();
+}

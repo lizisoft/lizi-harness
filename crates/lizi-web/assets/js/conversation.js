@@ -2,6 +2,8 @@ function createConversation({
   $, session, ICONS, timeline, showToast, escapeHtml, renderMarkdown, wireCopyButtons,
   activeProfile, profileReady, openSettingsModal, runSettings, loadSessions, loadGitDiff, syncCheckpointsHeader,
   getModelDestinationKey,
+  onRunsChange = () => {},
+  onSessionStarted = () => {},
 }) {
   const {
     ensureInner, createThinkingBlock, createProcessGroup, buildReplyFooter, createToolCard, updateToolCard,
@@ -14,12 +16,46 @@ function createConversation({
   let pendingReads = [];
   let fileReadQueue = Promise.resolve();
   let draftEpoch = 0;
-  let messageQueue = [];
-  let isStreaming = false;
-  let stopActiveTurn = null;
+  const activeRuns = new Map();
+  const sessionQueues = new Map();
+  let runSeq = 0;
   const MAX_ATTACHMENT_CONTENT = 512 * 1024;
   const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
   const MAX_ATTACHMENT_COUNT = 32;
+
+  function queueForKey(key) {
+    if (!sessionQueues.has(key)) sessionQueues.set(key, []);
+    return sessionQueues.get(key);
+  }
+
+  function currentQueueKey() {
+    return session.id || '__new__';
+  }
+
+  function getRunForSession(sid = session.id) {
+    if (sid) return activeRuns.get(sid) || null;
+    const tl = $('timeline');
+    for (const run of activeRuns.values()) {
+      if (run.sessionId === null && tl?.contains?.(run.inner)) return run;
+    }
+    return null;
+  }
+
+  function isSessionStreaming(sid = session.id) {
+    return Boolean(getRunForSession(sid));
+  }
+
+  function hasAnyStreaming() {
+    return activeRuns.size > 0;
+  }
+
+  function runningSessionIds() {
+    const ids = new Set();
+    for (const run of activeRuns.values()) {
+      if (run.sessionId) ids.add(run.sessionId);
+    }
+    return ids;
+  }
 
   // ==================== FILE & VISION IMAGE ATTACHMENTS ====================
   function formatBytes(n) {
@@ -282,16 +318,15 @@ function createConversation({
   }
 
   function clearDraft() {
-    const hadAttachments = pendingAttachments.length || pendingImages.length || pendingReads.length || messageQueue.length;
+    const hadAttachments = pendingAttachments.length || pendingImages.length || pendingReads.length;
     draftEpoch++;
     pendingAttachments = [];
     pendingImages = [];
     pendingReads = [];
-    messageQueue = [];
     document.querySelector('.attachment-dialog')?.close();
     renderAttachments();
     renderQueue();
-    if (hadAttachments) showToast('已切换对话，原待发送附件和队列已清除；输入框文字仍保留。');
+    if (hadAttachments) showToast('已切换对话，原待发送附件已清除；输入框文字和后台队列仍保留。');
   }
 
   function ensureDraftReady() {
@@ -323,6 +358,9 @@ function createConversation({
   // ==================== QUEUE / STEER / ABORT ====================
   function renderQueue() {
     const tray = $('queueTray');
+    const qKey = currentQueueKey();
+    const messageQueue = queueForKey(qKey);
+    const streaming = isSessionStreaming(session.id);
     tray.classList.toggle('hidden', messageQueue.length === 0);
     if (messageQueue.length === 0) return;
     tray.innerHTML = `<div class="queue-label">待执行队列 (${messageQueue.length})</div>`;
@@ -330,41 +368,64 @@ function createConversation({
       const item = document.createElement('div');
       item.className = 'queue-item';
       const count = msg.draft.attachments.length + msg.draft.images.length;
-      const blocked = isStreaming && (count > 0 || Boolean(msg.paused));
-      const title = isStreaming ? (blocked ? '请等待当前任务完成' : '改为立即插话') : '立即发送';
+      const blocked = streaming && (count > 0 || Boolean(msg.paused));
+      const title = streaming ? (blocked ? '请等待当前任务完成' : '改为立即插话') : '立即发送';
       item.innerHTML = `
         <span title="${escapeHtml(msg.paused || msg.prompt)}">${idx + 1}. ${escapeHtml(msg.prompt)}${count ? ` · ${count} 个附件` : ''}${msg.paused ? ' · 待确认发送' : ''}</span>
         <div class="queue-ops">
-          <button class="op-btn${isStreaming ? '' : ' queue-send'}" data-act="steer" title="${title}" aria-label="${title}" ${blocked ? 'disabled' : ''}>${isStreaming ? ICONS.steer : '发送'}</button>
+          <button class="op-btn${streaming ? '' : ' queue-send'}" data-act="steer" title="${title}" aria-label="${title}" ${blocked ? 'disabled' : ''}>${streaming ? ICONS.steer : '发送'}</button>
           <button class="op-btn danger" data-act="del" title="移除">${ICONS.x}</button>
         </div>
       `;
       item.querySelector('[data-act="del"]').addEventListener('click', () => {
-        messageQueue.splice(idx, 1);
+        const q = queueForKey(qKey);
+        q.splice(idx, 1);
         renderQueue();
       });
       item.querySelector('[data-act="steer"]').addEventListener('click', async () => {
-        if (!isStreaming && !profileReady(activeProfile())) {
+        const liveNow = isSessionStreaming(session.id);
+        if (!liveNow && !profileReady(activeProfile())) {
           showToast('请先配置本轮要使用的模型，附件仍在待发送队列。');
           openSettingsModal('models');
           return;
         }
-        const [picked] = messageQueue.splice(idx, 1);
+        const q = queueForKey(qKey);
+        const [picked] = q.splice(idx, 1);
+        if (!picked) return;
         renderQueue();
-        if (isStreaming) await steerActiveRun(picked.prompt);
+        if (liveNow) await steerActiveRun(picked.prompt);
         else runTurnStream(picked.prompt, {}, picked.draft);
       });
       tray.appendChild(item);
     });
   }
 
-  function setStreaming(running) {
-    isStreaming = running;
+  function syncStreamingUI() {
+    const running = isSessionStreaming(session.id);
     $('btnSend').classList.toggle('hidden', running);
     $('btnAbort').classList.toggle('hidden', !running);
     $('btnSteer').classList.toggle('hidden', !running);
     $('btnQueue').classList.toggle('hidden', !running);
-    if (messageQueue.length) renderQueue();
+    renderQueue();
+    onRunsChange(runningSessionIds());
+  }
+
+  function attachRunningSession(sid) {
+    const run = sid ? activeRuns.get(sid) : null;
+    if (!run) {
+      syncStreamingUI();
+      return false;
+    }
+    session.id = sid;
+    if (run.title) session.title = run.title;
+    session.events = run.events;
+    const tl = $('timeline');
+    tl.innerHTML = '';
+    tl.appendChild(run.inner);
+    $('mainPane')?.classList?.toggle('is-empty', false);
+    tl.scrollTop = tl.scrollHeight;
+    syncStreamingUI();
+    return true;
   }
 
   function handlePrimarySubmit() {
@@ -372,7 +433,7 @@ function createConversation({
     const rawText = $('promptInput').value.trim();
     const text = rawText || (pendingAttachments.length ? '请分析附带的文件。' : pendingImages.length ? '请分析附带的图片。' : '');
     if (!text) return;
-    if (isStreaming) {
+    if (isSessionStreaming(session.id)) {
       queueMessage(text);
     } else {
       runTurnStream(text);
@@ -383,9 +444,9 @@ function createConversation({
     if (!ensureDraftReady()) return;
     const msg = (text ?? $('promptInput').value).trim() || (pendingAttachments.length ? '请分析附带的文件。' : pendingImages.length ? '请分析附带的图片。' : '');
     if (!msg) return;
-    if (!isStreaming) return runTurnStream(msg);
+    if (!isSessionStreaming(session.id)) return runTurnStream(msg);
     const key = pendingAttachments.length || pendingImages.length ? modelDestinationKey() : null;
-    messageQueue.push({ prompt: msg, draft: consumeDraft(), destination: key });
+    queueForKey(currentQueueKey()).push({ prompt: msg, draft: consumeDraft(), destination: key });
     renderQueue();
     showToast('已加入队列，当前完成后自动发送');
   }
@@ -393,7 +454,7 @@ function createConversation({
   async function steerActiveRun(overrideText) {
     const msg = (overrideText ?? $('promptInput').value).trim();
     if (!msg) return;
-    if (!isStreaming) return runTurnStream(msg, {}, overrideText ? { attachments: [], images: [] } : null);
+    if (!isSessionStreaming(session.id)) return runTurnStream(msg, {}, overrideText ? { attachments: [], images: [] } : null);
     if (!overrideText) {
       if (pendingAttachments.length || pendingImages.length || pendingReads.length) {
         return showToast('含附件的消息请加入队列，或等待当前任务结束后发送。');
@@ -402,13 +463,15 @@ function createConversation({
       autoResize();
     }
     const item = { prompt: msg, draft: { attachments: [], images: [] } };
-    if (!session.id) {
-      messageQueue.unshift(item);
+    const run = getRunForSession(session.id);
+    const targetSid = run?.sessionId || session.id;
+    if (!targetSid) {
+      queueForKey(currentQueueKey()).unshift(item);
       renderQueue();
       return showToast('任务正在启动，消息已加入待执行队列。');
     }
 
-    const res = await fetch(`/api/sessions/${encodeURIComponent(session.id)}/steer`, {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(targetSid)}/steer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ prompt: msg }),
@@ -416,17 +479,17 @@ function createConversation({
     if (res.ok) {
       showToast('已插入当前任务');
     } else {
-      messageQueue.unshift(item);
+      queueForKey(targetSid).unshift(item);
       renderQueue();
     }
   }
 
   async function abortActiveRun() {
-    await stopActiveTurn?.();
+    await getRunForSession(session.id)?.stop?.();
   }
 
   async function runTurnStream(prompt, options = {}, queuedDraft = null) {
-    if (isStreaming) return showToast('当前任务仍在运行，请稍后再试。');
+    if (isSessionStreaming(session.id)) return showToast('当前对话仍在运行，请稍后再试。');
     const continuing = !!options.continue_from;
     const standalone = continuing || !!options.parallel_tasks;
     if (!standalone && !queuedDraft && !ensureDraftReady()) return;
@@ -444,14 +507,31 @@ function createConversation({
     const attachmentsSnapshot = draft.attachments;
     const initialDraftEpoch = draftEpoch;
 
-    setStreaming(true);
     const tl = $('timeline');
-    if (session.events.length === 0) {
+    const runEvents = session.events;
+    let runTitle = session.title || '对话';
+    if (runEvents.length === 0) {
       tl.innerHTML = '';
-      session.title = prompt.slice(0, 28);
-      $('chatTitle').textContent = session.title;
+      runTitle = prompt.slice(0, 28) || '新对话';
+      session.title = runTitle;
+      $('chatTitle').textContent = runTitle;
     }
+    $('mainPane')?.classList?.toggle('is-empty', false);
     const inner = ensureInner();
+    const initialSessionId = session.id;
+    const tempKey = initialSessionId || `__pending_${++runSeq}`;
+    const run = {
+      key: tempKey,
+      sessionId: initialSessionId || null,
+      title: runTitle,
+      inner,
+      events: runEvents,
+      detail,
+      stop: null,
+    };
+    activeRuns.set(run.key, run);
+    syncStreamingUI();
+    const isMounted = () => tl.contains(inner);
 
     const u = document.createElement('div');
     u.className = 'msg-user';
@@ -510,7 +590,6 @@ function createConversation({
     let runSessionId = null;
     let stopRequested = false;
     let reader = null;
-    const initialSessionId = session.id;
 
     const ensureProcessGroup = () => {
       if (!liveProcessGroup) {
@@ -547,7 +626,7 @@ function createConversation({
       dirtyThink = false;
       dirtyMsg = false;
       dirtyScroll = false;
-      if (shouldScroll) {
+      if (isMounted() && shouldScroll) {
         tl.scrollTop = tl.scrollHeight;
       }
     };
@@ -588,7 +667,7 @@ function createConversation({
       }
     };
 
-    stopActiveTurn = async () => {
+    run.stop = async () => {
       if (stopRequested || terminalReceived) return;
       stopRequested = true;
       await requestStop();
@@ -622,7 +701,7 @@ function createConversation({
         const err = await resp.json().catch(() => ({ error: resp.statusText }));
         // A definite HTTP rejection received before streaming can be edited and resent.
         // An unknown network outcome is intentionally never retried automatically.
-        if (!standalone && initialDraftEpoch === draftEpoch) {
+        if (!standalone && isMounted() && initialDraftEpoch === draftEpoch) {
           if (!pendingReads.length && !pendingAttachments.length && !pendingImages.length && !$('promptInput').value.trim()) {
             pendingAttachments = attachmentsSnapshot;
             pendingImages = imagesSnapshot;
@@ -630,7 +709,7 @@ function createConversation({
             autoResize();
             renderAttachments();
           } else {
-            messageQueue.unshift({ prompt, draft, paused: '上次请求未被服务器接收，请核对后重新发送。' });
+            queueForKey(currentQueueKey()).unshift({ prompt, draft, paused: '上次请求未被服务器接收，请核对后重新发送。' });
             renderQueue();
             showToast('本轮未发送，已保留在队列，核对后可重新发送。');
           }
@@ -662,17 +741,25 @@ function createConversation({
 
           if (evName === 'meta') {
             runSessionId = payload.session_id;
-            if (tl.contains(inner) && session.id === initialSessionId) session.id = runSessionId;
+            if (run.key !== runSessionId) {
+              activeRuns.delete(run.key);
+              run.key = runSessionId;
+              run.sessionId = runSessionId;
+              activeRuns.set(runSessionId, run);
+            }
+            if (initialSessionId === null && sessionQueues.has('__new__')) {
+              const pending = sessionQueues.get('__new__');
+              if (pending.length) {
+                queueForKey(runSessionId).push(...pending);
+              }
+              sessionQueues.delete('__new__');
+            }
+            if (isMounted() && session.id === initialSessionId) session.id = runSessionId;
+            onSessionStarted(runSessionId, run.title);
+            syncStreamingUI();
             if (stopRequested) void requestStop();
           } else if (evName === 'trace') {
             const k = payload.kind;
-            if (!tl.contains(inner)) {
-              if (k.type === 'tool_approval_requested') {
-                await reader.cancel().catch(() => {});
-                break;
-              }
-              continue;
-            }
             let isDeltaEvent = false;
             if (k.type === 'llm_reasoning_delta') {
               isDeltaEvent = true;
@@ -718,7 +805,7 @@ function createConversation({
                 liveThinkBody?.classList.add('hidden');
                 if (liveThinkArrow) liveThinkArrow.innerHTML = ICONS.chevronRight;
               }
-              session.events.push(payload);
+              runEvents.push(payload);
               if (k.content && k.content.trim()) {
                 const progressText = detail === 'concise' && k.tool_calls?.length > 0;
                 if (detail === 'concise' && !progressText) finishProcessGroup();
@@ -743,33 +830,34 @@ function createConversation({
             } else if (k.type === 'task_review') {
               flushLiveRender();
               finishProcessGroup();
-              session.events.push(payload);
+              runEvents.push(payload);
               if (k.state === 'reviewing' || k.state === 'incomplete') {
                 markReviewDraft(answerWrap);
                 answerWrap = null;
               }
               reviewCard = globalThis.LiziWorkbench?.drawTaskReview(inner, reviewCard, k) ?? reviewCard;
             } else if (typeof window !== 'undefined' && window.LiziWorkbench?.isEvidence(k)) {
-              session.events.push(payload);
+              runEvents.push(payload);
               finishProcessGroup();
               window.LiziWorkbench.draw(inner, k, runSessionId);
             } else if (k.type === 'user_steered') {
               flushLiveRender();
               finishProcessGroup();
               answerWrap = null;
-              session.events.push(payload);
+              runEvents.push(payload);
               const d = document.createElement('div');
               d.className = 'msg-steer';
               d.innerHTML = `<span class="steer-tag">插话</span>${escapeHtml(k.content)}`;
               inner.appendChild(d);
             } else if (k.type === 'tool_approval_requested') {
               flushLiveRender();
-              session.events.push(payload);
+              runEvents.push(payload);
               const c = createApprovalCard(k.request_id, k.call, true, k.preview);
               liveApprovals.set(k.request_id, c);
               inner.appendChild(c);
+              if (!isMounted()) showToast(`对话「${run.title}」需要确认审批`);
             } else if (k.type === 'tool_approval_resolved') {
-              session.events.push(payload);
+              runEvents.push(payload);
               const c = liveApprovals.get(k.request_id);
               if (c) updateApprovalCard(c, k.decision);
             } else if (k.type === 'tool_call_started') {
@@ -779,7 +867,7 @@ function createConversation({
                 liveThinkBody?.classList.add('hidden');
                 if (liveThinkArrow) liveThinkArrow.innerHTML = ICONS.chevronRight;
               }
-              session.events.push(payload);
+              runEvents.push(payload);
               const c = createToolCard(k.call, detail);
               const group = detail === 'concise' ? ensureProcessGroup() : null;
               liveTools.set(k.call.id, { card: c, group });
@@ -794,8 +882,8 @@ function createConversation({
               }
             } else if (k.type === 'tool_call_completed') {
               sawToolOrCheckpoint = true;
-              session.events.push(payload);
-              globalThis.LiziWorkbench?.drawPlan?.(inner,session.events,k.result);
+              runEvents.push(payload);
+              globalThis.LiziWorkbench?.drawPlan?.(inner, runEvents, k.result);
               const entry = liveTools.get(k.result.call_id);
               const label = friendlyToolLabel(k.result.tool_name);
               if (entry) {
@@ -810,19 +898,19 @@ function createConversation({
               }
             } else if (k.type === 'subagent_started') {
               flushLiveRender();
-              session.events.push(payload);
+              runEvents.push(payload);
               const c = createSubagentCard(k.subagent_id, k.task, k.read_only);
               liveSubagents.set(k.subagent_id, c);
               if (detail === 'concise') ensureProcessGroup().addStep(c, '分派子任务');
               else inner.appendChild(c);
             } else if (k.type === 'subagent_completed') {
-              session.events.push(payload);
+              runEvents.push(payload);
               const c = liveSubagents.get(k.subagent_id);
               if (c) updateSubagentCard(c, k.summary, k.steps);
             } else if (k.type === 'verifier_started') {
               sawToolOrCheckpoint = true;
               flushLiveRender();
-              session.events.push(payload);
+              runEvents.push(payload);
               const key = `${k.attempt}:${k.command}`;
               const c = createVerifierCard(k.command, k.attempt);
               const group = detail === 'concise' ? ensureProcessGroup() : null;
@@ -831,7 +919,7 @@ function createConversation({
               else inner.appendChild(c);
             } else if (k.type === 'verifier_completed') {
               sawToolOrCheckpoint = true;
-              session.events.push(payload);
+              runEvents.push(payload);
               const key = `${k.attempt}:${k.command}`;
               let entry = liveVerifiers.get(key);
               if (!entry) {
@@ -844,20 +932,20 @@ function createConversation({
               updateVerifierCard(entry.card, k.passed, k.output, k.attempt);
               entry.group?.recordResult(k.passed, 0, `第 ${k.attempt || 1} 次自动验证失败`, k.output);
             } else if (k.type === 'memory_saved') {
-              session.events.push(payload);
+              runEvents.push(payload);
               const note = createMemorySavedNote(k.content, k.scope);
               if (detail === 'concise') ensureProcessGroup().addStep(note, '记住偏好');
               else inner.appendChild(note);
             } else if (k.type === 'checkpoint_created') {
               sawToolOrCheckpoint = true;
-              session.events.push(payload);
-              syncCheckpointsHeader();
+              runEvents.push(payload);
+              if (isMounted()) syncCheckpointsHeader();
             } else if (k.type === 'user_message') {
-              session.events.push(payload);
+              runEvents.push(payload);
             } else if (k.type === 'turn_completed') {
               flushLiveRender();
               finishProcessGroup();
-              session.events.push(payload);
+              runEvents.push(payload);
               terminalReceived = true;
               traceTerminalReceived = true;
               const error = k.status === 'error' ? k.final_answer : undefined;
@@ -866,54 +954,57 @@ function createConversation({
             } else {
               const signal = turnStatusSignal(k);
               if (signal) {
-                session.events.push(payload);
+                runEvents.push(payload);
                 terminalSignal = signal;
               }
             }
-            if (!isDeltaEvent && isNearBottom()) {
+            if (isMounted() && !isDeltaEvent && isNearBottom()) {
               tl.scrollTop = tl.scrollHeight;
             }
           } else if (evName === 'done') {
             flushLiveRender();
             finishProcessGroup();
             terminalReceived = true;
-            if (tl.contains(inner)) {
-              finalizeTaskReview(reviewCard, payload);
-              terminalCard = renderTurnStatus(inner, terminalCard, payload, terminalSignal?.reason);
-              if (isNearBottom()) tl.scrollTop = tl.scrollHeight;
-            }
+            finalizeTaskReview(reviewCard, payload);
+            terminalCard = renderTurnStatus(inner, terminalCard, payload, terminalSignal?.reason);
+            if (isMounted() && isNearBottom()) tl.scrollTop = tl.scrollHeight;
           }
         }
       }
       if (!terminalReceived) throw new Error('连接已结束。请打开会话历史查看本轮的最新状态。');
       await loadSessions();
     } catch (e) {
-      if (!terminalReceived && tl.contains(inner)) {
+      if (!terminalReceived) {
         const status = runSessionId ? 'disconnected' : 'error';
         const reason = runSessionId
           ? '未能确认服务器的最终状态。请打开会话历史查看运行结果。'
           : e.message;
         renderTurnStatus(inner, terminalCard, { status }, reason);
-        tl.scrollTop = tl.scrollHeight;
+        if (isMounted()) tl.scrollTop = tl.scrollHeight;
       }
     } finally {
       flushLiveRender();
       if (liveMsg) wireCopyButtons(liveMsg);
       finishProcessGroup();
       if (reader) await reader.cancel().catch(() => {});
-      stopActiveTurn = null;
-      setStreaming(false);
-      if (traceTerminalReceived && tl.contains(inner) && detail !== runSettings().output_detail) {
+      activeRuns.delete(run.key);
+      if (runSessionId) activeRuns.delete(runSessionId);
+      syncStreamingUI();
+      if (traceTerminalReceived && isMounted() && detail !== runSettings().output_detail) {
         timeline.renderTimeline();
+      }
+      if (!isMounted() && terminalReceived) {
+        showToast(`对话「${run.title}」已结束`);
       }
       if (sawToolOrCheckpoint || !$('gitDrawerBackdrop')?.classList?.contains('hidden')) {
         loadGitDiff();
       }
-      if (tl.contains(inner) && session.id && !messageQueue.length && typeof window!=='undefined') {
-        window.LiziContinuity?.refresh(session.id);
+      const runQueue = queueForKey(runSessionId || '__new__');
+      if (isMounted() && runSessionId && !runQueue.length && typeof window!=='undefined') {
+        window.LiziContinuity?.refresh(runSessionId);
       }
-      if (messageQueue.length > 0) {
-        const nextMsg = messageQueue[0];
+      if (isMounted() && runQueue.length > 0) {
+        const nextMsg = runQueue[0];
         if (!nextMsg.paused && !profileReady(activeProfile())) {
           nextMsg.paused = '模型尚未配置，请选择模型后确认发送。';
           showToast(nextMsg.paused);
@@ -923,7 +1014,7 @@ function createConversation({
           showToast(nextMsg.paused);
         }
         if (!nextMsg.paused) {
-          messageQueue.shift();
+          runQueue.shift();
           runTurnStream(nextMsg.prompt, {}, nextMsg.draft);
         }
         renderQueue();
@@ -941,6 +1032,11 @@ function createConversation({
     autoResize, handleFilesSelected, handlePrimarySubmit, queueMessage, steerActiveRun, abortActiveRun, clearDraft,
     continueFrom: (lastEventId) => runTurnStream('', { continue_from: lastEventId }),
     startWorkers: (prompt, tasks) => runTurnStream(prompt, { parallel_tasks:tasks }),
-    isStreaming: () => isStreaming,
+    isStreaming: () => isSessionStreaming(session.id),
+    isSessionStreaming,
+    hasAnyStreaming,
+    runningSessionIds,
+    attachRunningSession,
+    syncStreamingUI,
   };
 }

@@ -367,6 +367,7 @@ impl LiziRuntime {
     async fn review_and_merge_workers(
         &mut self,
         finished: &mut [FinishedSubagent],
+        parent_mode: ExecutionMode,
         control: &RunControl,
     ) -> Result<()> {
         let mut changesets = Vec::with_capacity(finished.len());
@@ -439,7 +440,7 @@ impl LiziRuntime {
                     continue;
                 }
                 match self
-                    .merge_worker_file(id, &artifact, workspace, change, control)
+                    .merge_worker_file(id, &artifact, workspace, change, parent_mode, control)
                     .await
                 {
                     Ok(()) => merged.push(path),
@@ -486,6 +487,7 @@ impl LiziRuntime {
         artifact: &str,
         workspace: &WorkerWorkspace,
         change: &ProposedChange,
+        parent_mode: ExecutionMode,
         control: &RunControl,
     ) -> Result<()> {
         workspace.host_conflict(change)?;
@@ -504,7 +506,7 @@ impl LiziRuntime {
         let collector = checkpoints.clone();
         let mut ctx = ToolContext {
             versions: self.versions.clone(),
-            execution_mode: ExecutionMode::Ask,
+            execution_mode: parent_mode,
             approved_calls: HashSet::new(),
             session_id: self.session_id.clone(),
             store: self.store.clone(),
@@ -530,6 +532,10 @@ impl LiziRuntime {
         // long human approval wait. apply_patch's expected digest is additionally
         // checked in the same write/checkpoint critical section.
         anyhow::ensure!(!control.is_aborted(), "merge cancelled");
+        let _writer = match self.acquire_workspace_writer(control).await? {
+            super::loop_exec::WriterLease::Held(guard) => guard,
+            super::loop_exec::WriterLease::Aborted => anyhow::bail!("merge cancelled"),
+        };
         workspace.host_conflict(change)?;
         let result = self.tools.dispatch(&call, &ctx).await;
         let created = checkpoints
@@ -663,7 +669,7 @@ impl LiziRuntime {
             }
         });
         let mut finished = join_all(pending).await;
-        self.review_and_merge_workers(&mut finished, control)
+        self.review_and_merge_workers(&mut finished, parent_mode, control)
             .await?;
         for finished in finished {
             let result = self.finish_subagent(finished)?;
@@ -722,7 +728,7 @@ impl LiziRuntime {
             child_control.session_allowed_tools = Arc::default();
         }
         let mut finished = prepared.run(child_control).await;
-        self.review_and_merge_workers(std::slice::from_mut(&mut finished), control)
+        self.review_and_merge_workers(std::slice::from_mut(&mut finished), parent_mode, control)
             .await?;
         let result = self.finish_subagent(finished)?;
         Ok((!control.is_aborted()).then_some(result))
@@ -880,7 +886,7 @@ mod tests {
             isolated_call("first worker", "first.txt"),
             isolated_call("second worker", "second.txt"),
         ];
-        let run = runtime.execute_parallel_subagents(&calls, ExecutionMode::Auto, &control);
+        let run = runtime.execute_parallel_subagents(&calls, ExecutionMode::Ask, &control);
         let approve = async {
             let mut roots = HashSet::new();
             let mut previews = 0;
@@ -903,10 +909,13 @@ mod tests {
                         preview,
                         ..
                     } => {
+                        assert_eq!(call.name, "apply_patch");
+                        if call.arguments["merge_source"].is_null() {
+                            assert!(control.resolve_approval(&request_id, ApprovalDecision::AllowOnce));
+                            continue;
+                        }
                         assert_eq!(roots.len(), 2);
                         assert!(previews > 0);
-                        assert_eq!(call.name, "apply_patch");
-                        assert!(call.arguments["merge_source"].is_string());
                         assert!(preview.is_some());
                         if approvals == 0 {
                             assert_eq!(
@@ -956,7 +965,58 @@ mod tests {
             fs::read_to_string(&host_first).unwrap(),
             "dirty local version"
         );
-        assert_eq!(history.iter().filter(|event| matches!(&event.kind, EventKind::ToolCallCompleted { result } if result.tool_name == "spawn_subagent" && result.ok)).count(), 2);
+        assert!(history.iter().filter(|event| matches!(&event.kind, EventKind::ToolCallCompleted { result } if result.tool_name == "spawn_subagent" && result.ok)).count() == 2);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn isolated_workers_auto_merge_without_approval_in_auto_mode() {
+        let tmp = std::env::temp_dir().join(new_id("lizi_iso_auto_merge"));
+        let mut runtime = runtime(
+            &tmp,
+            PatchProvider {
+                write_barrier: Some(Arc::new(tokio::sync::Barrier::new(2))),
+                ..Default::default()
+            },
+        );
+        let host_first = tmp.join("first.txt");
+        let host_second = tmp.join("second.txt");
+        fs::write(&host_first, "dirty local version").unwrap();
+        let control = RunControl::new();
+        let calls = [
+            isolated_call("first worker", "first.txt"),
+            isolated_call("second worker", "second.txt"),
+        ];
+        let aborted = tokio::time::timeout(
+            Duration::from_secs(10),
+            runtime.execute_parallel_subagents(&calls, ExecutionMode::Auto, &control),
+        )
+        .await
+        .expect("auto merge must complete without waiting for approval")
+        .unwrap();
+        assert!(!aborted);
+        assert_eq!(fs::read_to_string(&host_first).unwrap(), "child write");
+        assert_eq!(fs::read_to_string(&host_second).unwrap(), "child write");
+        let history = runtime.store.load_events(&runtime.session_id).unwrap();
+        assert!(!history
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::ToolApprovalRequested { .. })));
+        let cp = history
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::CheckpointCreated {
+                    checkpoint_id,
+                    path,
+                    ..
+                } if path == "first.txt" => Some(checkpoint_id.clone()),
+                _ => None,
+            })
+            .expect("auto merge must still create a rewindable checkpoint");
+        assert_eq!(runtime.rewind(&cp).unwrap(), 1);
+        assert_eq!(
+            fs::read_to_string(&host_first).unwrap(),
+            "dirty local version"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1026,12 +1086,17 @@ mod tests {
         let control = RunControl::new();
         let mut events = runtime.subscribe();
         let call = isolated_call("first worker", "first.txt");
-        let run = runtime.execute_spawn_subagent(&call, ExecutionMode::Auto, &control);
+        let run = runtime.execute_spawn_subagent(&call, ExecutionMode::Ask, &control);
         let approve = async {
             loop {
-                if let EventKind::ToolApprovalRequested { request_id, .. } =
-                    events.recv().await.unwrap().kind
+                if let EventKind::ToolApprovalRequested {
+                    request_id, call, ..
+                } = events.recv().await.unwrap().kind
                 {
+                    if call.arguments["merge_source"].is_null() {
+                        assert!(control.resolve_approval(&request_id, ApprovalDecision::AllowOnce));
+                        continue;
+                    }
                     fs::write(&file, "manual edit").unwrap();
                     assert!(control.resolve_approval(&request_id, ApprovalDecision::AllowOnce));
                     break;

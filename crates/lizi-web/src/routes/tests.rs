@@ -782,3 +782,270 @@ async fn git_diff_omits_private_store_files_and_hard_links_from_working_tree_and
         assert!(!diff.contains("synthetic-private-marker"));
     }
 }
+
+#[tokio::test]
+async fn workspace_session_isolation_and_projects_tree_payload() {
+    let temp = TestWorkspace::new();
+    let app_root = temp.0.join("app_root");
+    let root_store = EventStore::default_in_workspace(&app_root).unwrap();
+    let state = AppState::from_workspace(&app_root, root_store.clone(), "tree-test".into());
+
+    // Register app_root itself as a project (portable mode collision case).
+    let proj_id = "prj_root";
+    let mut cfg = HarnessConfig::default();
+    cfg.projects.push(lizi_store::ProjectEntry {
+        id: proj_id.into(),
+        name: "AppRoot".into(),
+        path: app_root.to_string_lossy().into_owned(),
+    });
+    root_store.save_config(&cfg).unwrap();
+
+    // Create one General Chat session (workspace = general_workspace) and one project session (workspace = app_root).
+    let start_session = |sid: &str, ws: &std::path::Path, title: &str| {
+        root_store
+            .append(&TraceEvent::new(
+                sid,
+                None,
+                EventKind::SessionStarted {
+                    provider: "mock".into(),
+                    model: "demo".into(),
+                    workspace: ws.to_string_lossy().into_owned(),
+                    forked_from: None,
+                },
+            ))
+            .unwrap();
+        root_store
+            .update_meta(sid, Some(title.into()), None, None)
+            .unwrap();
+    };
+    start_session("ses_general", &state.general_workspace, "通用聊天测试");
+    start_session("ses_project", &app_root, "项目开发测试");
+
+    let router = build_router(state);
+
+    // /api/projects returns cleanly separated general_sessions and project sessions + display_path.
+    let res = send(&router, request(Method::GET, "/api/projects", None)).await;
+    let body = read_json(res).await;
+    let gen_ids: Vec<_> = body["general_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(gen_ids, vec!["ses_general"]);
+
+    let proj = &body["projects"][0];
+    assert!(proj["display_path"].as_str().is_some());
+    assert!(!proj["display_path"].as_str().unwrap().starts_with(r"\\?\"));
+    let proj_ids: Vec<_> = proj["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(proj_ids, vec!["ses_project"]);
+
+    // /api/sessions in General Chat only returns ses_general.
+    let res = send(&router, request(Method::GET, "/api/sessions?archived=false", None)).await;
+    let body = read_json(res).await;
+    let listed: Vec<_> = body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, vec!["ses_general"]);
+
+    // Select app_root project -> /api/sessions only returns ses_project.
+    let res = send(
+        &router,
+        request(
+            Method::POST,
+            "/api/projects/select",
+            Some(json!({ "project_id": proj_id })),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = send(&router, request(Method::GET, "/api/sessions?archived=false", None)).await;
+    let body = read_json(res).await;
+    let listed: Vec<_> = body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, vec!["ses_project"]);
+
+    // Removing the app_root project must NOT leak ses_project into General Chat.
+    let res = send(
+        &router,
+        request(Method::DELETE, &format!("/api/projects/{proj_id}"), None),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = read_json(res).await;
+    let gen_ids_after: Vec<_> = body["general_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(gen_ids_after, vec!["ses_general"]);
+
+    let res = send(&router, request(Method::GET, "/api/sessions?archived=false", None)).await;
+    let body = read_json(res).await;
+    let listed_after: Vec<_> = body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed_after, vec!["ses_general"]);
+
+    // Re-adding app_root restores ses_project under the project while keeping General Chat isolated.
+    let res = send(
+        &router,
+        request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "path": app_root.to_string_lossy() })),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = read_json(res).await;
+    let gen_ids_readded: Vec<_> = body["general_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(gen_ids_readded, vec!["ses_general"]);
+    let readded_proj_ids: Vec<_> = body["projects"][0]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(readded_proj_ids, vec!["ses_project"]);
+    assert_eq!(body["projects"][0]["total_sessions"].as_u64(), Some(1));
+}
+
+#[tokio::test]
+async fn trusted_local_mode_persists_globally_across_saves_switches_and_restart() {
+    let temp = TestWorkspace::new();
+    let app_root = temp.0.join("app_root");
+    let proj_a = temp.0.join("proj_a");
+    let proj_b = temp.0.join("proj_b");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+    let root_store = EventStore::default_in_workspace(&app_root).unwrap();
+    let state = AppState::from_workspace(&app_root, root_store.clone(), "persist-test".into());
+    let router = build_router(state.clone());
+
+    // Register two projects and select proj_a.
+    let res = send(
+        &router,
+        request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "path": proj_a.to_string_lossy() })),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let proj_a_id = read_json(res).await["active_project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let res = send(
+        &router,
+        request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "path": proj_b.to_string_lossy() })),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let proj_b_id = read_json(res).await["active_project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Unconfirmed trusted_local must be rejected.
+    let res = send(
+        &router,
+        request(
+            Method::POST,
+            "/api/execution",
+            Some(json!({ "mode": "trusted_local", "project_id": proj_b_id })),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Enable trusted_local with explicit confirmation.
+    let res = send(
+        &router,
+        request(
+            Method::POST,
+            "/api/execution",
+            Some(json!({ "mode": "trusted_local", "project_id": proj_b_id, "confirm": true })),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_json(res).await["mode"], "trusted_local");
+
+    // Survives saving unrelated config fields via POST /api/config.
+    let mut cfg = root_store.load_config();
+    cfg.theme = "dark".into();
+    let res = send(
+        &router,
+        request(
+            Method::POST,
+            "/api/config",
+            Some(serde_json::to_value(&cfg).unwrap()),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_json(res).await["config"]["sandbox_mode"], "trusted_local");
+
+    // Survives switching to proj_a.
+    let res = send(
+        &router,
+        request(
+            Method::POST,
+            "/api/projects/select",
+            Some(json!({ "project_id": proj_a_id })),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = send(&router, request(Method::GET, "/api/execution", None)).await;
+    assert_eq!(read_json(res).await["mode"], "trusted_local");
+
+    // Survives simulated app restart (brand new AppState from disk).
+    let restarted = AppState::from_workspace(&app_root, EventStore::default_in_workspace(&app_root).unwrap(), "restart".into());
+    let restarted_router = build_router(restarted);
+    let res = send(&restarted_router, request(Method::GET, "/api/execution", None)).await;
+    assert_eq!(read_json(res).await["mode"], "trusted_local");
+
+    // Can explicitly revert back to os_native.
+    let res = send(
+        &restarted_router,
+        request(
+            Method::POST,
+            "/api/execution",
+            Some(json!({ "mode": "os_native", "project_id": proj_a_id })),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_json(res).await["mode"], "os_native");
+    assert_eq!(root_store.load_config().sandbox_mode, lizi_protocol::SandboxMode::OsNative);
+}

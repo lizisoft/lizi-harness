@@ -82,7 +82,7 @@
       return wrapper;
     };
     const name = make('input'); name.required = true; name.maxLength = 160; name.placeholder = '例如 每日项目进展';
-    const prompt = make('textarea'); prompt.required = true; prompt.rows = 4; prompt.placeholder = '例如 汇总项目最近的变化，并列出需要人工确认的问题';
+    const prompt = make('textarea'); prompt.required = true; prompt.rows = 2; prompt.placeholder = '例如 汇总项目最近的变化，并列出需要人工确认的问题';
     const type = make('select');
     [['interval', '按间隔'], ['daily', '每天'], ['once', '单次']].forEach(([value, label]) => { const option = new Option(label, value); type.add(option); });
     const interval = make('input'); interval.type = 'number'; interval.min = 1; interval.max = 365 * 86400; interval.step = 1; interval.value = 60;
@@ -99,7 +99,8 @@
     const channelOptions = make('div', null, 'lz-stack'); channelBox.append(channelOptions);
     const formError = make('p', null, 'lz-error'); formError.hidden = true;
     const create = make('button', '创建任务', 'btn-solid'); create.type = 'submit'; create.disabled = true;
-    form.append(field('任务名称', name), field('执行内容', prompt), field('执行模式', type), intervalRow, onceField, dailyField, field('模型', model), channelBox, formError, create);
+    const createRow = make('div', null, 'lz-actions'); createRow.append(create);
+    form.append(field('任务名称', name), field('执行内容', prompt), field('执行模式', type), intervalRow, onceField, dailyField, field('模型', model), channelBox, formError, createRow);
     const updateScheduleInputs = () => { intervalRow.hidden = type.value !== 'interval'; onceField.hidden = type.value !== 'once'; dailyField.hidden = type.value !== 'daily'; };
     type.addEventListener('change', updateScheduleInputs); updateScheduleInputs();
     form.addEventListener('submit', async event => {
@@ -137,7 +138,12 @@
 
     const runAction = async (key, path, confirmation) => {
       if (inflight.has(key)) return;
-      if (confirmation && !window.confirm(confirmation)) return;
+      if (confirmation) {
+        const ok = globalThis.LiziAsk
+          ? await globalThis.LiziAsk(confirmation, { title: '确认任务操作', danger: /删除/.test(confirmation) })
+          : window.confirm(confirmation);
+        if (!ok) return;
+      }
       inflight.add(key); render();
       try { await post(path); showToast('操作成功'); await refresh(); }
       catch (error) { if (alive) { messages.textContent = error.message; messages.hidden = false; } }

@@ -180,6 +180,7 @@ pub(super) enum SseData {
 pub(super) struct SseBuffer {
     bytes: Vec<u8>,
     offset: usize,
+    pending: String,
 }
 
 impl SseBuffer {
@@ -191,7 +192,12 @@ impl SseBuffer {
         self.bytes.extend_from_slice(next);
     }
 
-    pub(super) fn next(&mut self) -> Option<SseData> {
+    pub(super) fn finish(&mut self) {
+        // Terminate both the last line and the event so pending JSON is checked.
+        self.push(b"\n\n");
+    }
+
+    pub(super) fn next(&mut self) -> Result<Option<SseData>> {
         while let Some(end) = self.bytes[self.offset..]
             .iter()
             .position(|&byte| byte == b'\n')
@@ -199,24 +205,55 @@ impl SseBuffer {
             let end = self.offset + end;
             let line = &self.bytes[self.offset..end];
             self.offset = end + 1;
-            let line = String::from_utf8_lossy(line);
+            let line = std::str::from_utf8(line).map_err(|_| anyhow!("invalid SSE UTF-8"))?;
+            if line.trim().is_empty() && !self.pending.is_empty() {
+                return Err(anyhow!("incomplete SSE JSON event"));
+            }
             let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
                 continue;
             };
-            if data == "[DONE]" {
-                return Some(SseData::Done);
+            if data.is_empty() {
+                continue;
             }
-            if let Ok(event) = serde_json::from_str(data) {
-                return Some(SseData::Json(event));
+            if data == "[DONE]" && self.pending.is_empty() {
+                return Ok(Some(SseData::Done));
+            }
+            // Accept gateways emitting one complete object per line, as well as
+            // JSON split over multiple data fields within a single SSE event.
+            if !self.pending.is_empty() {
+                self.pending.push('\n');
+            }
+            self.pending.push_str(data);
+            match serde_json::from_str::<Value>(&self.pending) {
+                Ok(event) if event.is_object() => {
+                    self.pending.clear();
+                    return Ok(Some(SseData::Json(event)));
+                }
+                Err(err) if err.is_eof() => continue,
+                _ => return Err(anyhow!("invalid SSE JSON event")),
             }
         }
-        None
+        Ok(None)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eof_checks_the_last_event_even_without_a_line_break() {
+        let mut buffer = SseBuffer::default();
+        buffer.push(b"data: {}\r\n\r\ndata: {");
+        assert!(matches!(buffer.next().unwrap(), Some(SseData::Json(_))));
+        assert!(buffer.next().unwrap().is_none());
+        buffer.finish();
+        assert!(buffer.next().is_err());
+        let mut buffer = SseBuffer::default();
+        buffer.push(b"data: [DONE]");
+        buffer.finish();
+        assert!(matches!(buffer.next().unwrap(), Some(SseData::Done)));
+    }
 
     #[test]
     fn retry_after_accepts_delay_seconds_and_http_date() {
@@ -233,14 +270,26 @@ mod tests {
     }
 
     #[test]
+    fn sse_malformed_event_cannot_be_hidden_by_done() {
+        for bad in ["{", "oops", "null", "[]"] {
+            let mut parser = SseBuffer::default();
+            parser.push(format!("data: {bad}\n\ndata: [DONE]\n\n").as_bytes());
+            assert!(parser.next().is_err());
+        }
+        let mut parser = SseBuffer::default();
+        parser.push(b": ping\ndata: {\ndata: \"n\":1}\n\n");
+        assert!(matches!(parser.next().unwrap(), Some(SseData::Json(v)) if v["n"] == 1));
+    }
+
+    #[test]
     fn sse_buffer_keeps_utf8_split_across_network_chunks() {
         let mut parser = SseBuffer::default();
         let message = "data: {\"text\":\"栗\"}\r\n".as_bytes();
         let split = message.iter().position(|&b| b > 127).unwrap() + 1;
         parser.push(&message[..split]);
-        assert!(parser.next().is_none());
+        assert!(parser.next().unwrap().is_none());
         parser.push(&message[split..]);
-        let Some(SseData::Json(event)) = parser.next() else {
+        let Some(SseData::Json(event)) = parser.next().unwrap() else {
             panic!("expected an SSE event")
         };
         assert_eq!(event["text"], "栗");

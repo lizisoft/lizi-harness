@@ -164,7 +164,10 @@
           const explanation = channel.last_test_at && !channel.outbound_verified
             ? '上次出站测试未验证成功。若结果未知，接收方可能已经收到。确认发送测试通知？'
             : '确认向已配置的接收方发送一条固定测试通知？';
-          if (!window.confirm(explanation)) return;
+          const ok = globalThis.LiziAsk
+            ? await globalThis.LiziAsk(explanation, { title: '发送测试通知', confirmText: '发送' })
+            : window.confirm(explanation);
+          if (!ok) return;
           testButton.disabled = true;
           message.textContent = '';
           // Keep the request id after a local response failure; repeating this
@@ -195,7 +198,16 @@
       });
       toggle.disabled = !channel.enabled && !channel.verified;
       actions.append(toggle, button('回执', () => showReceipts(channel, resultArea)), button('删除', async () => {
-        if (!window.confirm('确认删除此消息渠道？历史回执仍会保留。')) return;
+        const ok = globalThis.LiziConfirm
+          ? await globalThis.LiziConfirm({
+              title: '删除消息渠道',
+              message: '确认删除此消息渠道？历史回执仍会保留。',
+              confirmText: '删除',
+              cancelText: '取消',
+              danger: true,
+            })
+          : window.confirm('确认删除此消息渠道？历史回执仍会保留。');
+        if (!ok) return;
         try {
           await api(url(channel.id), 'DELETE');
           showToast('渠道已删除');

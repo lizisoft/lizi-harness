@@ -113,8 +113,7 @@ impl ToolHook for ToolPolicy {
                 name
             ));
         }
-        if (ctx.execution_mode == ExecutionMode::Ask
-            || matches!(name, "office_create" | "office_edit" | "office_compose"))
+        if ctx.execution_mode == ExecutionMode::Ask
             && requires_approval(name)
             && !ctx.approved_calls.contains(&call.id)
         {

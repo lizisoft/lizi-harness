@@ -513,6 +513,7 @@ fn select_tuning(
     // work, verification and depth available to the model and preserve hard budgets.
     // The saved manual values are retained for whenever the user switches back to manual.
     let mut tuning = AutonomyConfig::default();
+    tuning.mode = saved.mode;
     let roomy = caps.prompt_budget(64_000) >= 64_000;
     let (initial, extension) = match task.kind {
         TaskKind::Simple => (6, 4),

@@ -322,7 +322,12 @@ globalThis.LiziWorkbench = (() => {
     const run=btn('立即运行',async()=>{
       note(issue,'');let req;
       try{req=request();}catch(e){note(issue,e.message,true);return;}
-      if(req.url&&!confirm('将访问本机预览服务并执行列出的操作，表单可能改变服务数据。确认访问 '+req.url+' 吗？'))return;
+      if(req.url){
+        const ok = globalThis.LiziAsk
+          ? await globalThis.LiziAsk('将访问本机预览服务并执行列出的操作，表单可能改变服务数据。确认访问 '+req.url+' 吗？', { title: '访问本机预览服务' })
+          : confirm('将访问本机预览服务并执行列出的操作，表单可能改变服务数据。确认访问 '+req.url+' 吗？');
+        if(!ok)return;
+      }
       await runCheck(req,issue,result);
     },'btn-solid');
     run.id='runBrowserCheck';
@@ -403,9 +408,14 @@ globalThis.LiziWorkbench = (() => {
         for(const p of pages)page.add(new Option(p,p));
         if(pages.includes(entry.value))page.value=entry.value;
         const sizes=node('div','lz-actions');
-        const use=(w,h)=>{
+        const use=async(w,h)=>{
           if(id!==activeProjectId)return;
-          if(entry.value!==page.value&&rows.length&&!confirm('切换页面并保留现有步骤？请重新核对选择器。'))return;
+          if(entry.value!==page.value&&rows.length){
+            const ok = globalThis.LiziAsk
+              ? await globalThis.LiziAsk('切换页面并保留现有步骤？请重新核对选择器。', { title: '切换验收页面' })
+              : confirm('切换页面并保留现有步骤？请重新核对选择器。');
+            if(!ok)return;
+          }
           entry.value=page.value;width.value=w;height.value=h;
           if(!rows.length)add({action:'assert_visible',selector:'body'});
           note(issue,'已填入页面及尺寸。请核对实际要检查的内容，再点“立即运行”。');
@@ -496,18 +506,23 @@ globalThis.LiziWorkbench = (() => {
       const data=await api('/api/execution');
       if(data.project_id!==activeProjectId) { label.textContent='当前项目已切换，请重新打开设置。';return;}
       const trusted=data.mode==='trusted_local';
+      if (config) config.sandbox_mode=data.mode;
       const name=node('span','lz-status lz-guard-label'+(trusted?' trusted':''),(trusted?'兼容模式  ':'系统隔离  ')+data.shell);
-      $('btnProjectTools')?.classList.toggle('is-trusted',trusted);
-      label.textContent=trusted?'命令和扩展使用本机账户权限，可访问其他目录和网络。仅限当前项目，切换项目或退出服务后自动恢复隔离。':
+      $('btnProjectTools')?.classList.toggle('is-trusted',Boolean(activeProjectId&&trusted));
+      label.textContent=trusted?'已全局启用本机兼容模式：新会话、切换项目和重启后都会持续保持，直到你手动切回系统隔离。命令和扩展使用本机账户权限，可访问其他目录和网络。':
         '命令和扩展在受限环境内运行，不能联网。只复制允许的项目文件，部分外部工具链不可用。隔离失败会停止，不自动放开权限。';
       box.append(name);
-      if(!activeProjectId){box.append(info('打开项目后可管理命令权限。'));return;}
       const toggle=btn(trusted?'恢复系统隔离':'使用本机兼容模式',async()=>{
-        if(!trusted && !confirm('仅为当前项目启用兼容模式？\n命令和外部工具将使用本机账户权限，可读取其他文件、修改系统可写内容并访问网络。请只在可信项目中使用。'))return;
+        if(!trusted){
+          const ok = globalThis.LiziAsk
+            ? await globalThis.LiziAsk('开启后将永久保存，新会话、切换项目和重启软件后都会保持，直到你手动恢复系统隔离。命令和外部工具将使用本机账户权限，可读取其他文件、修改系统可写内容并访问网络。', { title: '全局启用本机兼容模式', confirmText: '确认启用', danger: true })
+            : confirm('全局启用本机兼容模式？\n开启后将永久保存，新会话、切换项目和重启软件后都会保持，直到你手动恢复系统隔离。命令和外部工具将使用本机账户权限，可读取其他文件、修改系统可写内容并访问网络。');
+          if(!ok)return;
+        }
         toggle.disabled=true;
         try{
-          await api('/api/execution',{mode:trusted?'os_native':'trusted_local',project_id:data.project_id,confirm:true});
-          await guard();showToast(trusted?'已恢复系统隔离':'当前项目已启用本机兼容模式');
+          await api('/api/execution',{mode:trusted?'os_native':'trusted_local',project_id:data.project_id||'',confirm:true});
+          await guard();showToast(trusted?'已恢复系统隔离（已保存）':'已全局启用本机兼容模式（已保存）');
         }catch(e){showToast(e.message);}finally{toggle.disabled=false;}
       });
       toggle.id='toggleSandbox';box.append(toggle);
@@ -530,7 +545,12 @@ globalThis.LiziContinuity = (() => {
     resume.textContent=info.read_only?'继续只读核对':'从断点继续';
     resume.onclick=async()=>{
       if(sid!==session.id||conversation.isStreaming())return;
-      if(info.uncertain&&!confirm('上次操作缺少确认结果。继续时只会读取现状，不会重新执行那次写入或命令。'))return;
+      if(info.uncertain){
+        const ok = globalThis.LiziAsk
+          ? await globalThis.LiziAsk('上次操作缺少确认结果。继续时只会读取现状，不会重新执行那次写入或命令。', { title: '只读核查确认' })
+          : confirm('上次操作缺少确认结果。继续时只会读取现状，不会重新执行那次写入或命令。');
+        if(!ok)return;
+      }
       resume.disabled=true;
       try { await conversation.continueFrom(info.last_event_id); } finally {resume.disabled=false;}
     };

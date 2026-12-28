@@ -163,9 +163,14 @@ fn fixed_git_command(executable: &Path) -> Command {
     // No inherited Git variables, user config, credentials, proxies or PATH.
     git.env_clear();
     #[cfg(windows)]
-    for name in ["SystemRoot", "WINDIR", "SYSTEMDRIVE"] {
-        if let Some(value) = std::env::var_os(name) {
-            git.env(name, value);
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        git.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        for name in ["SystemRoot", "WINDIR", "SYSTEMDRIVE"] {
+            if let Some(value) = std::env::var_os(name) {
+                git.env(name, value);
+            }
         }
     }
     git.env("GIT_CONFIG_NOSYSTEM", "1")

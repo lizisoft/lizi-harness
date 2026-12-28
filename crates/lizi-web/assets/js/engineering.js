@@ -114,7 +114,7 @@
   async function takeDraft({projectId,onDraft,onError}={}) {
     const url=new URL(location.href), id=url.searchParams.get('liziDraft'), expected=url.searchParams.get('projectId');
     if (!id) return;
-    const fail = message => { if(typeof onError==='function') onError(message); else window.alert(message); };
+    const fail = message => { if(typeof onError==='function') onError(message); else (globalThis.LiziToast || console.warn)(message); };
     if(!projectId || expected !== projectId || typeof onDraft !== 'function') { fail('编辑器草稿属于其他项目，请切换到对应项目后重新打开链接。'); return; }
     try {
       const data=await post('drafts/take',{project_id:projectId,draft_id:id});

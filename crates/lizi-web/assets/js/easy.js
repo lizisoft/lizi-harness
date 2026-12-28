@@ -9,7 +9,7 @@ const studioPreferences = (() => {
   const modes = {
     plan: '可以查看和分析。需要改文件或执行操作时先停下。',
     ask: '执行需要许可的操作前，请你逐项确认。',
-    auto: '允许栗子在已有权限内直接执行操作。需要单独授权的操作仍会询问。'
+    auto: '自动执行所有操作（含文件修改、子任务合并、命令、办公文档与浏览器），不再逐次弹窗打断。'
   };
   const current = () => Object.hasOwn(methods,config.model_preference) ? config.model_preference : 'auto';
   function usesRouting() {
@@ -63,7 +63,7 @@ const studioPreferences = (() => {
     const policy=config.model_policies?.[profile.id]||{};
     const spec=resolveModelEffortSpec(profile);
     const saved=new Set(policy.auto_models||[]);
-    const names=[...new Set([...(profile.available_models||[]),...saved])]
+    const names=[...new Set([...visibleModelsForProfile(profile),...saved])]
       .filter(m=>m && (saved.has(m)||m!==profile.model && isOnboardingChatModel(m)));
     $('easyProfile').textContent=mock?'当前使用离线体验':profile.label;
     $('easyModel').textContent=mock?'连接模型后即可开始工作':profile.model||'尚未选择模型';
@@ -90,7 +90,8 @@ const studioPreferences = (() => {
       segment($('modelPreference'),key,render);
       const fixed=key==='manual';
       const advanced=policy.routing?.enabled&&!fixed;
-      list.inert=fixed;
+      list.classList.toggle('is-locked',fixed);
+      list.querySelectorAll('input[type="checkbox"]').forEach(box=>{box.disabled=fixed;});
       $('manualEffortLabel').classList.toggle('hidden',!fixed||!spec.levels.length||mock);
       $('methodHint').textContent=mock?'离线体验只演示界面。偏好将在连接真实模型后使用。':
         !spec.levels.length ? (spec.note||'这个模型无法调整思考强度。')+(fixed?' 已固定当前模型。':'') : methods[key][1];
@@ -108,7 +109,7 @@ const studioPreferences = (() => {
         if(activeProfile()?.id!==profile.id)throw Error('连接已更换，请重新打开模型管理。');
         const next={...config,model_preference:preference,max_cost_usd:Number($('easyCost').value)};
         if(preference==='manual'&&!mock&&$('manualEffort').value)next.reasoning_effort=$('manualEffort').value;
-        if(!mock&&!list.inert) {
+        if(!mock&&preference!=='manual') {
           const auto_models=Array.from(list.querySelectorAll('input:checked'),e=>e.value);
           next.model_policies={...config.model_policies,[profile.id]:{...policy,auto_models}};
         }
@@ -131,7 +132,18 @@ const studioPreferences = (() => {
       const element=$(id);
       element.addEventListener('change',async()=>{
         const value=id==='startupPage'?element.value==='recent':element.value;
-        if(id==='easyMode'&&value==='auto'&&!confirm('开启后，栗子可以在已授权范围内直接修改项目文件和执行命令。确认开启自动执行？'))return sync();
+        if(id==='easyMode'&&value==='auto'){
+          const ok = globalThis.LiziConfirm
+            ? await globalThis.LiziConfirm({
+                title: '开启自动执行',
+                message: '开启后，栗子将直接执行文件修改、子任务合并、命令、办公文档与浏览器操作，不再逐次弹窗确认。确认开启自动执行？',
+                confirmText: '确认开启',
+                cancelText: '取消',
+                danger: false,
+              })
+            : confirm('开启后，栗子将直接执行文件修改、子任务合并、命令、办公文档与浏览器操作，不再逐次弹窗确认。确认开启自动执行？');
+          if(!ok)return sync();
+        }
         element.disabled=true;
         try {
           await saveConfigToServer({...config,[key]:value});

@@ -186,7 +186,7 @@ pub(super) async fn save_config(
     if let Err(error) = super::policy::validate(&mut cfg, &existing) {
         return api_error(StatusCode::BAD_REQUEST, error.to_string());
     }
-    cfg.sandbox_mode = lizi_protocol::SandboxMode::OsNative;
+    cfg.sandbox_mode = existing.sandbox_mode;
     for (id, value) in &cfg.browser_checks {
         if !cfg.projects.iter().any(|p| &p.id == id) {
             return api_error(StatusCode::BAD_REQUEST, "验收方案没有对应的项目。");
@@ -220,19 +220,28 @@ pub(super) async fn get_mcp_status(State(state): State<AppState>) -> Json<Value>
 }
 
 pub(super) async fn execution_info(State(state): State<AppState>) -> Json<Value> {
+    use lizi_protocol::SandboxMode;
+    let cfg = state.root_store.load_config();
     let project = state.current_project_workspace();
     let mode = project
         .as_ref()
         .map(|p| state.execution_mode_for(p))
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            if cfg.sandbox_mode == SandboxMode::TrustedLocal {
+                SandboxMode::TrustedLocal
+            } else {
+                SandboxMode::OsNative
+            }
+        });
     Json(
         json!({"mode":mode,"shell":lizi_sandbox::sandbox_shell_name(mode),"workspace":state.current_workspace_display(),
-        "project_id":state.root_store.load_config().active_project_id}),
+        "project_id":cfg.active_project_id}),
     )
 }
 
 #[derive(Deserialize)]
 pub(super) struct ExecutionRequest {
+    #[serde(default)]
     project_id: String,
     mode: lizi_protocol::SandboxMode,
     #[serde(default)]
@@ -247,31 +256,44 @@ pub(super) async fn change_execution(
     let Ok(_scope) = state.project_lease.try_write() else {
         return api_error(StatusCode::CONFLICT, "请等待当前任务结束后再修改命令权限。");
     };
-    let Some(project) = state.current_project_workspace() else {
-        return api_error(StatusCode::BAD_REQUEST, "请先打开项目。");
-    };
-    let cfg = state.root_store.load_config();
-    if cfg.active_project_id.as_deref() != Some(&req.project_id)
-        || !cfg.projects.iter().any(|p| {
-            p.id == req.project_id
-                && std::path::Path::new(&p.path).canonicalize().ok().as_ref() == Some(&project)
-        })
-    {
+    let project = state.current_project_workspace();
+    let mut cfg = state.root_store.load_config();
+    if !req.project_id.is_empty() && cfg.active_project_id.as_deref() != Some(&req.project_id) {
         return api_error(StatusCode::CONFLICT, "当前项目已变化。");
+    }
+    if let Some(ref project_path) = project {
+        if !req.project_id.is_empty()
+            && !cfg.projects.iter().any(|p| {
+                p.id == req.project_id
+                    && std::path::Path::new(&p.path).canonicalize().ok().as_ref()
+                        == Some(project_path)
+            })
+        {
+            return api_error(StatusCode::CONFLICT, "当前项目已变化。");
+        }
     }
     if req.mode == SandboxMode::TrustedLocal && !req.confirm {
         return api_error(StatusCode::BAD_REQUEST, "需要明确确认兼容模式。");
     }
-    if state
+    let has_running = state
         .active_runs
         .lock()
         .map_or(true, |runs| !runs.is_empty())
-        || state.processes.running_in(&project).await
-    {
+        || match project.as_ref() {
+            Some(p) => state.processes.running_in(p).await,
+            None => false,
+        };
+    if has_running {
         return api_error(StatusCode::CONFLICT, "请先停止正在运行的任务和后台进程。");
     }
+    cfg.sandbox_mode = req.mode;
+    if let Err(e) = state.root_store.save_config(&cfg) {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
     if let Ok(mut scope) = state.trusted_workspace.write() {
-        *scope = (req.mode == SandboxMode::TrustedLocal).then_some(project);
+        *scope = (req.mode == SandboxMode::TrustedLocal)
+            .then_some(project)
+            .flatten();
     }
     state.mcp_pool.lock().await.invalidate();
     execution_info(State(state.clone())).await.into_response()

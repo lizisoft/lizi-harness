@@ -222,3 +222,85 @@ async fn model_discovery_does_not_forward_credentials_or_echo_error_bodies() {
     assert_eq!(count.load(Ordering::SeqCst), 1);
     task.abort();
 }
+
+#[tokio::test]
+async fn chat_completions_upgrades_to_responses_on_reasoning_tool_conflict() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let paths = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let paths_task = paths.clone();
+    let task = tokio::spawn(async move {
+        let conflict = response(
+            "400 Bad Request",
+            "application/json",
+            "",
+            r#"{"error":{"message":"On this model, function tools conflict with the requested 'reasoning_effort' in Chat Completions. For reasoning across tool turns, check whether /v1/responses supports your model and settings.","type":"invalid_request_error","param":"reasoning_effort","code":null}}"#,
+        );
+        let ok_sse = openai_sse(concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"upgraded\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"upgraded\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n",
+        ));
+        for reply in [conflict, ok_sse.clone(), ok_sse] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            loop {
+                let n = socket.read(&mut buffer).await.unwrap();
+                assert_ne!(n, 0);
+                request.extend_from_slice(&buffer[..n]);
+                if let Some(index) = request.windows(4).position(|b| b == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..index]);
+                    let first = headers.lines().next().unwrap_or("");
+                    let body_len = headers
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+                        .unwrap_or(0);
+                    if request.len() >= index + 4 + body_len {
+                        let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                        paths_task.lock().await.push(path);
+                        break;
+                    }
+                }
+            }
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    });
+
+    let mut provider = OpenAiCompatProvider::new(base, "offline-placeholder", "gpt-6.3-astra");
+    provider.client = no_proxy_client();
+    let ctx = lizi_context::ContextCompiler::new("upgrade test", 8_000).compile(&[]);
+    let tools = [lizi_protocol::ToolSpec {
+        name: "noop".into(),
+        description: "noop".into(),
+        input_schema: json!({"type": "object"}),
+    }];
+    let opts = CompletionOptions {
+        reasoning_effort: ReasoningEffort::Low,
+    };
+
+    let mut out1 = String::new();
+    let res1 = provider
+        .complete(&ctx, &tools, &opts, &mut |t| out1.push_str(t), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(out1, "upgraded");
+    assert_eq!(res1.usage.output_tokens, 2);
+
+    let mut out2 = String::new();
+    provider
+        .complete(&ctx, &tools, &opts, &mut |t| out2.push_str(t), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(out2, "upgraded");
+
+    task.await.unwrap();
+    assert_eq!(
+        *paths.lock().await,
+        vec!["/chat/completions", "/responses", "/responses"]
+    );
+}

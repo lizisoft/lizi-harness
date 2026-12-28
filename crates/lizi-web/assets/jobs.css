@@ -1,5 +1,10 @@
 .lz-job-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24rem; overflow-y: auto; }
 #jobRoot [hidden] { display: none !important; }
+#jobRoot .lz-form { gap: 8px; padding: 14px 16px; }
+#jobRoot .field { margin-bottom: 0; }
+#jobRoot .lz-form textarea { min-height: 52px; }
 #jobRoot .field input:not([type="checkbox"]), #jobRoot .field textarea, #jobRoot .field select { min-width: 0; width: 100%; box-sizing: border-box; }
+#jobRoot .lz-form .lz-actions { justify-content: flex-end; margin-top: 2px; }
+#jobRoot .lz-form .btn-solid { min-width: 112px; }
 #jobRoot .lz-grid > * { min-width: 0; }
 #jobRoot .lz-card, #jobRoot .lz-panel { min-width: 0; overflow-wrap: anywhere; }

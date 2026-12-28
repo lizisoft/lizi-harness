@@ -77,7 +77,12 @@ globalThis.LiziExtensions = (() => {
     }
     async function manage(action, revision, confirmation) {
       if(pending || !snapshot || !current())return false;
-      if (confirmation && !window.confirm(confirmation)) return false;
+      if (confirmation) {
+        const ok = globalThis.LiziAsk
+          ? await globalThis.LiziAsk(confirmation, { title: '确认操作', danger: /删除|卸载|移除/.test(confirmation) })
+          : window.confirm(confirmation);
+        if (!ok) return false;
+      }
       setPending(true);status('正在保存…');
       try {
         const result=await api(url+'/manage',{revision,confirmed:true,action});

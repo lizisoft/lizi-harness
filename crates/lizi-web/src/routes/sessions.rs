@@ -41,10 +41,17 @@ pub(super) async fn public_session_only(
     let Ok(store) = state.current_store() else {
         return api_error(StatusCode::NOT_FOUND, "无法定位会话。");
     };
-    if store
-        .load_meta(id)
-        .is_some_and(|meta| meta.kind == lizi_protocol::SessionKind::Internal)
-    {
+    let is_internal = tokio::task::spawn_blocking({
+        let id = id.clone();
+        move || {
+            store
+                .load_meta(&id)
+                .is_some_and(|meta| meta.kind == lizi_protocol::SessionKind::Internal)
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if is_internal {
         return api_error(StatusCode::FORBIDDEN, "内部运行记录请从任务面板查看。");
     }
     next.run(Request::from_parts(parts, body)).await
@@ -372,18 +379,26 @@ pub(super) async fn list_sessions(
     State(state): State<AppState>,
     Query(q): Query<SessionsQuery>,
 ) -> Response {
+    let active_ws = state.current_project_workspace();
     let store = match state.current_store() {
         Ok(s) => s,
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    match store.list_sessions() {
-        Ok(all) => {
-            let filtered: Vec<_> = all
+    let state_for_filter = state.clone();
+    match tokio::task::spawn_blocking(move || {
+        let all = store.list_sessions()?;
+        Ok::<_, anyhow::Error>(state_for_filter.filter_sessions_for_scope(active_ws.as_deref(), all))
+    })
+    .await
+    {
+        Ok(Ok(scoped)) => {
+            let filtered: Vec<_> = scoped
                 .into_iter()
                 .filter(|s| s.archived == q.archived)
                 .collect();
             Json(json!({ "sessions": filtered })).into_response()
         }
+        Ok(Err(e)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -494,16 +509,23 @@ pub(super) async fn get_session_events(
         .active_runs
         .lock()
         .is_ok_and(|runs| runs.contains_key(&id));
-    match store.load_events(&id) {
-        Ok(events) => {
-            let interruption = if running {
-                None
-            } else {
-                lizi_runtime::inspect_interruption(&events)
-            };
+    let sid = id.clone();
+    match tokio::task::spawn_blocking(move || {
+        let events = store.load_events(&sid)?;
+        let interruption = if running {
+            None
+        } else {
+            lizi_runtime::inspect_interruption(&events)
+        };
+        Ok::<_, anyhow::Error>((events, interruption))
+    })
+    .await
+    {
+        Ok(Ok((events, interruption))) => {
             Json(json!({ "session_id": id, "events": events, "running": running, "interruption": interruption })).into_response()
         }
-        Err(e) => api_error(StatusCode::NOT_FOUND, e.to_string()),
+        Ok(Err(e)) => api_error(StatusCode::NOT_FOUND, e.to_string()),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
