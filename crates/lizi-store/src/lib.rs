@@ -368,6 +368,21 @@ impl HarnessConfig {
     }
 }
 
+/// Own the turn lock until the caller finishes, including error and cancellation
+/// paths. A concurrent process launch can temporarily hold a duplicate of a Unix
+/// file description, so closing our handle alone is not a reliable turn boundary.
+#[derive(Debug)]
+#[must_use = "keep the lease for the entire session operation"]
+pub struct TurnLease(fs::File);
+
+impl Drop for TurnLease {
+    fn drop(&mut self) {
+        // Release our own lock, never remove the file or unlock another lease.
+        // Closing the handle remains a fallback on process exit.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Append-only Event Store + ACI Artifact Store + Session Tree Forking + Session Lifecycle Management.
 #[derive(Debug, Clone)]
 pub struct EventStore {
@@ -421,7 +436,7 @@ impl EventStore {
         }
     }
 
-    pub fn try_turn_writer(&self, session_id: &str) -> Result<fs::File> {
+    pub fn try_turn_writer(&self, session_id: &str) -> Result<TurnLease> {
         Self::validate_session_id(session_id)?;
         let file = OpenOptions::new()
             .read(true)
@@ -429,9 +444,18 @@ impl EventStore {
             .create(true)
             .truncate(false)
             .open(self.session_dir(session_id).join("turn.lock"))?;
-        file.try_lock()
-            .map_err(|_| anyhow!("当前会话已在执行，请勿重复启动。"))?;
-        Ok(file)
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(TurnLease(file)),
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(anyhow!("当前会话已在执行，请勿重复启动。"));
+                }
+                Err(fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    continue
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e).context("无法锁定当前会话"),
+            }
+        }
     }
 
     pub fn session_dir(&self, session_id: &str) -> PathBuf {
@@ -758,6 +782,40 @@ mod tests {
     use super::*;
     use lizi_protocol::TurnStatus;
     use std::env;
+
+    #[test]
+    fn turn_lease_releases_immediately_without_admitting_concurrent_writers() {
+        let tmp = env::temp_dir().join(new_id("lizi_lock_boundary"));
+        let store = EventStore::new(&tmp).unwrap();
+        let sid = "consecutive";
+        fs::create_dir_all(store.session_dir(sid)).unwrap();
+        let first = store.try_turn_writer(sid).unwrap();
+        // On Unix this models the duplicate description between fork and exec.
+        #[cfg(unix)]
+        let inherited = first.0.try_clone().unwrap();
+        assert!(store
+            .try_turn_writer(sid)
+            .unwrap_err()
+            .to_string()
+            .contains("当前会话已在执行"));
+        drop(first);
+        let second = store
+            .try_turn_writer(sid)
+            .expect("the next turn must not wait for a child");
+        #[cfg(unix)]
+        drop(inherited);
+        assert!(
+            store.try_turn_writer(sid).is_err(),
+            "closing a previous descriptor must not release this turn"
+        );
+        drop(second);
+        for _ in 0..32 {
+            let lease = store.try_turn_writer(sid).unwrap();
+            assert!(store.try_turn_writer(sid).is_err());
+            drop(lease);
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn studio_21_legacy_preferences_are_migrated_without_touching_the_source() {

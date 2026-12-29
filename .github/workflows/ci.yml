@@ -57,14 +57,28 @@ jobs:
         run: node --test crates/lizi-web/tests/usage-history.test.cjs scripts/verify-engineering.cjs
 
       - name: Build release CLI and launcher
-        run: cargo build --release -p lizi-cli --bins --locked
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = macOS ]; then
+            # Use the exact native slice that is subsequently packaged by lipo.
+            export MACOSX_DEPLOYMENT_TARGET=11.0
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+            host="$(rustc -vV | sed -n 's/^host: //p')"
+            case "$host" in x86_64-apple-darwin|aarch64-apple-darwin) ;; *) exit 1 ;; esac
+            cargo build --release -p lizi-cli --bins --locked --target "$host"
+            echo "LIZI_TEST_CLI=target/$host/release/lizi" >> "$GITHUB_ENV"
+          else
+            cargo build --release -p lizi-cli --bins --locked
+            echo "LIZI_TEST_CLI=target/release/lizi.exe" >> "$GITHUB_ENV"
+          fi
 
       - name: Exercise complex tasks with a local fixture model
         shell: bash
         run: |
           set -eu
-          binary=target/release/lizi
-          if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
+          binary="$LIZI_TEST_CLI"
+          test -f "$binary"
           python -I -B -X utf8 scripts/verify-completion.py --bin "$binary"
           python -I -B -X utf8 scripts/verify-adaptive-effort.py --bin "$binary"
           python -I -B -X utf8 scripts/verify-continuity.py --bin "$binary"
@@ -79,8 +93,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          binary=target/release/lizi
-          if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
+          binary="$LIZI_TEST_CLI"
+          test -f "$binary"
           npm install --ignore-scripts --no-save --no-package-lock --no-audit --no-fund playwright@1.58.2
           npx --no-install playwright install chromium --only-shell
           node scripts/verify-delivery-ui.cjs "$binary"
@@ -107,9 +121,7 @@ jobs:
 
       - name: Build, sign and mount the universal macOS application
         if: runner.os == 'macOS'
-        run: |
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          bash scripts/package-macos.sh --universal --skip-tests
+        run: bash scripts/package-macos.sh --universal --skip-tests
 
       - name: Save verified packages for this commit
         uses: actions/upload-artifact@v4

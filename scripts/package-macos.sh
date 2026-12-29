@@ -94,8 +94,8 @@ if [[ "$UNIVERSAL" -eq 1 ]]; then
   for bin in lizi lizi-studio; do
     arm="$TARGET_DIR/aarch64-apple-darwin/release/$bin"
     intel="$TARGET_DIR/x86_64-apple-darwin/release/$bin"
-    grep -aFq "$LIZI_BUILD_SOURCE_SHA256" "$arm"
-    grep -aFq "$LIZI_BUILD_SOURCE_SHA256" "$intel"
+    LC_ALL=C grep -aFq "$LIZI_BUILD_SOURCE_SHA256" "$arm"
+    LC_ALL=C grep -aFq "$LIZI_BUILD_SOURCE_SHA256" "$intel"
     lipo -create "$arm" "$intel" -output "$STAGED_APP/Contents/MacOS/$bin"
     lipo -verify_arch arm64 x86_64 "$STAGED_APP/Contents/MacOS/$bin"
   done
