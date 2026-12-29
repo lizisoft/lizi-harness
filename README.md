@@ -1,19 +1,30 @@
-<h1 align="center">🌰 栗子 Harness 2.3</h1>
+<h1 align="center">🌰 栗子 Harness 3.0</h1>
 
 <p align="center">本机项目开发、文档处理和模型对照评测</p>
 <p align="center">简体中文 · <a href="README.en.md">English</a> · <a href="https://github.com/lizisoft/lizi-harness/releases">已发布版本</a> · <a href="LICENSE">MIT 许可</a></p>
 
 **直接说你要的结果，栗子按任务决定怎么做。** 可以提问、拖入文档、修改本地项目。模型按需调用工具、查找已授权资料、调整计划或并行分工。你随时可以查看依据、拒绝改动或恢复文件。
 
-本分支源码版本为 **2.3.0**。下载前请核对 [Releases](https://github.com/lizisoft/lizi-harness/releases) 中的版本号和系统。若尚无相应版本的安装包，请按下方源码构建说明运行。Windows 便携版解压后双击 `dist\lizi-studio.exe`，不用为桌面程序安装 Rust、Python 或 Node.js。
+本分支源码版本为 **3.0.0**。下载前请核对 [Releases](https://github.com/lizisoft/lizi-harness/releases) 中的版本号和系统。也可以从 [通过检查的构建](https://github.com/lizisoft/lizi-harness/actions/workflows/ci.yml) 下载相应的临时附件，或按下方说明自行构建。Windows 便携版完整解压后双击 `start-lizi.bat`，不用为桌面程序安装 Rust、Python 或 Node.js。
 
-## 2.3 新增亮点
+## 3.0 会先核对，再交付
 
-- **强模型直驱模式（`direct`）**：在「设置 → 高级设置 → 工作方式」或 CLI `--autonomy direct` 中可选。减少保姆式提示和分窗微干预，把规划与策略权还给强模型，同时完整保留硬预算、审批、命令隔离、自动文件检查与防死循环保护。
-- **交付结果与复测把关**：写入文件后若验证命令（`exec_cmd`）失败且未通过复测，完成复核会主动提醒；自动文件检查新增未解决合并冲突标记（`<<<<<<<`）、空白交付文件、CSV 列数不一致与 HTML `<script>`/`<style>` 未闭合检查。
-- **真实复杂任务实战评测（`evals/practical.py`）**：新增 10 个跨模块真实任务（Python/Node 修复、数据对账、OOXML Excel 报表、重构、日志排查、多交付发布、边界保护、CLI 开发），支持 `--self-test` 离线校验和 `--live --use-local-config` 真模型横评（`basic` / `adaptive` / `direct`）。
+> 把报价从 18 元改成 24 元，同步网页和报价单，保留原税率。改完检查两处结果，列出还没验过的地方。
 
-## 2.2 直接交代任务
+- **自主验收**　栗子会回读实际写入的文件，检查常见的格式错误、缺失引用和部分项目配置。验证命令失败后，只有同一项复测成功才会消除这条失败记录。文件再变，旧结论也会失效。
+- **自主交付**　项目对话里的「交付与验收」列出已修改的文件、检查结果和遗留项。可以复制路径，也可以点「核对与恢复」先看差异，再决定是否恢复。普通聊天不会多出一张交付单。
+- **自主接续**　页面刷新或网络恢复后，栗子会找回正在运行的任务和待审批操作。进程退出后，原标签页只会在证据完整、预算有余的只读断点自动继续一次。写入结果不明、用户已停止或正在等审批时，先显示当前进度，避免重复操作。
+
+![3.0 报价示例，文件已核实，整体验收尚未完成](docs/screenshots/delivery-30.png)
+
+截图使用模拟模型和临时项目。报价文件确实改成了 24 元，检查只覆盖这个文件。要确认网页上的结算金额也正确，还需要对应的页面或业务测试。原来的六个设置入口保持不变。[查看检查范围和接续条件](docs/autonomy.md)
+
+## 继续使用强模型直驱与实战评测
+
+- **强模型直驱**　沿用 2.3 的 `--autonomy direct`，让模型自行规划、选择工具和重试方法。预算、审批、隔离与验收依然生效。
+- **复杂任务评测**　[10 组可复现任务](docs/evals.md)覆盖 Python、Node.js、数据对账、Excel 和跨文件交付。离线自测只核对执行流程与评分器。真实模型评测需要专门授权，可能计费。
+
+## 给栗子交代复杂任务
 
 打开工作空间后，直接描述你要的结果和不能改动的部分。可以这样说。
 
@@ -240,13 +251,11 @@ open "/Applications/Lizi Studio.app"
 
 工作区由 9 个 Rust crate 组成。入口为 `lizi-cli` 和 `lizi-web`，任务由 `lizi-runtime` 协调，`lizi-context` 与 `lizi-llm` 负责上下文和模型，`lizi-tools` 与 `lizi-sandbox` 负责工具和本机执行，`lizi-store` 与 `lizi-protocol` 负责存储和数据类型。详见 [LIZI.md](LIZI.md)。
 
-- **Windows 本地构建与打包**（需要稳定版 Rust、匹配的 C 编译工具链和 Node.js，生成安装程序另需 Inno Setup 6）
+- **Windows 本地构建与打包**（需要稳定版 Rust、匹配的 C 编译工具链、Node.js 和 Python 3.11 以上版本，生成安装程序另需 Inno Setup 6）
   ```powershell
   .\scripts\build-release.ps1
-  python .\scripts\package-vsix.py
-  .\scripts\package-windows.ps1 -SkipBuild -VsixPath .\dist\release\lizi-engineering-2.3.0.vsix
   ```
-- **macOS 本地构建与打包**（需要 Rust、Xcode Command Line Tools、Node.js）：
+- **macOS 本地构建与打包**（需要 Rust、Xcode Command Line Tools、Node.js 和 Python 3.11 以上版本）
   ```bash
   # 当前架构
   bash scripts/package-macos.sh
@@ -254,4 +263,4 @@ open "/Applications/Lizi Studio.app"
   rustup target add aarch64-apple-darwin x86_64-apple-darwin
   bash scripts/package-macos.sh --universal
   ```
-- **GitHub Actions 自动发布**：推送 `v*` 标签（如 `git tag v2.2.0 && git push origin v2.2.0`），或在 GitHub 的 Actions 页面手动触发 `Release` 工作流，即会自动构建 Windows（`.exe` 安装版 + `.zip` 便携版）与 macOS（通用 `.dmg`）并发布到 GitHub Releases。
+- **GitHub 构建**　推送到主分支会测试并打包 Windows 与 macOS 版本。CI 附件保存 14 天。正式发布需另行推送与源码版本对应的标签（例如 `v3.0.0`），或手动运行 `Release` 工作流。

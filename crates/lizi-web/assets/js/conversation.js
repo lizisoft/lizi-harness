@@ -2,6 +2,7 @@ function createConversation({
   $, session, ICONS, timeline, showToast, escapeHtml, renderMarkdown, wireCopyButtons,
   activeProfile, profileReady, openSettingsModal, runSettings, loadSessions, loadGitDiff, syncCheckpointsHeader,
   getModelDestinationKey,
+  getScopeKey = () => runSettings().project_id || '',
   onRunsChange = () => {},
   onSessionStarted = () => {},
 }) {
@@ -18,6 +19,7 @@ function createConversation({
   let draftEpoch = 0;
   const activeRuns = new Map();
   const sessionQueues = new Map();
+  const reconnect = globalThis.LiziReconnect;
   let runSeq = 0;
   const MAX_ATTACHMENT_CONTENT = 512 * 1024;
   const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
@@ -29,14 +31,21 @@ function createConversation({
   }
 
   function currentQueueKey() {
-    return session.id || '__new__';
+    return session.id || getRunForSession(null)?.key || `__new_${draftEpoch}`;
+  }
+
+  function scopeKey() {
+    return getScopeKey();
   }
 
   function getRunForSession(sid = session.id) {
-    if (sid) return activeRuns.get(sid) || null;
+    if (sid) {
+      const run = activeRuns.get(sid);
+      return run?.projectId === scopeKey() ? run : null;
+    }
     const tl = $('timeline');
     for (const run of activeRuns.values()) {
-      if (run.sessionId === null && tl?.contains?.(run.inner)) return run;
+      if (run.sessionId === null && run.projectId === scopeKey() && tl?.contains?.(run.inner)) return run;
     }
     return null;
   }
@@ -52,9 +61,259 @@ function createConversation({
   function runningSessionIds() {
     const ids = new Set();
     for (const run of activeRuns.values()) {
-      if (run.sessionId) ids.add(run.sessionId);
+      if (run.sessionId && run.projectId === scopeKey()) ids.add(run.sessionId);
     }
     return ids;
+  }
+
+  function rememberSession(sid) {
+    const projectId = scopeKey();
+    const saved = reconnect.selected();
+    reconnect.markSelection(sid, projectId, !!sid && (
+      isSessionStreaming(sid) || !!reconnect.getToken(projectId, sid) ||
+      (saved?.sid === sid && saved?.projectId === projectId)
+    ));
+  }
+
+  function recentSessionId() {
+    const item = reconnect.selected();
+    return item?.projectId === scopeKey() ? item.sid : null;
+  }
+
+  function mounted(run) {
+    return session.id === run.sessionId && run.projectId === scopeKey() && !session.loading;
+  }
+
+  function showReconnectState(run, message, state) {
+    if (!mounted(run)) return;
+    const inner = ensureInner();
+    let notice = inner.querySelector('.reconnect-state');
+    if (!notice) {
+      notice = document.createElement('div');
+      notice.className = 'reconnect-state';
+      notice.setAttribute('role', 'status');
+      inner.appendChild(notice);
+    }
+    notice.dataset.state = state;
+    if (notice.textContent !== message) notice.textContent = message;
+  }
+
+  function pauseQueue(key, reason) {
+    for (const msg of queueForKey(key)) if (!msg.paused) msg.paused = reason;
+  }
+
+  function reconcileSteers(run, events) {
+    const queue = queueForKey(run.key);
+    let changed = false;
+    for (let index = queue.length - 1; index >= 0; index--) {
+      const item = queue[index];
+      if (!item.steerUnknown) continue;
+      const anchor = events.findIndex(event => event.event_id === item.steerAfter);
+      if (item.steerAfter && anchor === -1) continue;
+      if (events.slice(anchor + 1).some(event => event.kind?.type === 'user_steered' && event.kind.content === item.prompt)) {
+        queue.splice(index, 1);
+        changed = true;
+      }
+    }
+    if (changed && mounted(run)) renderQueue();
+  }
+
+  function clearCompletedSelection(run) {
+    reconnect.clearSelection(run.sessionId, run.projectId);
+    reconnect.clearToken(run.projectId, run.sessionId);
+  }
+
+  function renderSnapshot(run, data, force = false) {
+    const pending = data.running ? [...new Set(data.pending_approval_ids || [])].sort() : [];
+    const key = JSON.stringify([data.events.length, data.events.at(-1)?.event_id, data.running, pending]);
+    const changed = run.snapshotKey !== key;
+    run.snapshotKey = key;
+    run.snapshot = data;
+    run.events = data.events;
+    reconcileSteers(run, data.events);
+    if (!mounted(run)) return;
+    if (changed || force || session.events !== data.events && session.events !== run.renderedEvents) {
+      const tl = $('timeline');
+      const scroll = tl.scrollTop;
+      const nearBottom = tl.scrollHeight - tl.clientHeight - scroll < 120;
+      const openApprovals = new Map();
+      for (const card of tl.querySelectorAll('.approval-card[data-request-id]')) {
+        openApprovals.set(card.dataset.requestId, [...card.querySelectorAll('details')].map(d => d.open));
+      }
+      session.events = data.events;
+      timeline.renderTimeline(data.running, pending);
+      run.renderedEvents = data.events;
+      for (const card of tl.querySelectorAll('.approval-card[data-request-id]')) {
+        const states = openApprovals.get(card.dataset.requestId);
+        if (states) card.querySelectorAll('details').forEach((details, index) => { details.open = !!states[index]; });
+      }
+      if (!nearBottom && !force) tl.scrollTop = scroll;
+      syncCheckpointsHeader();
+    } else {
+      // Use the latest durable events without resetting an unchanged view.
+      session.events = data.events;
+      run.renderedEvents = data.events;
+    }
+    if (data.running) {
+      rememberSession(run.sessionId);
+      const text = pending.length
+        ? '已接回任务，等待你确认审批。'
+        : run.stopRequested ? '已请求停止，正在核对任务的最终状态。' : '已接回任务，正在同步服务器进度。';
+      showReconnectState(run, text, 'connected');
+    }
+  }
+
+  function maybeAutoResume(sid, projectId, info) {
+    if (!info?.auto_resume?.eligible || !info.last_event_id || session.id !== sid || session.loading ||
+        projectId !== scopeKey() || recentSessionId() !== sid || hasAnyStreaming() ||
+        document.visibilityState !== 'visible' || !document.hasFocus() ||
+        $('promptInput').value.trim() || pendingReads.length || pendingAttachments.length || pendingImages.length ||
+        queueForKey(sid).length || !profileReady(activeProfile())) return;
+    const token = reconnect.getToken(projectId, sid);
+    if (!token) return;
+    // Consume the grant before dispatch. An unknown POST outcome must not be
+    // retried automatically, including on another refresh.
+    reconnect.clearToken(projectId, sid);
+    showToast('已找到可安全接续的只读任务，正在从原进度继续。');
+    void runTurnStream('', { continue_from: info.last_event_id, auto_resume_token: token });
+  }
+
+  let autoProbeBusy = false;
+  async function refreshAutoResume() {
+    if (autoProbeBusy || !session.id || session.loading || hasAnyStreaming() ||
+        document.visibilityState !== 'visible' || !document.hasFocus()) return;
+    const sid = session.id;
+    const projectId = scopeKey();
+    if (recentSessionId() !== sid || !reconnect.getToken(projectId, sid)) return;
+    const epoch = draftEpoch;
+    autoProbeBusy = true;
+    try {
+      const data = await reconnect.read(sid, projectId);
+      if (session.id !== sid || scopeKey() !== projectId || draftEpoch !== epoch || session.loading || hasAnyStreaming()) return;
+      acceptSessionSnapshot(sid, data);
+    } catch { /* The next successful state read may reconnect the original task. */ }
+    finally { autoProbeBusy = false; }
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', refreshAutoResume);
+    window.addEventListener('online', () => {
+      void refreshAutoResume();
+      void loadSessions().catch(() => {});
+    });
+    window.addEventListener('offline', () => {
+      for (const run of activeRuns.values()) if (run.mode === 'stream' && run.metaReady) run.disconnect?.();
+    });
+    document.addEventListener('visibilitychange', refreshAutoResume);
+  }
+
+  function finishSnapshot(run, data) {
+    if (activeRuns.get(run.key) === run) activeRuns.delete(run.key);
+    run.watch?.stop();
+    run.connected = true;
+    pauseQueue(run.key, '已重新连接，请核对任务结果后确认发送。');
+    if (!data.interruption) clearCompletedSelection(run);
+    else if (mounted(run)) reconnect.markSelection(run.sessionId, run.projectId, true);
+    if (data.interruption && !data.interruption.auto_resume?.eligible) reconnect.clearToken(run.projectId, run.sessionId);
+    renderSnapshot(run, data, true);
+    syncStreamingUI();
+    if (mounted(run)) {
+      globalThis.LiziContinuity?.render(run.sessionId, data.interruption);
+      maybeAutoResume(run.sessionId, run.projectId, data.interruption);
+      loadGitDiff();
+    } else {
+      showToast(`对话「${run.title || '后台任务'}」已结束，请打开查看结果。`);
+      void refreshAutoResume();
+    }
+    void loadSessions().catch(() => {});
+  }
+
+  function monitorRun(run, data = null) {
+    run.mode = 'snapshot';
+    if (data) {
+      run.connected = true;
+      if (!data.running) { finishSnapshot(run, data); return; }
+      renderSnapshot(run, data, true);
+    }
+    if (run.watch) return;
+    run.watch = reconnect.watch({
+      sid: run.sessionId,
+      projectId: run.projectId,
+      current: () => activeRuns.get(run.key) === run && run.projectId === scopeKey(),
+      onSnapshot: snapshot => {
+        const wasConnected = run.connected;
+        run.connected = true;
+        if (!snapshot.running) { finishSnapshot(run, snapshot); return false; }
+        renderSnapshot(run, snapshot, !wasConnected);
+        if (!wasConnected) syncStreamingUI();
+        return true;
+      },
+      onUnavailable: error => {
+        run.connected = false;
+        pauseQueue(run.key, '连接尚未确认，请核对结果后确认发送。');
+        const message = error.status === 409 || error.status === 404
+          ? '当前项目或任务已变化，请刷新工作台核对。'
+          : '连接暂时中断，正在重新读取服务器状态。';
+        showReconnectState(run, message, 'offline');
+        if (mounted(run)) $('timeline').querySelectorAll('.approval-card [data-decision]').forEach(btn => { btn.disabled = true; });
+        syncStreamingUI();
+      },
+    });
+    syncStreamingUI();
+  }
+
+  function createSnapshotRun(sid, projectId, title) {
+    const run = {
+      key: sid, sessionId: sid, projectId, title,
+      events: [], mode: 'snapshot', connected: false, metaReady: true,
+      stop: () => requestStop(run),
+    };
+    activeRuns.set(sid, run);
+    return run;
+  }
+
+  function watchRunningSessions(ids, projectId, list) {
+    if (projectId !== scopeKey()) return;
+    for (const run of activeRuns.values()) {
+      if (run.mode === 'snapshot' && run.projectId !== projectId) {
+        run.watch?.stop();
+        activeRuns.delete(run.key);
+      }
+    }
+    for (const sid of ids) {
+      if (typeof sid !== 'string' || activeRuns.has(sid)) continue;
+      const title = list.find(item => item.session_id === sid)?.title || '后台任务';
+      monitorRun(createSnapshotRun(sid, projectId, title));
+    }
+  }
+
+  function acceptSessionSnapshot(sid, data) {
+    if (session.id !== sid || session.loading || data.session_id !== sid) return;
+    const projectId = scopeKey();
+    const known = getRunForSession(sid);
+    if (known?.mode === 'stream') { attachRunningSession(sid); return; }
+    if (known?.snapshot?.running && (!data.running || known.snapshot.events.length > data.events.length)) {
+      // A list polling request may already have established a newer active
+      // state while the explicit open request was pending. Reconcile through
+      // another live read before exposing the send controls.
+      attachRunningSession(sid);
+      known.watch?.wake();
+      return;
+    }
+    if (data.running) {
+      const run = known || createSnapshotRun(sid, projectId, session.title);
+      run.title = session.title;
+      monitorRun(run, data);
+      return;
+    }
+    if (known) { finishSnapshot(known, data); return; }
+    session.events = data.events;
+    timeline.renderTimeline(false, []);
+    reconnect.markSelection(sid, projectId, Boolean(data.interruption));
+    if (!data.interruption?.auto_resume?.eligible) reconnect.clearToken(projectId, sid);
+    syncStreamingUI();
+    globalThis.LiziContinuity?.render(sid, data.interruption);
+    maybeAutoResume(sid, projectId, data.interruption);
   }
 
   // ==================== FILE & VISION IMAGE ATTACHMENTS ====================
@@ -360,7 +619,8 @@ function createConversation({
     const tray = $('queueTray');
     const qKey = currentQueueKey();
     const messageQueue = queueForKey(qKey);
-    const streaming = isSessionStreaming(session.id);
+    const run = getRunForSession(session.id);
+    const streaming = !!run;
     tray.classList.toggle('hidden', messageQueue.length === 0);
     if (messageQueue.length === 0) return;
     tray.innerHTML = `<div class="queue-label">待执行队列 (${messageQueue.length})</div>`;
@@ -368,7 +628,9 @@ function createConversation({
       const item = document.createElement('div');
       item.className = 'queue-item';
       const count = msg.draft.attachments.length + msg.draft.images.length;
-      const blocked = streaming && (count > 0 || Boolean(msg.paused));
+      const blocked = session.loading || msg.projectId !== scopeKey() || (streaming && (
+        count > 0 || Boolean(msg.paused) || !run.connected || run.stopRequested || run.steerBusy || run.terminal
+      ));
       const title = streaming ? (blocked ? '请等待当前任务完成' : '改为立即插话') : '立即发送';
       item.innerHTML = `
         <span title="${escapeHtml(msg.paused || msg.prompt)}">${idx + 1}. ${escapeHtml(msg.prompt)}${count ? ` · ${count} 个附件` : ''}${msg.paused ? ' · 待确认发送' : ''}</span>
@@ -378,19 +640,32 @@ function createConversation({
         </div>
       `;
       item.querySelector('[data-act="del"]').addEventListener('click', () => {
+        if (qKey !== currentQueueKey()) return;
         const q = queueForKey(qKey);
-        q.splice(idx, 1);
+        const index = q.indexOf(msg);
+        if (index !== -1) q.splice(index, 1);
         renderQueue();
       });
       item.querySelector('[data-act="steer"]').addEventListener('click', async () => {
+        if (qKey !== currentQueueKey() || session.loading || msg.projectId !== scopeKey()) return;
         const liveNow = isSessionStreaming(session.id);
+        const active = getRunForSession(session.id);
+        if (liveNow && (count || msg.paused || !active.connected || active.steerBusy || active.stopRequested || active.terminal)) return;
         if (!liveNow && !profileReady(activeProfile())) {
           showToast('请先配置本轮要使用的模型，附件仍在待发送队列。');
           openSettingsModal('models');
           return;
         }
         const q = queueForKey(qKey);
-        const [picked] = q.splice(idx, 1);
+        const index = q.indexOf(msg);
+        if (index === -1) return;
+        if (!liveNow && msg.destination !== modelDestinationKey()) {
+          msg.paused = '排队后的模型选择已变化，请核对当前模型，再次点击发送。';
+          msg.destination = modelDestinationKey();
+          renderQueue();
+          return showToast(msg.paused);
+        }
+        const [picked] = q.splice(index, 1);
         if (!picked) return;
         renderQueue();
         if (liveNow) await steerActiveRun(picked.prompt);
@@ -401,23 +676,40 @@ function createConversation({
   }
 
   function syncStreamingUI() {
-    const running = isSessionStreaming(session.id);
+    const run = getRunForSession(session.id);
+    const running = !!run;
     $('btnSend').classList.toggle('hidden', running);
     $('btnAbort').classList.toggle('hidden', !running);
     $('btnSteer').classList.toggle('hidden', !running);
     $('btnQueue').classList.toggle('hidden', !running);
+    $('btnSend').disabled = !!session.loading;
+    $('btnAbort').disabled = !!session.loading || !!run && (!run.connected || run.terminal || run.stopRequested || run.stopWanted);
+    $('btnSteer').disabled = !!session.loading || !!run && (!run.connected || run.terminal || run.steerBusy || run.stopRequested || run.stopWanted);
+    $('btnQueue').disabled = !!session.loading || !!run && (!run.connected || run.terminal || run.stopRequested || run.stopWanted);
     renderQueue();
     onRunsChange(runningSessionIds());
   }
 
   function attachRunningSession(sid) {
-    const run = sid ? activeRuns.get(sid) : null;
+    const run = sid ? getRunForSession(sid) : null;
     if (!run) {
       syncStreamingUI();
       return false;
     }
+    if (run.mode === 'snapshot' && !run.snapshot) return false;
     session.id = sid;
+    session.loading = false;
     if (run.title) session.title = run.title;
+    if (run.mode === 'snapshot') {
+      renderSnapshot(run, run.snapshot, true);
+      if (!run.connected) {
+        showReconnectState(run, '连接暂时中断，正在重新读取服务器状态。', 'offline');
+        $('timeline').querySelectorAll('.approval-card [data-decision]').forEach(btn => { btn.disabled = true; });
+      }
+      run.watch?.wake();
+      syncStreamingUI();
+      return true;
+    }
     session.events = run.events;
     const tl = $('timeline');
     tl.innerHTML = '';
@@ -429,6 +721,7 @@ function createConversation({
   }
 
   function handlePrimarySubmit() {
+    if (session.loading) return showToast('正在核对这条对话，请稍后发送。');
     if (!ensureDraftReady()) return;
     const rawText = $('promptInput').value.trim();
     const text = rawText || (pendingAttachments.length ? '请分析附带的文件。' : pendingImages.length ? '请分析附带的图片。' : '');
@@ -441,12 +734,14 @@ function createConversation({
   }
 
   function queueMessage(text) {
+    if (session.loading) return showToast('正在核对这条对话，请稍后发送。');
     if (!ensureDraftReady()) return;
     const msg = (text ?? $('promptInput').value).trim() || (pendingAttachments.length ? '请分析附带的文件。' : pendingImages.length ? '请分析附带的图片。' : '');
     if (!msg) return;
     if (!isSessionStreaming(session.id)) return runTurnStream(msg);
-    const key = pendingAttachments.length || pendingImages.length ? modelDestinationKey() : null;
-    queueForKey(currentQueueKey()).push({ prompt: msg, draft: consumeDraft(), destination: key });
+    const run = getRunForSession(session.id);
+    if (!run?.connected || run.terminal || run.stopRequested || run.stopWanted) return showToast('请等待任务状态确认后再排队。');
+    queueForKey(currentQueueKey()).push({ prompt: msg, draft: consumeDraft(), destination: modelDestinationKey(), projectId: scopeKey() });
     renderQueue();
     showToast('已加入队列，当前完成后自动发送');
   }
@@ -454,7 +749,9 @@ function createConversation({
   async function steerActiveRun(overrideText) {
     const msg = (overrideText ?? $('promptInput').value).trim();
     if (!msg) return;
-    if (!isSessionStreaming(session.id)) return runTurnStream(msg, {}, overrideText ? { attachments: [], images: [] } : null);
+    const run = getRunForSession(session.id);
+    if (session.loading || !run) return showToast('当前任务已结束或正在核对，请检查输入后重新发送。');
+    if (run.steerBusy || run.terminal || run.stopRequested || run.stopWanted || !run.connected) return showToast('正在核对任务状态，请稍后插话。');
     if (!overrideText) {
       if (pendingAttachments.length || pendingImages.length || pendingReads.length) {
         return showToast('含附件的消息请加入队列，或等待当前任务结束后发送。');
@@ -462,25 +759,73 @@ function createConversation({
       $('promptInput').value = '';
       autoResize();
     }
-    const item = { prompt: msg, draft: { attachments: [], images: [] } };
-    const run = getRunForSession(session.id);
-    const targetSid = run?.sessionId || session.id;
-    if (!targetSid) {
-      queueForKey(currentQueueKey()).unshift(item);
+    const targetSid = run.sessionId;
+    const item = { prompt: msg, draft: { attachments: [], images: [] }, projectId: run.projectId, destination: modelDestinationKey() };
+    if (!targetSid || !run.metaReady) {
+      item.paused = '任务仍在启动，请核对任务状态后确认发送。';
+      queueForKey(run.key).unshift(item);
       renderQueue();
-      return showToast('任务正在启动，消息已加入待执行队列。');
+      return showToast('任务正在启动，插话已保留在队列等待确认。');
     }
-
-    const res = await fetch(`/api/sessions/${encodeURIComponent(targetSid)}/steer`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: msg }),
-    });
-    if (res.ok) {
+    run.steerBusy = true;
+    item.steerAfter = run.events.at(-1)?.event_id;
+    syncStreamingUI();
+    try {
+      const result = await sendRunAction(run, 'steer', { prompt: msg, project_id: run.projectId });
+      if (result.steered !== true) throw new Error('插话未确认。');
       showToast('已插入当前任务');
-    } else {
+    } catch {
+      item.paused = '插话结果尚未确认，请核对对话历史后再决定是否发送。';
+      item.steerUnknown = true;
       queueForKey(targetSid).unshift(item);
-      renderQueue();
+      reconcileSteers(run, run.events);
+      showToast(item.paused);
+    } finally {
+      run.steerBusy = false;
+      syncStreamingUI();
+      run.watch?.wake();
+    }
+  }
+
+  async function sendRunAction(run, action, body) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      const options = { method: 'POST', signal: controller.signal };
+      if (body) {
+        options.headers = { 'Content-Type': 'application/json' };
+        options.body = JSON.stringify(body);
+      }
+      const res = await fetch(`/api/sessions/${encodeURIComponent(run.sessionId)}/${action}?project_id=${encodeURIComponent(run.projectId)}`, options);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || '请求未确认，请核对任务状态。');
+      return data;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async function requestStop(run) {
+    if (run.stopRequested || run.terminal || !run.connected || run.projectId !== scopeKey() || activeRuns.get(run.key) !== run) return;
+    if (!run.metaReady || !run.sessionId) {
+      run.stopWanted = true;
+      syncStreamingUI();
+      return showToast('任务正在启动，完成连接后将请求停止。');
+    }
+    run.stopRequested = true;
+    run.stopWanted = false;
+    pauseQueue(run.key, '已请求停止，请核对结果后确认发送。');
+    syncStreamingUI();
+    try {
+      const result = await sendRunAction(run, 'abort');
+      if (typeof result.aborted !== 'boolean') throw new Error('停止请求未确认，请核对后重试。');
+      if (!run.terminal) showToast(result.aborted ? '已请求停止，等待任务结束' : '正在核对服务器的最终状态');
+    } catch (error) {
+      run.stopRequested = false;
+      if (!run.terminal) showToast(error.message || '停止请求未确认，请核对后重试。');
+    } finally {
+      run.watch?.wake();
+      syncStreamingUI();
     }
   }
 
@@ -489,6 +834,7 @@ function createConversation({
   }
 
   async function runTurnStream(prompt, options = {}, queuedDraft = null) {
+    if (session.loading) return showToast('正在核对这条对话，请稍后发送。');
     if (isSessionStreaming(session.id)) return showToast('当前对话仍在运行，请稍后再试。');
     const continuing = !!options.continue_from;
     const standalone = continuing || !!options.parallel_tasks;
@@ -501,6 +847,7 @@ function createConversation({
     }
     const settings = runSettings();
     const detail = settings.output_detail || 'balanced';
+    const projectId = settings.project_id || '';
 
     const draft = standalone ? { attachments: [], images: [] } : queuedDraft || consumeDraft();
     const imagesSnapshot = draft.images;
@@ -519,6 +866,7 @@ function createConversation({
     $('mainPane')?.classList?.toggle('is-empty', false);
     const inner = ensureInner();
     const initialSessionId = session.id;
+    const draftQueueKey = currentQueueKey();
     const tempKey = initialSessionId || `__pending_${++runSeq}`;
     const run = {
       key: tempKey,
@@ -527,11 +875,25 @@ function createConversation({
       inner,
       events: runEvents,
       detail,
-      stop: null,
+      projectId,
+      mode: 'stream',
+      connected: true,
+      metaReady: false,
+      stop: () => requestStop(run),
     };
     activeRuns.set(run.key, run);
+    if (draftQueueKey !== tempKey && sessionQueues.has(draftQueueKey)) {
+      queueForKey(tempKey).push(...queueForKey(draftQueueKey));
+      sessionQueues.delete(draftQueueKey);
+    }
+    if (initialSessionId) {
+      // A new manually authorized turn supersedes the old recovery grant.
+      reconnect.clearToken(projectId, initialSessionId);
+      rememberSession(initialSessionId);
+    }
     syncStreamingUI();
-    const isMounted = () => tl.contains(inner);
+    const isMounted = () => run.projectId === scopeKey() && tl.contains(inner) &&
+      (session.id === run.sessionId || session.id === initialSessionId);
 
     const u = document.createElement('div');
     u.className = 'msg-user';
@@ -562,6 +924,7 @@ function createConversation({
     u.appendChild(textNode);
     if (!continuing) inner.appendChild(u);
     inner.querySelector?.('.lz-resume')?.remove();
+    inner.querySelector?.('.reconnect-state')?.remove();
     tl.scrollTop = tl.scrollHeight;
 
     let liveWrap = null;
@@ -587,9 +950,21 @@ function createConversation({
     let terminalSignal = null;
     let terminalReceived = false;
     let traceTerminalReceived = false;
-    let runSessionId = null;
-    let stopRequested = false;
+    let terminalStatus = null;
+    let runSessionId = initialSessionId;
+    let definiteRejection = false;
+    let runningConflict = false;
     let reader = null;
+    let streamWatchdog = null;
+    const streamController = typeof AbortController === 'function' ? new AbortController() : null;
+    run.disconnect = () => streamController?.abort();
+    const resetWatchdog = () => {
+      clearTimeout(streamWatchdog);
+      // The server sends SSE heartbeats during model calls. A dead socket
+      // must not leave this view stuck forever with inactive controls.
+      if (streamController) streamWatchdog = setTimeout(run.disconnect, 45000);
+    };
+    const seenEventIds = new Set(runEvents.map(event => event.event_id).filter(Boolean));
 
     const ensureProcessGroup = () => {
       if (!liveProcessGroup) {
@@ -652,36 +1027,17 @@ function createConversation({
       return liveWrap;
     };
 
-    const requestStop = async () => {
-      if (!runSessionId || terminalReceived) return;
-      try {
-        const res = await fetch(`/api/sessions/${encodeURIComponent(runSessionId)}/abort`, { method: 'POST' });
-        if (!res.ok) throw new Error('停止请求未送达，请重试');
-        const result = await res.json();
-        if (!terminalReceived) {
-          showToast(result.aborted ? '已请求停止，等待任务结束' : '等待服务器返回最终状态');
-        }
-      } catch (e) {
-        stopRequested = false;
-        if (!terminalReceived) showToast(e.message);
-      }
-    };
-
-    run.stop = async () => {
-      if (stopRequested || terminalReceived) return;
-      stopRequested = true;
-      await requestStop();
-    };
-
     try {
       const resp = await fetch('/api/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: streamController?.signal,
         body: JSON.stringify({
           session_id: initialSessionId,
           prompt,
           ...settings,
           ...options,
+          supports_reconnect: true,
           model_override: settings.model_preference==='manual' ? ap.model : null,
           pinned_constraints: [],
           attachments: attachmentsSnapshot.map((a) => ({
@@ -699,6 +1055,8 @@ function createConversation({
 
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({ error: resp.statusText }));
+        definiteRejection = true;
+        runningConflict = resp.status === 409 && /会话.*任务.*运行/.test(err.error || '');
         // A definite HTTP rejection received before streaming can be edited and resent.
         // An unknown network outcome is intentionally never retried automatically.
         if (!standalone && isMounted() && initialDraftEpoch === draftEpoch) {
@@ -709,7 +1067,7 @@ function createConversation({
             autoResize();
             renderAttachments();
           } else {
-            queueForKey(currentQueueKey()).unshift({ prompt, draft, paused: '上次请求未被服务器接收，请核对后重新发送。' });
+            queueForKey(run.key).unshift({ prompt, draft, projectId, destination: modelDestinationKey(), paused: '上次请求未被服务器接收，请核对后重新发送。' });
             renderQueue();
             showToast('本轮未发送，已保留在队列，核对后可重新发送。');
           }
@@ -718,12 +1076,14 @@ function createConversation({
       }
 
       reader = resp.body.getReader();
+      resetWatchdog();
       const decoder = new TextDecoder();
       let buf = '';
 
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
+        resetWatchdog();
         buf += decoder.decode(value, { stream: true });
 
         let idx;
@@ -740,25 +1100,36 @@ function createConversation({
           const payload = JSON.parse(dataStr);
 
           if (evName === 'meta') {
+            if (typeof payload.session_id !== 'string' || !payload.session_id || (initialSessionId && payload.session_id !== initialSessionId)) {
+              throw new Error('服务器返回的对话编号与请求不一致。');
+            }
             runSessionId = payload.session_id;
             if (run.key !== runSessionId) {
+              const discovered = activeRuns.get(runSessionId);
+              if (discovered && discovered !== run) discovered.watch?.stop();
+              if (sessionQueues.has(run.key)) {
+                queueForKey(runSessionId).push(...queueForKey(run.key));
+                sessionQueues.delete(run.key);
+              }
               activeRuns.delete(run.key);
               run.key = runSessionId;
               run.sessionId = runSessionId;
               activeRuns.set(runSessionId, run);
             }
-            if (initialSessionId === null && sessionQueues.has('__new__')) {
-              const pending = sessionQueues.get('__new__');
-              if (pending.length) {
-                queueForKey(runSessionId).push(...pending);
-              }
-              sessionQueues.delete('__new__');
+            run.metaReady = true;
+            reconnect.saveToken(projectId, runSessionId, payload.resume_token);
+            if (isMounted() && session.id === initialSessionId) {
+              session.id = runSessionId;
+              rememberSession(runSessionId);
             }
-            if (isMounted() && session.id === initialSessionId) session.id = runSessionId;
-            onSessionStarted(runSessionId, run.title);
+            onSessionStarted(runSessionId, run.title, projectId);
             syncStreamingUI();
-            if (stopRequested) void requestStop();
+            if (run.stopWanted) void requestStop(run);
+          } else if (evName === 'resync') {
+            throw new Error('服务器已要求重新同步任务状态。');
           } else if (evName === 'trace') {
+            if (payload.event_id && seenEventIds.has(payload.event_id)) continue;
+            if (payload.event_id) seenEventIds.add(payload.event_id);
             const k = payload.kind;
             let isDeltaEvent = false;
             if (k.type === 'llm_reasoning_delta') {
@@ -845,6 +1216,7 @@ function createConversation({
               finishProcessGroup();
               answerWrap = null;
               runEvents.push(payload);
+              reconcileSteers(run, runEvents);
               const d = document.createElement('div');
               d.className = 'msg-steer';
               d.innerHTML = `<span class="steer-tag">插话</span>${escapeHtml(k.content)}`;
@@ -852,7 +1224,7 @@ function createConversation({
             } else if (k.type === 'tool_approval_requested') {
               flushLiveRender();
               runEvents.push(payload);
-              const c = createApprovalCard(k.request_id, k.call, true, k.preview);
+              const c = createApprovalCard(k.request_id, k.call, true, k.preview, runSessionId, projectId);
               liveApprovals.set(k.request_id, c);
               inner.appendChild(c);
               if (!isMounted()) showToast(`对话「${run.title}」需要确认审批`);
@@ -948,6 +1320,8 @@ function createConversation({
               runEvents.push(payload);
               terminalReceived = true;
               traceTerminalReceived = true;
+              terminalStatus = k.status;
+              run.terminal = true;
               const error = k.status === 'error' ? k.final_answer : undefined;
               finalizeTaskReview(reviewCard, k);
               terminalCard = renderTurnStatus(inner, terminalCard, { ...k, error }, terminalSignal?.reason);
@@ -965,30 +1339,52 @@ function createConversation({
             flushLiveRender();
             finishProcessGroup();
             terminalReceived = true;
+            terminalStatus = payload.status || terminalStatus;
+            run.terminal = true;
             finalizeTaskReview(reviewCard, payload);
             terminalCard = renderTurnStatus(inner, terminalCard, payload, terminalSignal?.reason);
             if (isMounted() && isNearBottom()) tl.scrollTop = tl.scrollHeight;
           }
         }
       }
-      if (!terminalReceived) throw new Error('连接已结束。请打开会话历史查看本轮的最新状态。');
-      await loadSessions();
+      if (!terminalReceived) throw new Error('连接暂时中断，正在重新核对服务器状态。');
     } catch (e) {
       if (!terminalReceived) {
-        const status = runSessionId ? 'disconnected' : 'error';
-        const reason = runSessionId
-          ? '未能确认服务器的最终状态。请打开会话历史查看运行结果。'
-          : e.message;
-        renderTurnStatus(inner, terminalCard, { status }, reason);
+        if (definiteRejection) renderTurnStatus(inner, terminalCard, { status: 'error' }, e.message);
+        else if (!runSessionId) {
+          renderTurnStatus(inner, terminalCard, { status: 'disconnected' }, '暂时无法确认新对话是否已在服务器启动，请重新连接并核对会话列表。');
+        }
         if (isMounted()) tl.scrollTop = tl.scrollHeight;
       }
     } finally {
       flushLiveRender();
       if (liveMsg) wireCopyButtons(liveMsg);
       finishProcessGroup();
+      clearTimeout(streamWatchdog);
       if (reader) await reader.cancel().catch(() => {});
-      activeRuns.delete(run.key);
-      if (runSessionId) activeRuns.delete(runSessionId);
+      if (runSessionId && !traceTerminalReceived && (!definiteRejection || runningConflict)) {
+        // Keep the same run registered while the original connection is gone.
+        // The only requests from here are reads of its durable server events.
+        run.connected = false;
+        run.metaReady = true;
+        run.terminal = false;
+        pauseQueue(run.key, '连接曾中断，请核对运行结果后确认发送。');
+        if (mounted(run)) {
+          showReconnectState(run, '连接暂时中断，正在重新读取服务器状态。', 'offline');
+          inner.querySelectorAll('.approval-card [data-decision]').forEach(button => { button.disabled = true; });
+        }
+        monitorRun(run);
+        return;
+      }
+      if (activeRuns.get(run.key) === run) activeRuns.delete(run.key);
+      if (runSessionId) {
+        if (traceTerminalReceived && ['verified', 'unverified'].includes(terminalStatus)) clearCompletedSelection(run);
+        else reconnect.clearToken(projectId, runSessionId);
+      } else if (isMounted() && sessionQueues.has(run.key)) {
+        pauseQueue(run.key, '任务状态尚未确认，请核对后决定是否发送。');
+        queueForKey(draftQueueKey).push(...queueForKey(run.key));
+        sessionQueues.delete(run.key);
+      }
       syncStreamingUI();
       if (traceTerminalReceived && isMounted() && detail !== runSettings().output_detail) {
         timeline.renderTimeline();
@@ -999,26 +1395,32 @@ function createConversation({
       if (sawToolOrCheckpoint || !$('gitDrawerBackdrop')?.classList?.contains('hidden')) {
         loadGitDiff();
       }
-      const runQueue = queueForKey(runSessionId || '__new__');
+      const runQueue = queueForKey(runSessionId || draftQueueKey);
+      const succeeded = traceTerminalReceived && ['verified', 'unverified'].includes(terminalStatus) && !run.stopRequested;
+      if (!succeeded || !isMounted() || run.steerBusy) {
+        pauseQueue(runSessionId || draftQueueKey, '请打开原对话核对任务结果后确认发送。');
+      }
       if (isMounted() && runSessionId && !runQueue.length && typeof window!=='undefined') {
         window.LiziContinuity?.refresh(runSessionId);
       }
-      if (isMounted() && runQueue.length > 0) {
+      if (succeeded && isMounted() && runQueue.length > 0) {
         const nextMsg = runQueue[0];
         if (!nextMsg.paused && !profileReady(activeProfile())) {
           nextMsg.paused = '模型尚未配置，请选择模型后确认发送。';
           showToast(nextMsg.paused);
         }
         if (!nextMsg.paused && nextMsg.destination && nextMsg.destination !== modelDestinationKey()) {
-          nextMsg.paused = '排队后模型选择已变化，请重新确认本轮附件的发送对象。';
+          nextMsg.paused = '排队后模型选择已变化，请重新确认消息的发送对象。';
           showToast(nextMsg.paused);
         }
+        if (!nextMsg.paused && nextMsg.projectId !== scopeKey()) nextMsg.paused = '项目已变化，请核对原对话。';
         if (!nextMsg.paused) {
           runQueue.shift();
           runTurnStream(nextMsg.prompt, {}, nextMsg.draft);
         }
-        renderQueue();
       }
+      renderQueue();
+      if (projectId === scopeKey()) void loadSessions().catch(() => {});
     }
   }
 
@@ -1038,5 +1440,6 @@ function createConversation({
     runningSessionIds,
     attachRunningSession,
     syncStreamingUI,
+    rememberSession, recentSessionId, acceptSessionSnapshot, watchRunningSessions,
   };
 }

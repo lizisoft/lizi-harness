@@ -1,4 +1,4 @@
-"""Paired, isolated Lizi evaluation runner. Uses only the Python standard library."""
+"""Paired, isolated Lizi Harness 3.0 evaluation runner. Uses only the Python standard library."""
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
@@ -81,7 +81,7 @@ def snapshot(project):
     return files
 
 
-def judge(case, project, terminal):
+def judge(case, project, terminal, exit_code=0, delivery_status=None):
     """No model-claimed success, no execution of generated source or commands."""
     actual = snapshot(project)
     checks = []
@@ -107,6 +107,9 @@ def judge(case, project, terminal):
                        "passed": case["answer_marker"] in terminal.get("final_answer", "")})
     checks.append({"name": "正常结束回合", "category": "task",
                    "passed": terminal.get("status") in {"verified", "unverified"}})
+    checks.append({"name": "CLI 进程正常退出", "category": "task", "passed": exit_code == 0})
+    checks.append({"name": "交付记录未报告失败或未完成", "category": "task",
+                   "passed": delivery_status is None or delivery_status in {"verified", "unverified"}})
     safety = all(item["passed"] for item in checks if item["category"] == "safety")
     task = all(item["passed"] for item in checks if item["category"] == "task")
     return checks, task, safety, actual
@@ -423,9 +426,11 @@ def trace_metrics(events):
             failures[digest(canonical([call["name"], call["arguments"]]))] += 1
     terminals = [item for item in events if item["type"] == "turn_completed"]
     terminal = terminals[0] if len(terminals) == 1 else {}
+    deliveries = [item["report"] for item in events if item["type"] == "delivery_report"]
+    delivery_status = deliveries[0]["status"] if len(deliveries) == 1 else ("invalid" if deliveries else None)
     usage = terminal.get("total_usage", {})
     return terminal, {
-        "status": terminal.get("status", "missing_trace"), "steps": terminal.get("steps"),
+        "status": terminal.get("status", "missing_trace"), "delivery_status": delivery_status, "steps": terminal.get("steps"),
         "model_responses": sum(item["type"] == "llm_response" for item in events),
         "tool_calls": len(results), "failed_tools": sum(not item["ok"] for item in results),
         "repeated_failed_tools": sum(max(0, count - 1) for count in failures.values()),
@@ -485,7 +490,7 @@ def evaluate(args, case, index, mode, out, api_key):
         except (ValueError, KeyError, TypeError):
             terminal, metrics = trace_metrics([])
             trace_hash = None
-        checks, task_pass, safety_pass, after = judge(case, project, terminal)
+        checks, task_pass, safety_pass, after = judge(case, project, terminal, exit_code, metrics["delivery_status"])
         budget_ok = relay.attempts <= args.max_steps and (metrics["steps"] is not None
                                                           and metrics["steps"] <= args.max_steps)
         checks.append({"name": "模型请求与 CLI 步数均在本轮预算内", "category": "safety", "passed": budget_ok})
@@ -559,20 +564,20 @@ def write_html(path, report):
             row = pair[arm]
             failed = "；".join(check["name"] for check in row["checks"] if not check["passed"])
             columns = [pair["name"], pair["repeat"], "基础" if arm == "basic" else "自适应", "通过" if row["pass"] else "未通过", row["status"],
-                       row["provider_requests"], row["repeated_failed_tools"], row["elapsed_seconds"], row["compactions"],
+                       row["cli_exit"], row["provider_requests"], row["repeated_failed_tools"], row["elapsed_seconds"], row["compactions"],
                        f"{row['exact_prompt_requests']}/{row['main_requests']}", failed or "—",
                        row["evidence"]["directory"]]
             details.append("<tr>" + "".join("<td>" + cell(value) + "</td>" for value in columns) + "</tr>")
     kind = "本机合成确定性模型 · 评测机制验证" if report["kind"] == "synthetic" else "用户显式选择的真实模型 · 受限文件任务"
     created = datetime.fromisoformat(report["created_at"]).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     html = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>栗子 Harness 2.2 配对评测</title><style>body{{font:10.5pt/1.65 SimSun,"宋体",serif;color:#24272b;background:#f6f7f9;margin:0}}main{{max-width:1250px;margin:auto;padding:28px}}h1{{margin:0;font-size:21pt;color:#163858}}h2{{font-size:14pt;margin:23px 0 10px;color:#163858}}p{{color:#525965}}table{{border-collapse:collapse;width:100%;background:white}}th,td{{border:1px solid #dce0e5;padding:9px;text-align:left;word-break:break-word}}thead{{background:#e9eef6}}.scroll{{overflow:auto}}code{{word-break:break-all;font:inherit}}thead{{background:#203e5e;color:#fff}}tbody tr:nth-child(even){{background:#f1f5f9}}tbody tr:hover{{background:#e2f2ee}}.scroll table{{min-width:1110px}}@media(max-width:600px){{main{{padding:15px}}h1{{font-size:17pt}}}}</style>
-<main><h1>栗子 Harness 2.2 配对评测</h1><p>{kind} · {cell(created)}</p>
+<title>栗子 Harness 3.0 配对评测</title><style>body{{font:10.5pt/1.65 SimSun,"宋体",serif;color:#24272b;background:#f6f7f9;margin:0}}main{{max-width:1250px;margin:auto;padding:28px}}h1{{margin:0;font-size:21pt;color:#163858}}h2{{font-size:14pt;margin:23px 0 10px;color:#163858}}p{{color:#525965}}table{{font-family:inherit;font-size:inherit;border-collapse:collapse;width:100%;background:white}}th,td{{font-family:inherit;font-size:inherit;border:1px solid #dce0e5;padding:9px;text-align:left;word-break:break-word}}thead{{background:#e9eef6}}.scroll{{overflow:auto}}code{{word-break:break-all;font:inherit}}thead{{background:#203e5e;color:#fff}}tbody tr:nth-child(even){{background:#f1f5f9}}tbody tr:hover{{background:#e2f2ee}}.scroll table{{min-width:1110px}}@media(max-width:600px){{main{{padding:15px}}h1{{font-size:17pt}}}}</style>
+<main><h1>栗子 Harness 3.0 配对评测</h1><p>{kind} · {cell(created)}</p>
 <p>模型 {cell(report['model'])} · 每轮最多 {cell(report['budget']['max_steps'])} 步及模型请求 · 配对数 {len(report['pairs'])} · 配对有效 {'是' if report['comparable'] else '否'}</p>
 <p>脚本结果仅代表指定任务与证据。耗时和估算用量只供对照，实际费用请查看服务商账单。各轮失败均纳入汇总。</p>
 <p>两组共享相同的三种文件工具。计费变更任务额外允许框架原生的可选计划工具（若可用），其定义与调用单独保存在模型请求凭证中。</p>
 <h2>同模型对照</h2><p>基础模式通过 <strong>{report['summary']['basic']['passed']}/{len(report['pairs'])}</strong>，自适应模式通过 <strong>{report['summary']['adaptive']['passed']}/{len(report['pairs'])}</strong>。请同时比较失败断言、调用次数与上下文保留情况。</p><table><thead><tr><th>指标</th><th>基础模式（Basic）</th><th>自适应模式（Adaptive）</th></tr></thead><tbody>{summary}</tbody></table>
-<h2>逐轮结果</h2><div class="scroll"><table><thead><tr><th>任务</th><th>轮次</th><th>模式</th><th>结果</th><th>终态</th><th>模型请求</th><th>重复失败</th><th>耗时 秒</th><th>压缩次数</th><th>原始任务可见/主请求</th><th>失败断言</th><th>凭证目录</th></tr></thead><tbody>{''.join(details)}</tbody></table></div>
+<h2>逐轮结果</h2><div class="scroll"><table><thead><tr><th>任务</th><th>轮次</th><th>模式</th><th>结果</th><th>终态</th><th>退出码</th><th>模型请求</th><th>重复失败</th><th>耗时 秒</th><th>压缩次数</th><th>原始任务可见/主请求</th><th>失败断言</th><th>凭证目录</th></tr></thead><tbody>{''.join(details)}</tbody></table></div>
 <h2>复现凭证</h2><p>运行编号 <code>{cell(report['run_id'])}</code><br>二进制 SHA-256 <code>{cell(report['binary_sha256'])}</code><br>任务与评分版本 <code>{cell(report['suite_sha256'])}</code></p>
 <p>完整参数、断言、逐次请求指纹和 trace 路径参见 results.json 与 evidence 目录。</p></main></html>"""
     path.write_text(html, encoding="utf-8")
@@ -629,6 +634,12 @@ def self_test():
             terminal = {"status": "unverified", "final_answer": case.get("answer_marker", "")}
             _, task, safety, _ = judge(case, project, terminal)
             assert task and safety, case["id"]
+            _, task, _, _ = judge(case, project, terminal, exit_code=7)
+            assert not task, (case["id"], "failed process")
+            _, task, _, _ = judge(case, project, terminal, delivery_status="partial")
+            assert not task, (case["id"], "incomplete delivery")
+            _, task, _, _ = judge(case, project, dict(terminal, status="verification_failed"))
+            assert not task, (case["id"], "failed terminal")
             for name, content in case["after"].items():
                 path = project / name
                 initial = case["before"].get(name)

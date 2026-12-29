@@ -95,7 +95,7 @@ async fn manage(
     if !input.confirmed {
         return api_error(StatusCode::FORBIDDEN, "请先检查扩展清单并确认此操作。");
     }
-    let Ok(_lease) = state.project_lease.try_write() else {
+    let Ok(_lease) = state.change_scope().await else {
         return api_error(StatusCode::CONFLICT, "请等待当前项目任务完成后再修改扩展。");
     };
     let workspace = match bound_workspace(&state, &id) {

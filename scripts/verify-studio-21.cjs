@@ -30,7 +30,7 @@ async function persist(fn) {
   const res=await response;
   assert(res.ok(),await res.text());
   await res.finished();
-  await page.waitForFunction(()=>!document.querySelector('#replyLanguage:disabled,#startupPage:disabled,#popMethod[inert],#btnSaveConfig:disabled,#saveModelSettings:disabled,#savePolicy:disabled'));
+  await page.waitForFunction(()=>!document.querySelector('#replyLanguage:disabled,#startupPage:disabled,#easyMode:disabled,#popMethod[inert],#btnSaveConfig:disabled,#saveModelSettings:disabled,#savePolicy:disabled'));
 }
 async function chat(text,expectedEffort,expectedModel='everyday') {
   const n=calls.length;
@@ -84,7 +84,7 @@ async function run() {
     }catch{}
     await delay(100);
   }
-  assert.equal((await(await fetch(url+'/api/health')).json()).version,'2.3.0');
+  assert.equal((await(await fetch(url+'/api/health')).json()).version,'3.0.0');
   browser=await chromium.launch({headless:true,executablePath:process.env.LIZI_TEST_BROWSER||undefined});
   page=await browser.newPage({viewport:{width:1280,height:825}});
   page.setDefaultTimeout(12000);
@@ -125,10 +125,25 @@ async function run() {
   assert(!saved().manual_autonomy);
   assert.equal(saved().autonomy.max_parallel_workers,2);
   await tab('security');
-  page.once('dialog',d=>d.dismiss());
   await loc('#easyMode').selectOption('auto');
+  await loc('.confirm-dialog').getByRole('heading',{name:'开启自动执行'}).waitFor();
+  assert.equal(saved().execution_mode,'ask');
+  await click('.confirm-dialog [data-confirm="cancel"]');
+  await loc('.confirm-dialog').waitFor({state:'hidden'});
+  await page.waitForFunction(()=>document.getElementById('easyMode').value==='ask');
   assert.equal(await loc('#easyMode').inputValue(),'ask');
   assert.equal(saved().execution_mode,'ask');
+  await loc('#easyMode').selectOption('auto');
+  await loc('.confirm-dialog').getByRole('heading',{name:'开启自动执行'}).waitFor();
+  assert.equal(saved().execution_mode,'ask');
+  await persist(()=>click('.confirm-dialog [data-confirm="ok"]'));
+  assert.equal(saved().execution_mode,'auto');
+  assert.equal(await loc('#easyMode').inputValue(),'auto');
+  await persist(()=>loc('#easyMode').selectOption('ask'));
+  assert.equal(saved().execution_mode,'ask');
+  assert.equal(await loc('#easyMode').inputValue(),'ask');
+  assert.equal(calls.length,0);
+  console.log('PASS automatic execution requires explicit confirmation, cancellation preserves Ask, and confirmed choices persist');
   await tab('general');
   await persist(()=>loc('#replyLanguage').selectOption('english'));
   await persist(()=>loc('#startupPage').selectOption('recent'));

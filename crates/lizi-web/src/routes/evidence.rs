@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use lizi_protocol::{new_id, EventKind, SessionKind, SessionMeta, TraceEvent};
+use lizi_protocol::{new_id, EventKind, SessionMeta, TraceEvent};
 use lizi_sandbox::SandboxPolicy;
 use lizi_store::EventStore;
 use lizi_tools::browser::{self, BrowserAction, BrowserRequest};
@@ -94,15 +94,15 @@ async fn manual(state: &AppState, req: ManualCheck) -> Result<Value> {
     browser::validate_request(&req.request)?;
     let policy = SandboxPolicy::default_for_workspace(&root)?;
     let (sid, parent) = if let Some(id) = req.session_id.filter(|s| !s.is_empty()) {
+        state
+            .authorize_session(&store, Some(&root), &id)
+            .map_err(|(_, message)| anyhow!(message))?;
         let events = store.load_events(&id)?;
-        if store
-            .load_meta(&id)
-            .is_none_or(|m| m.kind != SessionKind::Chat)
-            || state
-                .active_runs
-                .lock()
-                .map_err(|_| anyhow!("会话忙"))?
-                .contains_key(&id)
+        if state
+            .active_runs
+            .lock()
+            .map_err(|_| anyhow!("会话忙"))?
+            .contains_key(&id)
         {
             bail!("请选择已停止的项目会话。")
         }

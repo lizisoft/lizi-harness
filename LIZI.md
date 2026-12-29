@@ -23,20 +23,27 @@
 - apply_patch 每一处都须唯一匹配。先校验整批修改和文件版本，再保存快照并原子写入。保留 UTF-8 BOM 和换行符，写入和恢复均不得覆盖未经确认的手动修改。
 - 不向工具、日志或测试暴露真实模型密钥。运行测试使用临时工作区、合成凭据和本机模拟服务。不得把个人数据目录和构建产物提交到源码库。
 
-## 2.3 强模型直驱与实战评测
+## 3.0 自主验收、交付与接续
 
-- 新增 `AutonomyMode::Direct`（`--autonomy direct` / `DIRECT_SYSTEM_PROMPT`）：减少冗余提示和分窗微干预，将规划与重试策略还给强模型，仅保留硬预算、审批、命令隔离、自动检查、防死循环与精简事实回执。
+- 以原始工具回执、最新文件版本和验收结果为准。相同命令复测通过才可清除相应失败，后续写入需复核。已记录的交付项不能因计划被改写就直接消失。普通问答保持简洁。
+- 项目修改的 `DeliveryReport` 在 `TurnCompleted` 前保存。只收录有依据的文件、检查和待办，超限或无法回读必须显示范围。恢复界面重新检查当前版本。
+- 页面重连只核对会话。只有满足[安全接续条件](docs/autonomy.md)的原项目只读回合才允许一次自动模型请求接续。保留已有设置入口，不增加用户配置步骤。重启、审批中断和跨项目测试必须用临时项目与合成凭据。
+- 回归脚本 `verify-acceptance.py`、`verify-delivery.py`、`verify-resume.py`、`verify-restart.py` 均可带 `--bin dist/lizi.exe`。另用 Playwright 执行 `node scripts/verify-delivery-ui.cjs dist/lizi.exe <截图目录>` 和 `node scripts/verify-reconnect.cjs dist/lizi.exe <截图目录>`，覆盖重载、断网、重复操作和迟到的回执。
+
+## 强模型直驱与实战评测
+
+- 沿用 `AutonomyMode::Direct`（`--autonomy direct` / `DIRECT_SYSTEM_PROMPT`）：减少冗余提示和分窗微干预，将规划与重试策略还给强模型，仅保留硬预算、审批、命令隔离、自动检查、防死循环与精简事实回执。
 - `TurnReview` 跟踪写入后的失败 `exec_cmd`，若尚未复测通过则触发一次复核提醒；`automatic_check.rs` 新增冲突标记、空白交付文件、CSV 列数一致性与 HTML `<script>`/`<style>` 闭合检查。
 - 新增 `evals/practical.py`（10 个带可执行断言的真实复杂任务）：
-  - 离线校验：`python -I -B -X utf8 evals/practical.py --bin dist/lizi.exe --self-test --out outputs/eval-practical-23`
-  - 真模型横评：`python -I -B -X utf8 evals/practical.py --bin dist/lizi.exe --live --use-local-config --arms adaptive,direct --out outputs/eval-practical-live`
+  - 离线校验：`python -I -B -X utf8 evals/practical.py --bin dist/lizi.exe --self-test --out outputs/eval-practical-30`
+  - 真实模型会产生费用且评分器会执行生成代码。仅在明确授权的隔离环境中使用 `python -I -B -X utf8 evals/practical.py --bin dist/lizi.exe --live --allow-model-execution --use-local-config --arms adaptive,direct --out outputs/eval-practical-live`
 
-## 2.2 模型适配与验收
+## 模型适配与验收
 
 - 新模型优先使用服务商元数据和用户显式配置。保留未声明能力的未知状态。服务地址改变时清除原绑定路由，不将同一份对话或密钥自动转交其他服务商。
 - 将计划作为可选工具。模型自主选择直接处理或并行委派，运行时记录实际进展和验收证据。用户的授权、项目边界、写入确认、硬预算和取消信号优先。
 - 使用 `--autonomy basic` 和 `--autonomy adaptive` 对照相同任务，保持模型、工具、预算、初始文件一致。合成模型只比较可复现的运行行为。对照条件和脚本见 [配对评测](docs/evals.md)。
-- 在完成全工作区检查后，除旧版脚本外对 2.2 运行 `verify-choices.py`、`verify-sensible-checks.py`、`verify-autonomy.py`、`verify-models-v2.py`、`verify-engineering.py`、`verify-extensions.py`、`verify-library.py`、`verify-office.py`、`verify-remote.py`。使用同一参数 `--bin dist/lizi.exe`。Office 回读测试需要 python-docx、openpyxl 和 python-pptx。
+- 在完成全工作区检查后，除上述脚本外还要运行 `verify-choices.py`、`verify-sensible-checks.py`、`verify-autonomy.py`、`verify-models-v2.py`、`verify-engineering.py`、`verify-extensions.py`、`verify-library.py`、`verify-office.py`、`verify-remote.py`。使用同一参数 `--bin dist/lizi.exe`。Office 回读测试需要 python-docx、openpyxl 和 python-pptx。
 - 2.2 新增回归使用相同的 `--bin dist/lizi.exe` 运行 `verify-completion.py`、`verify-continuity.py`、`verify-repair-strategy.py` 和 `verify-adaptive-effort.py`。界面验收使用 `node scripts/verify-review-ui.cjs dist/lizi.exe <截图目录>`。Windows 可在有 WebView2 和 Python websockets 的环境运行 `python -I -B -X utf8 scripts/verify-desktop-window.py --bin dist/lizi-studio.exe`。
 - 首先测试配置迁移、模型与账号绑定、手动覆盖和费用限制。自动检查只核验记录到的文件，不冒充功能验收。使用隔离测试目录运行 `node scripts/verify-studio-21.cjs dist/lizi.exe <截图目录>`，同参数可运行 `verify-drop.cjs`、`verify-office-easy.cjs`、`verify-library-quick.cjs` 和 `verify-project-easy.cjs`。
 - 浏览器验收运行 `node scripts/verify-v2-ui.cjs dist/lizi.exe <截图目录> <评测目录>/results.json`，同时检查 `verify-first-use.cjs` 的六个一级入口、八个二级页面和五个工作区页面在两种主题、两种窗口宽度下的排版。扩展独立验收方法见 [工程分析](docs/engineering.md)。
@@ -54,13 +61,14 @@
 在根目录依次运行以下命令，确保无警告、无失败。发布后核对产物哈希，并用临时工作区验证首次连接、审批、回滚和重复启动。
 
 ```powershell
-cargo check --workspace --all-targets
-cargo test --workspace
-node --test crates/lizi-web/tests/usage-history.test.cjs
+cargo check --workspace --all-targets --locked
+cargo test --workspace --locked --no-fail-fast
+node --test crates/lizi-web/tests/usage-history.test.cjs scripts/verify-engineering.cjs
+$env:LIZI_BUILD_SOURCE_SHA256 = python -I -B -X utf8 scripts/verify-distribution.py fingerprint
 cargo build --release -p lizi-cli --bins --locked
 ```
 
-双平台打包与自动发布：
+正式包使用 Python 3.11 或更高版本。平台脚本会自行设置源码指纹、检查启动器和 CLI 的版本，并校验压缩包及摘要清单。主分支 CI 保留已验证的临时附件，正式 Release 另需版本标签或手动触发。
 
 - Windows：`scripts/build-release.ps1`、`scripts/package-windows.ps1`（安装版使用 `packaging/windows-installer.iss`）
 - macOS：`scripts/package-macos.sh [--universal]`（生成 `Lizi Studio.app` 与 `.dmg`）

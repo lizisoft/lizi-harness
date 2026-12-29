@@ -1,0 +1,26 @@
+.reconnect-state {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin: 10px 0 2px;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-soft);
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.reconnect-state::before {
+  content: '';
+  flex: 0 0 7px;
+  height: 7px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--blue);
+}
+.reconnect-state[data-state=offline]::before,
+.reconnect-state[data-state=error]::before { background: #b47b23; }
+.reconnect-state button { margin-inline-start: auto; flex: 0 0 auto; }
+.queue-ops button:disabled { cursor: not-allowed; opacity: .5; }

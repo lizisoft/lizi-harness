@@ -7,12 +7,8 @@ SKIP_TESTS=0
 
 for arg in "$@"; do
   case "$arg" in
-    --universal)
-      UNIVERSAL=1
-      ;;
-    --skip-tests)
-      SKIP_TESTS=1
-      ;;
+    --universal) UNIVERSAL=1 ;;
+    --skip-tests) SKIP_TESTS=1 ;;
     *)
       echo "Unknown option: $arg" >&2
       echo "Usage: $0 [--universal] [--skip-tests]" >&2
@@ -24,19 +20,12 @@ done
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT"
+VERIFY="$SCRIPT_DIR/verify-distribution.py"
 
-VERSION="$(awk '
-  /^\[workspace\.package\]/ { in_section = 1; next }
-  /^\[/ { in_section = 0 }
-  in_section && /^version[[:space:]]*=/ {
-    split($0, fields, "\"")
-    print fields[2]
-    exit
-  }
-' "$ROOT/Cargo.toml")"
-
-if [[ -z "$VERSION" ]]; then
-  echo "Failed to determine workspace version from Cargo.toml" >&2
+VERSION="$(python3 -I -B -X utf8 "$VERIFY" version)"
+export LIZI_BUILD_SOURCE_SHA256="$(python3 -I -B -X utf8 "$VERIFY" fingerprint)"
+if [[ ! "$LIZI_BUILD_SOURCE_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+  echo "Failed to fingerprint current build inputs" >&2
   exit 1
 fi
 
@@ -48,58 +37,88 @@ if [[ "$SKIP_TESTS" -eq 0 ]]; then
   cargo test --workspace --locked
 
   echo "[3/4] Testing browser modules..."
-  node --test crates/lizi-web/tests/usage-history.test.cjs
+  node --test crates/lizi-web/tests/usage-history.test.cjs scripts/verify-engineering.cjs
 else
   echo "[1-3/4] Skipping checks and tests (--skip-tests)."
 fi
 
-TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+TARGET_DIR="$(cargo metadata --format-version 1 --no-deps --locked | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
 DIST_DIR="$ROOT/dist"
 RELEASE_DIR="$DIST_DIR/release"
 APP_DIR="$DIST_DIR/Lizi Studio.app"
-mkdir -p "$RELEASE_DIR"
+mkdir -p "$DIST_DIR"
+STAGE_ROOT="$(mktemp -d "$DIST_DIR/.stage-macos-XXXXXXXX")"
+STAGED_APP="$STAGE_ROOT/Lizi Studio.app"
+DMG_STAGE="$STAGE_ROOT/dmg"
+ASSETS_DIR="$STAGE_ROOT/assets"
+ICONSET_DIR="$STAGE_ROOT/AppIcon.iconset"
+MOUNT_DIR="$STAGE_ROOT/mount"
+APP_BACKUP="$STAGE_ROOT/previous.app"
+APP_BACKED_UP=0
+APP_INSTALLED=0
+PUBLISH_COMPLETE=0
+MOUNTED=0
+
+cleanup() {
+  if [[ "$MOUNTED" -eq 1 ]]; then
+    hdiutil detach "$MOUNT_DIR" || hdiutil detach -force "$MOUNT_DIR" || {
+      echo "Mounted staging directory retained: $STAGE_ROOT" >&2
+      return
+    }
+  fi
+  if [[ "$PUBLISH_COMPLETE" -eq 0 ]]; then
+    if [[ "$APP_INSTALLED" -eq 1 ]]; then
+      mv "$APP_DIR" "$STAGE_ROOT/failed.app" || {
+        echo "Could not roll back app; stage retained: $STAGE_ROOT" >&2
+        return
+      }
+    fi
+    if [[ "$APP_BACKED_UP" -eq 1 ]]; then
+      mv "$APP_BACKUP" "$APP_DIR" || {
+        echo "Could not restore previous app; backup retained: $APP_BACKUP" >&2
+        return
+      }
+    fi
+  fi
+  rm -rf "$STAGE_ROOT"
+}
+trap cleanup EXIT
 
 echo "[4/4] Building macOS binaries and DMG..."
+mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources" \
+  "$DMG_STAGE" "$ASSETS_DIR" "$ICONSET_DIR" "$MOUNT_DIR"
 if [[ "$UNIVERSAL" -eq 1 ]]; then
   cargo build --release -p lizi-cli --bins --locked --target aarch64-apple-darwin
   cargo build --release -p lizi-cli --bins --locked --target x86_64-apple-darwin
   ARCH_LABEL="universal"
+  for bin in lizi lizi-studio; do
+    arm="$TARGET_DIR/aarch64-apple-darwin/release/$bin"
+    intel="$TARGET_DIR/x86_64-apple-darwin/release/$bin"
+    grep -aFq "$LIZI_BUILD_SOURCE_SHA256" "$arm"
+    grep -aFq "$LIZI_BUILD_SOURCE_SHA256" "$intel"
+    lipo -create "$arm" "$intel" -output "$STAGED_APP/Contents/MacOS/$bin"
+    lipo -verify_arch arm64 x86_64 "$STAGED_APP/Contents/MacOS/$bin"
+  done
 else
-  cargo build --release -p lizi-cli --bins --locked
-  HOST_ARCH="$(uname -m)"
-  if [[ "$HOST_ARCH" == "arm64" ]]; then
-    ARCH_LABEL="arm64"
-  else
-    ARCH_LABEL="x64"
-  fi
+  case "$(uname -m)" in
+    arm64)
+      TARGET="aarch64-apple-darwin"
+      ARCH_LABEL="arm64"
+      ;;
+    x86_64)
+      TARGET="x86_64-apple-darwin"
+      ARCH_LABEL="x64"
+      ;;
+    *) echo "Unsupported macOS architecture" >&2; exit 1 ;;
+  esac
+  cargo build --release -p lizi-cli --bins --locked --target "$TARGET"
+  for bin in lizi lizi-studio; do
+    cp "$TARGET_DIR/$TARGET/release/$bin" "$STAGED_APP/Contents/MacOS/$bin"
+  done
 fi
+chmod +x "$STAGED_APP/Contents/MacOS/lizi-studio" "$STAGED_APP/Contents/MacOS/lizi"
 
-rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-
-if [[ "$UNIVERSAL" -eq 1 ]]; then
-  lipo -create \
-    "$TARGET_DIR/aarch64-apple-darwin/release/lizi-studio" \
-    "$TARGET_DIR/x86_64-apple-darwin/release/lizi-studio" \
-    -output "$APP_DIR/Contents/MacOS/lizi-studio"
-  lipo -create \
-    "$TARGET_DIR/aarch64-apple-darwin/release/lizi" \
-    "$TARGET_DIR/x86_64-apple-darwin/release/lizi" \
-    -output "$APP_DIR/Contents/MacOS/lizi"
-else
-  cp "$TARGET_DIR/release/lizi-studio" "$APP_DIR/Contents/MacOS/lizi-studio"
-  cp "$TARGET_DIR/release/lizi" "$APP_DIR/Contents/MacOS/lizi"
-fi
-chmod +x "$APP_DIR/Contents/MacOS/lizi-studio" "$APP_DIR/Contents/MacOS/lizi"
-
-sed "s/__VERSION__/$VERSION/g" "$ROOT/packaging/macos/Info.plist.template" > "$APP_DIR/Contents/Info.plist"
-
-TMP_ICONSET="$(mktemp -d)"
-TMP_DMG_STAGE="$(mktemp -d)"
-trap 'rm -rf "$TMP_ICONSET" "$TMP_DMG_STAGE"' EXIT
-
-ICONSET_DIR="$TMP_ICONSET/AppIcon.iconset"
-mkdir -p "$ICONSET_DIR"
+sed "s/__VERSION__/$VERSION/g" "$ROOT/packaging/macos/Info.plist.template" > "$STAGED_APP/Contents/Info.plist"
 SRC_ICON="$ROOT/packaging/icon.png"
 
 sips -z 16 16     "$SRC_ICON" --out "$ICONSET_DIR/icon_16x16.png" >/dev/null
@@ -113,33 +132,45 @@ sips -z 512 512   "$SRC_ICON" --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/nul
 sips -z 512 512   "$SRC_ICON" --out "$ICONSET_DIR/icon_512x512.png" >/dev/null
 sips -z 1024 1024 "$SRC_ICON" --out "$ICONSET_DIR/icon_512x512@2x.png" >/dev/null
 
-iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+iconutil -c icns "$ICONSET_DIR" -o "$STAGED_APP/Contents/Resources/AppIcon.icns"
+codesign --force --deep --sign - "$STAGED_APP"
+codesign --verify --deep --strict "$STAGED_APP"
+python3 -I -B -X utf8 "$VERIFY" macos-app --path "$STAGED_APP"
 
-codesign --force --deep --sign - "$APP_DIR"
+cp -R "$STAGED_APP" "$DMG_STAGE/Lizi Studio.app"
+ln -s /Applications "$DMG_STAGE/Applications"
+python3 -I -B -X utf8 "$VERIFY" stage-common --stage "$DMG_STAGE"
+cp "$ROOT/packaging/macos/首次打开说明.txt" "$DMG_STAGE/首次打开说明.txt"
+cp "$ROOT/packaging/macos/首次打开-允许运行.command" "$DMG_STAGE/首次打开-允许运行.command"
+chmod +x "$DMG_STAGE/首次打开-允许运行.command"
 
-cp -R "$APP_DIR" "$TMP_DMG_STAGE/Lizi Studio.app"
-ln -s /Applications "$TMP_DMG_STAGE/Applications"
-cp "$ROOT/README.md" "$ROOT/README.en.md" "$ROOT/LICENSE" "$ROOT/LIZI.md" "$TMP_DMG_STAGE/"
-cp -R "$ROOT/docs" "$TMP_DMG_STAGE/docs"
-mkdir -p "$TMP_DMG_STAGE/clients/remote"
-cp "$ROOT/clients/remote/relay.py" "$TMP_DMG_STAGE/clients/remote/"
-mkdir -p "$TMP_DMG_STAGE/scripts" "$TMP_DMG_STAGE/evals" "$TMP_DMG_STAGE/sdk" "$TMP_DMG_STAGE/extensions/examples/review-workflow" "$TMP_DMG_STAGE/editors/vscode"
-cp "$ROOT/scripts/verify-evals.py" "$TMP_DMG_STAGE/scripts/"
-cp "$ROOT/evals/run.py" "$ROOT/evals/cases.py" "$TMP_DMG_STAGE/evals/"
-cp "$ROOT/sdk/lizi-extension.schema.json" "$TMP_DMG_STAGE/sdk/"
-cp "$ROOT/extensions/examples/review-workflow/lizi-extension.json" "$TMP_DMG_STAGE/extensions/examples/review-workflow/"
-cp "$ROOT/editors/vscode/README.md" "$TMP_DMG_STAGE/editors/vscode/"
-cp "$ROOT/packaging/macos/首次打开说明.txt" "$TMP_DMG_STAGE/首次打开说明.txt"
-cp "$ROOT/packaging/macos/首次打开-允许运行.command" "$TMP_DMG_STAGE/首次打开-允许运行.command"
-chmod +x "$TMP_DMG_STAGE/首次打开-允许运行.command"
-
-DMG_PATH="$RELEASE_DIR/Lizi-Studio-v${VERSION}-macos-${ARCH_LABEL}.dmg"
-rm -f "$DMG_PATH"
+DMG_NAME="Lizi-Studio-v${VERSION}-macos-${ARCH_LABEL}.dmg"
+DMG_PATH="$ASSETS_DIR/$DMG_NAME"
 hdiutil create \
-  -volname "Lizi Studio v${VERSION}" \
-  -srcfolder "$TMP_DMG_STAGE" \
-  -ov \
+  -volname "Lizi Studio v$VERSION" \
+  -srcfolder "$DMG_STAGE" \
   -format UDZO \
   "$DMG_PATH"
+hdiutil verify "$DMG_PATH"
+hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT_DIR" "$DMG_PATH"
+MOUNTED=1
+python3 -I -B -X utf8 "$VERIFY" tree --source "$DMG_STAGE" --destination "$MOUNT_DIR"
+python3 -I -B -X utf8 "$VERIFY" macos-app --path "$MOUNT_DIR/Lizi Studio.app"
+codesign --verify --deep --strict "$MOUNT_DIR/Lizi Studio.app"
+hdiutil detach "$MOUNT_DIR"
+MOUNTED=0
 
-echo "[macOS Package] Created DMG: $DMG_PATH"
+MANIFEST="SHA256SUMS-macos-${ARCH_LABEL}.txt"
+python3 -I -B -X utf8 "$VERIFY" manifest --directory "$ASSETS_DIR" --name "$MANIFEST" "$DMG_NAME"
+
+# The old app and release assets remain available until verification succeeds.
+if [[ -e "$APP_DIR" ]]; then
+  mv "$APP_DIR" "$APP_BACKUP"
+  APP_BACKED_UP=1
+fi
+mv "$STAGED_APP" "$APP_DIR"
+APP_INSTALLED=1
+python3 -I -B -X utf8 "$VERIFY" publish --stage "$ASSETS_DIR" --destination "$RELEASE_DIR" --manifest "$MANIFEST"
+PUBLISH_COMPLETE=1
+echo "[macOS Package] Verified DMG: $RELEASE_DIR/$DMG_NAME"
+echo "[macOS Package] Verified checksums: $RELEASE_DIR/$MANIFEST"

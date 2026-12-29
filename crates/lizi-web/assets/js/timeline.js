@@ -72,7 +72,7 @@ function createTimeline({
     budget_exhausted: { label: '运行预算已用完', style: 'error' },
     aborted: { label: '任务已中断', style: 'neutral' },
     error: { label: '运行出错', style: 'error' },
-    disconnected: { label: '未收到任务终态', style: 'error' },
+    disconnected: { label: '暂时无法确认任务结果', style: 'error' },
   };
 
   // ==================== TIMELINE CARDS (Tools, Approvals, Subagents, Stats) ====================
@@ -477,10 +477,33 @@ function createTimeline({
     }
   }
 
-  function createApprovalCard(requestId, call, interactive = true, preview = null) {
+  const approvalSubmissions = new Map();
+
+  function lockApprovalCard(card, phase) {
+    if (card.dataset.approvalState === 'terminal') return;
+    card.dataset.approvalState = phase;
+    card.querySelector('.approval-status').textContent = phase === 'submitting' ? '正在提交审批' : '正在核对审批状态';
+    card.querySelectorAll('[data-decision]').forEach(button => { button.disabled = true; });
+    const retry = card.querySelector('[data-approval-reconcile]');
+    if (retry) retry.disabled = true;
+  }
+
+  function restorePendingApproval(card) {
+    if (card.dataset.approvalState === 'terminal') return;
+    card.dataset.approvalState = 'pending';
+    const status = card.querySelector('.approval-status');
+    status.className = 'approval-status';
+    status.textContent = '等待确认';
+    card.querySelector('.approval-reconcile')?.remove();
+    card.querySelectorAll('[data-decision]').forEach(button => { button.disabled = false; });
+  }
+
+  function createApprovalCard(requestId, call, interactive = true, preview = null, sid = session.id, projectId = getActiveProject?.()?.id || '') {
     const card = document.createElement('div');
     card.className = 'approval-card';
     card.dataset.requestId = requestId;
+    card.dataset.approvalState = interactive ? 'pending' : 'terminal';
+    const submissionKey = JSON.stringify([sid, projectId, requestId]);
     const officeReview = ['office_create','office_edit','office_compose'].includes(call?.name);
     const patchPreview = (officeReview || call?.name === 'apply_patch') && preview && typeof preview === 'object';
     const validPatchPreview = patchPreview && !preview.error && typeof preview.after === 'string' && (preview.before === null || typeof preview.before === 'string');
@@ -493,7 +516,7 @@ function createTimeline({
           <span class="approval-label">需要执行审批</span>
           <span class="approval-tool-pill" title="${escapeHtml(call?.name || '')}">${escapeHtml(outputDetail() === 'detailed' ? call?.name || '工具' : friendlyToolLabel(call?.name || '工具'))}</span>
         </div>
-        <span class="approval-status">${interactive ? '等待确认' : '已结束'}</span>
+        <span class="approval-status" role="status">${interactive ? '等待确认' : '审批已结束或失效'}</span>
       </div>
       ${patchPreview ? renderApprovalPatch(preview, call) : `<div class="approval-preview">${escapeHtml(formatApprovalPreview(call))}</div>`}
       ${commandReview ? '<div class="approval-patch approval-command-changes"></div>' : ''}
@@ -531,6 +554,89 @@ function createTimeline({
     }
 
     if (interactive) {
+      const pending = approvalSubmissions.get(submissionKey);
+      if (pending) {
+        pending.cards.add(card);
+        lockApprovalCard(card, pending.phase);
+      }
+      const scope = `/api/sessions/${encodeURIComponent(sid)}`;
+      const sameProject = () => (getActiveProject?.()?.id || '') === projectId;
+      const mounted = target => !!sid && session.id === sid && sameProject() && $('timeline')?.contains(target);
+      const notify = (operation, message, state) => {
+        if ([...operation.cards].some(target => mounted(target) && (!state || target.dataset.approvalState === state))) showToast(message);
+      };
+      function beginOperation(source, phase) {
+        if (!mounted(source)) {
+          showToast('对话或项目已切换，请在对应对话中核对审批。');
+          return null;
+        }
+        if (approvalSubmissions.has(submissionKey)) return null;
+        const operation = {cards: new Set([source]), phase};
+        approvalSubmissions.set(submissionKey, operation);
+        lockApprovalCard(source, phase);
+        return operation;
+      }
+      function endOperation(operation) {
+        if (approvalSubmissions.get(submissionKey) === operation) approvalSubmissions.delete(submissionKey);
+      }
+      function markUncertain(target) {
+        if (target.dataset.approvalState === 'terminal') return;
+        target.dataset.approvalState = 'unknown';
+        target.querySelector('.approval-status').textContent = '等待核对审批状态';
+        target.querySelectorAll('[data-decision]').forEach(button => { button.disabled = true; });
+        let retry = target.querySelector('[data-approval-reconcile]');
+        if (!retry) {
+          const row = document.createElement('div');
+          row.className = 'approval-reconcile';
+          retry = document.createElement('button');
+          retry.type = 'button';
+          retry.className = 'btn-outline';
+          retry.dataset.approvalReconcile = '';
+          retry.textContent = '核对审批状态';
+          retry.addEventListener('click', async () => {
+            if (target.dataset.approvalState !== 'unknown' || retry.disabled) return;
+            const operation = beginOperation(target, 'checking');
+            if (!operation) return;
+            try { await reconcileApproval(operation); }
+            finally { endOperation(operation); }
+          });
+          row.appendChild(retry);
+          target.appendChild(row);
+        }
+        retry.disabled = false;
+      }
+      async function reconcileApproval(operation) {
+        operation.phase = 'checking';
+        for (const target of operation.cards) lockApprovalCard(target, 'checking');
+        if ([...operation.cards].every(target => target.dataset.approvalState === 'terminal')) return;
+        try {
+          if (!sameProject()) throw new Error('项目已切换');
+          const res = await fetch(`${scope}/events?project_id=${encodeURIComponent(projectId)}`, {
+            cache:'no-store', signal:AbortSignal.timeout(10000),
+          });
+          if (!res.ok) throw new Error('无法核对审批状态');
+          const snapshot = await res.json();
+          if (snapshot.session_id !== sid || !Array.isArray(snapshot.events) || typeof snapshot.running !== 'boolean' || !Array.isArray(snapshot.pending_approval_ids)) {
+            throw new Error('审批快照不完整');
+          }
+          const resolution = snapshot.events.findLast(event => event.kind?.type === 'tool_approval_resolved' && event.kind.request_id === requestId)?.kind;
+          if (resolution) {
+            if (!['allow_once','allow_session','deny'].includes(resolution.decision)) throw new Error('审批回执无效');
+            for (const target of operation.cards) updateApprovalCard(target, resolution.decision);
+          } else if (snapshot.running && snapshot.pending_approval_ids.includes(requestId)) {
+            for (const target of operation.cards) restorePendingApproval(target);
+            notify(operation, '审批仍在等待确认，请重新选择。', 'pending');
+          } else {
+            for (const target of operation.cards) {
+              if (target.dataset.approvalState !== 'terminal') expireApprovalCard(target);
+            }
+            notify(operation, '这项审批已不在等待列表中。');
+          }
+        } catch {
+          for (const target of operation.cards) markUncertain(target);
+          notify(operation, '暂无法确认审批结果，连接恢复后可点击核对审批状态。', 'unknown');
+        }
+      }
       if (patchPreview || commandReview) {
         card.querySelectorAll('details').forEach(details=>details.addEventListener('toggle',()=>{
           if(!details.open || !card.isConnected) return;
@@ -542,21 +648,25 @@ function createTimeline({
       card.querySelectorAll('[data-decision]').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const decision = btn.dataset.decision;
-          const btns = card.querySelectorAll('[data-decision]');
-          btns.forEach((b) => (b.disabled = true));
+          if (card.dataset.approvalState !== 'pending' || btn.disabled) return;
+          const operation = beginOperation(card, 'submitting');
+          if (!operation) return;
           try {
-            if (!session.id) throw new Error('会话尚未初始化');
-            const res = await fetch(`/api/sessions/${encodeURIComponent(session.id)}/approve`, {
+            const res = await fetch(`${scope}/approve`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ request_id: requestId, decision }),
+              body: JSON.stringify({ request_id: requestId, decision, project_id: projectId }),
+              signal: AbortSignal.timeout(15000),
             });
             const data = await res.json();
-            if (!res.ok) throw new Error(data.error || '提交审批失败');
-            updateApprovalCard(card, decision);
-          } catch (e) {
-            btns.forEach((b) => (b.disabled = false));
-            showToast(e.message);
+            if (!res.ok || data?.resolved !== true) throw new Error(data?.error || '未收到可确认的审批回执');
+            for (const target of operation.cards) updateApprovalCard(target, decision);
+          } catch {
+            // A dropped POST response is not proof that approval failed. Reconcile
+            // with the server before enabling another submission.
+            await reconcileApproval(operation);
+          } finally {
+            endOperation(operation);
           }
         });
       });
@@ -567,10 +677,21 @@ function createTimeline({
     return card;
   }
 
+  function expireApprovalCard(card) {
+    card.dataset.approvalState = 'terminal';
+    card.querySelector('.approval-actions')?.remove();
+    card.querySelector('.approval-reconcile')?.remove();
+    const status = card.querySelector('.approval-status');
+    status.className = 'approval-status muted';
+    status.textContent = '审批已结束或失效';
+  }
+
   function updateApprovalCard(card, decision) {
+    card.dataset.approvalState = 'terminal';
     const statusEl = card.querySelector('.approval-status');
     const actionsEl = card.querySelector('.approval-actions');
     if (actionsEl) actionsEl.remove();
+    card.querySelector('.approval-reconcile')?.remove();
 
     if (decision === 'allow_once') {
       card.classList.add('resolved');
@@ -798,7 +919,7 @@ function createTimeline({
     return bubble;
   }
 
-  function renderTimeline(running = false) {
+  function renderTimeline(running = false, pendingApprovalIds = []) {
     if (session.events.length === 0) {
       renderWelcome();
       return;
@@ -809,6 +930,7 @@ function createTimeline({
     const inner = tl.querySelector('.timeline-inner');
     const toolMap = new Map();
     const approvalMap = new Map();
+    const pendingApprovals = new Set(Array.isArray(pendingApprovalIds) ? pendingApprovalIds : []);
     const subagentMap = new Map();
     const verifierMap = new Map();
     let turnPending = false;
@@ -904,7 +1026,7 @@ function createTimeline({
           reviewCard = null;
         }
       } else if (k.type === 'tool_approval_requested') {
-        const c = createApprovalCard(k.request_id, k.call, false, k.preview);
+        const c = createApprovalCard(k.request_id, k.call, running && pendingApprovals.has(k.request_id), k.preview);
         approvalMap.set(k.request_id, c);
         inner.appendChild(c);
       } else if (k.type === 'tool_approval_resolved') {
@@ -997,7 +1119,7 @@ function createTimeline({
     if (terminalSignal) {
       renderTurnStatus(inner, null, terminalSignal, terminalSignal.reason);
     } else if (turnPending && !running) {
-      renderTurnStatus(inner, null, { status: 'disconnected' }, '会话记录中没有本轮的结束结果。');
+      renderTurnStatus(inner, null, { status: 'disconnected' }, '这轮任务没有保存完成记录。请先核对已有操作，再决定是否继续。');
     }
     tl.scrollTop = tl.scrollHeight;
   }

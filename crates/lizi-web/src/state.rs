@@ -50,7 +50,9 @@ impl McpPool {
             if let Some((_, tools)) = self.servers.get(&index) {
                 self.cached_tools.extend(tools.iter().cloned());
                 self.status_notes.push(format!(
-                    "MCP '{}': connected ({} tools)", cfg.name, tools.len()
+                    "MCP '{}': connected ({} tools)",
+                    cfg.name,
+                    tools.len()
                 ));
                 continue;
             }
@@ -145,7 +147,11 @@ mod mcp_pool_tests {
         assert_eq!(first.len(), 2);
         let warm = pool.resolve_tools(&configs, &root, mode).await;
         assert!(Arc::ptr_eq(&first[0], &warm[0]));
-        assert!(pool.servers[&0].0.call_tool("disconnect", json!({})).await.is_err());
+        assert!(pool.servers[&0]
+            .0
+            .call_tool("disconnect", json!({}))
+            .await
+            .is_err());
         let next = pool.resolve_tools(&configs, &root, mode).await;
         assert!(!Arc::ptr_eq(&first[0], &next[0]));
         assert!(Arc::ptr_eq(&first[1], &next[1]));
@@ -162,22 +168,18 @@ pub(crate) fn clean_display_path(path: &std::path::Path) -> String {
     raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
 }
 
-fn norm_ws_key(raw: &str) -> String {
-    let cleaned = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else {
-        raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
-    };
-    #[cfg(windows)]
-    {
-        cleaned
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
+/// Compare existing filesystem objects so aliases, short names and case-sensitive
+/// Windows directories behave like their actual filesystem rather than the UI spelling.
+pub(crate) fn same_workspace(left: &std::path::Path, right: &std::path::Path) -> bool {
+    if left == right {
+        return true;
     }
-    #[cfg(not(windows))]
-    {
-        cleaned.trim_end_matches('/').to_string()
+    if let Ok(same) = same_file::is_same_file(left, right) {
+        return same;
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
     }
 }
 
@@ -199,6 +201,30 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
+    /// History and project lists read the same scope as live turns. Let a
+    /// short refresh drain instead of reporting a non-existent running task.
+    /// Never queue a switch behind an approval or a genuinely active run.
+    pub(crate) async fn change_scope(&self) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, ()> {
+        // The lease is authoritative. A controller listed by a separate
+        // workspace does not itself own the current project.
+        if let Ok(exclusive) = self.project_lease.try_write() {
+            return Ok(exclusive);
+        }
+        if self
+            .active_runs
+            .lock()
+            .map_or(true, |runs| !runs.is_empty())
+        {
+            return Err(());
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_millis(750),
+            self.project_lease.write(),
+        )
+        .await
+        .map_err(|_| ())
+    }
+
     pub(crate) fn from_workspace(
         app_root: &std::path::Path,
         root_store: EventStore,
@@ -292,76 +318,121 @@ impl AppState {
     }
 
     pub(crate) fn store_shares_root(&self, workspace: &std::path::Path) -> bool {
-        let Some(root_dir) = self.root_store.config_path().parent().map(PathBuf::from) else {
-            return false;
-        };
-        let root_real = root_dir.canonicalize().unwrap_or(root_dir);
-        let ws_lizi = workspace.join(".lizi");
-        let ws_real = ws_lizi.canonicalize().unwrap_or(ws_lizi);
-        norm_ws_key(&root_real.to_string_lossy()) == norm_ws_key(&ws_real.to_string_lossy())
+        // The sessions directory can itself be aliased independently of .lizi.
+        same_workspace(
+            &self.root_store.config_path().with_file_name("sessions"),
+            &workspace.join(".lizi").join("sessions"),
+        )
     }
 
-    /// When a user opens the portable app root itself as a project, General Chat
-    /// and that project physically share `.lizi/sessions`. Filter by recorded
-    /// session workspace so each bucket only shows its own conversations.
+    /// A caller must hold the project lease through any operations that use the
+    /// selected workspace and store. Explicit empty ID means General Chat;
+    /// missing ID preserves compatibility with older callers.
+    pub(crate) fn project_id_matches(&self, requested: Option<&str>) -> bool {
+        let Some(requested) = requested else {
+            return true;
+        };
+        let cfg = self.root_store.load_config();
+        let active = cfg.active_project_id.as_deref().unwrap_or("");
+        if active != requested {
+            return false;
+        }
+        match self.current_project_workspace() {
+            Some(workspace) => cfg.projects.iter().any(|p| {
+                p.id == active && same_workspace(std::path::Path::new(&p.path), &workspace)
+            }),
+            None => active.is_empty(),
+        }
+    }
+
+    /// In a shared store, the immutable SessionStarted workspace is the only
+    /// reliable scope. An old trace without a usable workspace stays in the
+    /// General Chat bucket in the root store. In a dedicated project store, old
+    /// traces with no workspace or whose workspace was moved keep their history.
+    fn session_matches_scope(&self, workspace: Option<&std::path::Path>, recorded: &str) -> bool {
+        let recorded = std::path::Path::new(recorded);
+        let legacy = !recorded.is_absolute();
+        let is_general = !legacy && same_workspace(recorded, &self.general_workspace);
+        let missing = matches!(recorded.try_exists(), Ok(false));
+        // A portable app may have moved. Its former reserved scratch path is
+        // recognizable only when that old location no longer exists.
+        let old_scratch =
+            !legacy && missing && recorded.ends_with(std::path::Path::new(".lizi").join("scratch"));
+        let Some(workspace) = workspace else {
+            return legacy || is_general || old_scratch;
+        };
+        if self.store_shares_root(workspace) {
+            return !legacy && !is_general && !old_scratch && same_workspace(recorded, workspace);
+        }
+        if !legacy && same_workspace(recorded, workspace) {
+            return true;
+        }
+        // A .lizi or sessions symlink to another project's store cannot claim
+        // unknown or migrated traces. Assign those to the physical store owner.
+        let Ok(canonical_workspace) = workspace.canonicalize() else {
+            return false;
+        };
+        let expected_sessions = canonical_workspace.join(".lizi").join("sessions");
+        let owns_store = expected_sessions
+            .canonicalize()
+            .is_ok_and(|actual| actual == expected_sessions);
+        owns_store && (legacy || (!is_general && missing))
+    }
+
     pub(crate) fn filter_sessions_for_scope(
         &self,
         workspace: Option<&std::path::Path>,
         sessions: Vec<lizi_protocol::SessionSummary>,
     ) -> Vec<lizi_protocol::SessionSummary> {
-        let general_real = self
-            .general_workspace
+        let mut scoped = HashMap::new();
+        sessions
+            .into_iter()
+            .filter(|s| {
+                s.kind == lizi_protocol::SessionKind::Chat
+                    && *scoped
+                        .entry(s.workspace.clone())
+                        .or_insert_with(|| self.session_matches_scope(workspace, &s.workspace))
+            })
+            .collect()
+    }
+
+    /// Apply the same scope and effective-kind check to direct ID lookups as to
+    /// lists. Summarization also recognizes legacy internal traces without meta.
+    pub(crate) fn authorize_session(
+        &self,
+        store: &EventStore,
+        workspace: Option<&std::path::Path>,
+        id: &str,
+    ) -> std::result::Result<(), (axum::http::StatusCode, String)> {
+        use axum::http::StatusCode;
+        let missing = || (StatusCode::NOT_FOUND, "找不到当前项目中的会话。".to_owned());
+        let sessions = store
+            .config_path()
+            .with_file_name("sessions")
             .canonicalize()
-            .unwrap_or_else(|_| self.general_workspace.clone());
-        let general_key = norm_ws_key(&general_real.to_string_lossy());
-        match workspace {
-            Some(ws) => {
-                if !self.store_shares_root(ws) {
-                    return sessions;
-                }
-                sessions
-                    .into_iter()
-                    .filter(|s| {
-                        let key = norm_ws_key(&s.workspace);
-                        key.is_empty() || key != general_key
-                    })
-                    .collect()
-            }
-            None => {
-                let root_parent_key = self
-                    .root_store
-                    .config_path()
-                    .parent()
-                    .and_then(|p| p.parent())
-                    .map(|p| {
-                        let real = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-                        norm_ws_key(&real.to_string_lossy())
-                    });
-                let colliding: Vec<String> = self
-                    .root_store
-                    .load_config()
-                    .projects
-                    .into_iter()
-                    .filter(|p| self.store_shares_root(std::path::Path::new(&p.path)))
-                    .map(|p| {
-                        let pb = PathBuf::from(&p.path);
-                        let real = pb.canonicalize().unwrap_or(pb);
-                        norm_ws_key(&real.to_string_lossy())
-                    })
-                    .collect();
-                if colliding.is_empty() && root_parent_key.is_none() {
-                    return sessions;
-                }
-                sessions
-                    .into_iter()
-                    .filter(|s| {
-                        let key = norm_ws_key(&s.workspace);
-                        key == general_key
-                            || (root_parent_key.as_deref() != Some(key.as_str())
-                                && !colliding.iter().any(|c| c == &key))
-                    })
-                    .collect()
-            }
+            .map_err(|_| missing())?;
+        let session_dir = store.session_dir(id);
+        let actual = session_dir.canonicalize().map_err(|_| missing())?;
+        // Do not accept a symlink or an alternate spelling of an ID. The
+        // active run registry is keyed by the canonical ID, including case.
+        if actual.parent() != Some(sessions.as_path())
+            || actual.file_name() != Some(std::ffi::OsStr::new(id))
+            || !session_dir
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir() && !meta.is_symlink())
+        {
+            return Err(missing());
         }
+        let summary = store.summarize_session(id).map_err(|_| missing())?;
+        if !self.session_matches_scope(workspace, &summary.workspace) {
+            return Err(missing());
+        }
+        if summary.kind != lizi_protocol::SessionKind::Chat {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "内部运行记录请从任务面板查看。".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }

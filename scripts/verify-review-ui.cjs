@@ -118,11 +118,11 @@ async function run() {
     try {
       const endpoint=JSON.parse(fs.readFileSync(path.join(dataDir,'studio-endpoint.json'),'utf8'));
       origin='http://127.0.0.1:'+endpoint.port;
-      if((await api('health')).version==='2.3.0')break;
+      if((await api('health')).version==='3.0.0')break;
     }catch{}
     await delay(100);
   }
-  assert.equal((await api('health')).version,'2.3.0');
+  assert.equal((await api('health')).version,'3.0.0');
   browser=await chromium.launch({headless:true,executablePath:process.env.LIZI_TEST_BROWSER||undefined});
   page=await browser.newPage({viewport:{width:1320,height:850}});
   page.setDefaultTimeout(12000);

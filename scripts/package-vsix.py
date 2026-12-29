@@ -2,6 +2,8 @@
 import argparse
 import html
 import json
+import subprocess
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
@@ -9,11 +11,11 @@ from pathlib import Path
 CONTENT_TYPES_XML = (
     '<?xml version="1.0" encoding="utf-8"?>\n'
     '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-    '<Default Extension=".js" ContentType="application/javascript"/>'
-    '<Default Extension=".json" ContentType="application/json"/>'
-    '<Default Extension=".md" ContentType="text/markdown"/>'
-    '<Default Extension=".txt" ContentType="text/plain"/>'
-    '<Default Extension=".vsixmanifest" ContentType="text/xml"/>'
+    '<Default Extension="js" ContentType="application/javascript"/>'
+    '<Default Extension="json" ContentType="application/json"/>'
+    '<Default Extension="md" ContentType="text/markdown"/>'
+    '<Default Extension="txt" ContentType="text/plain"/>'
+    '<Default Extension="vsixmanifest" ContentType="text/xml"/>'
     '</Types>\n'
 )
 
@@ -90,6 +92,10 @@ def main() -> None:
             zf.write(ext_dir / "extension.js", "extension/extension.js")
             zf.write(ext_dir / "LICENSE", "extension/LICENSE.txt")
             zf.write(ext_dir / "README.md", "extension/readme.md")
+        subprocess.run([
+            sys.executable, "-I", "-B", str(root / "scripts/verify-distribution.py"),
+            "vsix", "--path", str(staged),
+        ], check=True)
         staged.replace(output)
 
     print(f"[VSIX Package] Created {output} ({output.stat().st_size} bytes)")

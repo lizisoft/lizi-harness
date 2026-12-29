@@ -1,18 +1,28 @@
-<h1 align="center">🌰 Lizi Harness 2.3</h1>
+<h1 align="center">🌰 Lizi Harness 3.0</h1>
 
 <p align="center"><strong>Ask a question, edit a file, and review the change in one window.</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 <p align="center"><a href="https://github.com/lizisoft/lizi-harness/releases">Published versions</a> · <a href="LICENSE">MIT license</a></p>
 
-This branch contains **2.3.0**. Check the version on the Releases page before downloading. If the matching binary is unavailable, follow the build instructions below. Earlier screenshots show the 1.1 offline example.
+This branch contains **3.0.0**. Check the version on the Releases page before downloading. You can also download the temporary packages from a passing [CI run](https://github.com/lizisoft/lizi-harness/actions/workflows/ci.yml) or follow the build instructions below. Earlier screenshots show the 1.1 offline example.
 
-## What’s new in 2.3
+## What's new in 3.0
 
-- **Direct strong-model mode (`--autonomy direct` / Settings → Advanced)**: trims prescriptive runtime prompts and micro-window pauses while keeping hard budgets, approvals, sandboxing, automatic checks, and repeat guards.
-- **Stronger deliverable checks & review**: flags unresolved failing `exec_cmd` checks after writes until retested, and checks committed files for merge conflict markers, empty/whitespace code deliverables, ragged CSV rows, and unbalanced HTML `<script>`/`<style>` tags.
-- **Executable practical benchmark (`evals/practical.py`)**: 10 real-world multi-file tasks across coding, refactoring, data reconciliation, OOXML Excel reporting, and CLI building, with `--self-test` and `--live --use-local-config` comparison across `basic`, `adaptive`, and `direct`.
+Ask Lizi to update a price in a document and on a page, keep the tax rate fixed, and report what it verified. Studio uses the same six settings categories.
 
-## What's new in 2.2
+- **Check the work.** Lizi reads recorded writes back, checks supported file formats and catches selected broken local references. A failed command needs a matching successful retest. Subsequent edits can invalidate earlier evidence.
+- **Review the delivery.** See the files, checks and outstanding work in the conversation. Copy a path or preview changes before restoring a file. Simple chats stay uncluttered.
+- **Pick up where you left off.** After a refresh, the page reconnects to a running task and recovers pending approvals. Following a process interruption, the original tab may automatically resume a confirmed read-only checkpoint once within the remaining budget. Unknown writes, pending approvals and user stops require review.
+
+![Studio 3.0 delivery report showing verified file contents and incomplete overall acceptance](docs/screenshots/delivery-30.png)
+
+This example used a local fixture model and a real temporary file. The receipt confirms the file update. Checking the page and its calculations would require additional tests.
+
+## Direct mode and practical evaluations
+
+Direct mode (`--autonomy direct`) retains flexible planning alongside hard budgets, approval rules, isolation and automatic checks. [Ten practical scenarios](docs/evals.md) cover coding, spreadsheets and multi-file changes. The offline suite exercises the workflow and scoring logic. Live comparisons require explicit permission and may incur charges.
+
+## Working on complex tasks
 
 Describe the outcome, the files involved and what should stay unchanged. Adaptive project turns can reconcile a provisional answer with the working plan and recorded changes. A remaining gap may prompt a correction within the existing budget and permissions. A second review requires a new write and fewer open items. The workspace flags unresolved items and keeps earlier replies available as drafts. Simple questions incur no extra review request.
 
@@ -130,6 +140,6 @@ Run `.\dist\lizi.exe ui` from the extracted folder. Lizi starts on port 7860 by 
 
 The CLI uses the current directory by default. Use `--workspace` to choose another folder and `run --help` to see options.
 
-To build from source on Windows, install Rust, a matching C toolchain and Node.js, quit Lizi, and run `.\scripts\build-release.ps1` from the repository root. It checks, tests, and builds the app. See the [nine Rust modules and their roles](LIZI.md) (in Chinese).
+To build from source on Windows, install Rust, a matching C toolchain, Python 3.11 or newer and Node.js, quit Lizi, and run `.\scripts\build-release.ps1` from the repository root. It checks, tests, builds and packages the app. Inno Setup 6 is required for the installer. The ZIP works without the installer. See the [nine Rust modules and their roles](LIZI.md) (in Chinese).
 
 </details>

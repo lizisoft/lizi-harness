@@ -1,5 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "../build_info.rs"]
+mod build_info;
+
 #[cfg(windows)]
 #[path = "studio/tray.rs"]
 mod tray;
@@ -13,6 +17,13 @@ fn main() -> std::process::ExitCode {
     use clap::Parser;
     use std::process::ExitCode;
 
+    if let Some(result) = build_info::requested() {
+        return if result.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     let quiet = std::env::args_os().any(|arg| arg == "--no-open");
     let args = match Args::try_parse() {
         Ok(args) => args,

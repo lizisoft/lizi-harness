@@ -47,6 +47,9 @@ pub(super) struct ChatStreamReq {
     #[serde(default)]
     pub(super) continue_from: Option<String>,
     #[serde(default)]
+    supports_reconnect: bool,
+    auto_resume_token: Option<String>,
+    #[serde(default)]
     pub(super) parallel_tasks: Vec<WorkerInput>,
     #[serde(default)]
     project_id: Option<String>,
@@ -159,9 +162,10 @@ fn bound_project(
         return false;
     }
     match (cfg.active_project_id.as_ref(), root) {
-        (Some(id), Some(root)) => cfg.projects.iter().any(|p| {
-            &p.id == id && Path::new(&p.path).canonicalize().ok().as_deref() == Some(root)
-        }),
+        (Some(id), Some(root)) => cfg
+            .projects
+            .iter()
+            .any(|p| &p.id == id && crate::state::same_workspace(Path::new(&p.path), root)),
         (None, None) => true,
         _ => false,
     }
@@ -305,6 +309,64 @@ pub(super) async fn forward_chat_trace(
     control.deny_pending_approvals();
 }
 
+/// Snapshot-capable clients can reattach to a live task. When the last observer
+/// leaves, bound the approval window and fail closed. No prompt is replayed.
+pub(super) async fn forward_reconnectable(
+    mut source: broadcast::Receiver<TraceEvent>,
+    client: mpsc::Sender<Result<SseEvent, Infallible>>,
+    control: RunControl,
+    grace: std::time::Duration,
+) {
+    loop {
+        let event = tokio::select! {
+            biased;
+            _=client.closed()=>break,
+            event=source.recv()=>event
+        };
+        match event {
+            Ok(event) => {
+                if let Ok(payload) = serde_json::to_string(&event) {
+                    if !matches!(
+                        tokio::time::timeout(
+                            grace,
+                            client.send(Ok(SseEvent::default().event("trace").data(payload)))
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
+                    }
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                let _ = client.try_send(Ok(SseEvent::default().event("resync").data("{}")));
+                break;
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+    drop(client);
+    let mut since = std::time::Instant::now();
+    loop {
+        let deadline = tokio::time::Instant::from_std(since) + grace;
+        tokio::select! {
+            biased;
+            _=tokio::time::sleep_until(deadline)=>{
+                if !control.observed_after(since){break;}
+                since=std::time::Instant::now();
+            }
+            event=source.recv()=>if matches!(event,Err(broadcast::error::RecvError::Closed)){break;}
+        }
+    }
+    drop(source);
+    control.deny_pending_approvals();
+}
+
+fn resume_proof(token: &str, sid: &str, context: &Value) -> String {
+    let data = json!([token, sid, context]).to_string();
+    STANDARD.encode(ring::digest::digest(&ring::digest::SHA256, data.as_bytes()))
+}
+
 pub(super) async fn chat_stream(
     State(state): State<AppState>,
     Json(req): Json<ChatStreamReq>,
@@ -354,6 +416,21 @@ pub(super) async fn chat_stream(
     };
 
     let continuing = req.continue_from.is_some();
+    let automatic = req.auto_resume_token.is_some();
+    if automatic
+        && (!continuing
+            || !has_project
+            || !req.supports_reconnect
+            || req.project_id.is_none()
+            || req
+                .auto_resume_token
+                .as_deref()
+                .is_none_or(|token| token.len() != 44))
+    {
+        return api_error(StatusCode::CONFLICT, "自动接续条件已变化，请核对原任务。");
+    }
+    let mut previous_selection = None;
+    let mut original_step_id = None;
     let mut mode = req.execution_mode.unwrap_or(cfg.execution_mode);
     let preset = if has_project {
         match lizi_tools::extensions::selected_preset(&workspace) {
@@ -374,6 +451,11 @@ pub(super) async fn chat_stream(
     let mut history_has_images = false;
     let mut previous_model = None;
     if let Some(sid) = req.session_id.as_deref().filter(|s| !s.is_empty()) {
+        if let Err((code, message)) =
+            state.authorize_session(&store, has_project.then_some(workspace.as_path()), sid)
+        {
+            return api_error(code, message);
+        }
         let Ok(history) = store.load_events(sid) else {
             return api_error(StatusCode::NOT_FOUND, "找不到当前项目中的会话。");
         };
@@ -413,16 +495,32 @@ pub(super) async fn chat_stream(
                     "断点已变化或包含新消息，请重新打开会话。",
                 );
             }
-            if info.read_only {
-                mode = ExecutionMode::Plan;
+            original_step_id = Some(info.last_event_id.clone());
+            if automatic {
+                if !info.auto_resume.eligible || mode != ExecutionMode::Plan {
+                    return api_error(StatusCode::CONFLICT, "此断点需要本人确认，未自动执行。");
+                }
+                previous_selection = history
+                    .iter()
+                    .rev()
+                    .take_while(|e| !matches!(e.kind, lizi_protocol::EventKind::UserMessage { .. }))
+                    .find_map(|e| match &e.kind {
+                        lizi_protocol::EventKind::InferenceConfigured {
+                            selection: Some(s),
+                            ..
+                        } => Some(s.clone()),
+                        _ => None,
+                    });
             }
+            // Continuations can narrow the original grant, never promote Ask to Auto.
+            mode = info.continuation_mode(mode);
         }
     } else if continuing
         || (req.prompt.trim().is_empty() && req.images.is_empty() && req.attachments.is_empty())
     {
         return api_error(StatusCode::BAD_REQUEST, "请提供会话断点或任务内容。");
     }
-    let selected = match super::policy::choose(
+    let mut selected = match super::policy::choose(
         &cfg,
         &profile,
         &req,
@@ -433,6 +531,60 @@ pub(super) async fn chat_stream(
         Ok(value) => value,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
+    // Only the original browser gets the nonce. The trace binds a one-time proof
+    // to this account revision, project, session, model, permissions and limits.
+    let restart_context = json!([
+        binding,
+        cfg.active_project_id,
+        workspace,
+        selected.model,
+        mode,
+        cfg.execution_mode,
+        cfg.max_steps,
+        cfg.max_cost_usd,
+        cfg.model_preference,
+        cfg.reasoning_effort,
+        cfg.autonomy,
+        state.execution_mode_for(&workspace),
+        env!("CARGO_PKG_VERSION")
+    ]);
+    if let Some(token) = &req.auto_resume_token {
+        let original = previous_selection.as_ref();
+        let proof = resume_proof(
+            token,
+            req.session_id.as_deref().unwrap_or_default(),
+            &restart_context,
+        );
+        let age = chrono::Utc::now()
+            .timestamp()
+            .saturating_sub(original.and_then(|s| s["issued_at"].as_i64()).unwrap_or(0));
+        if !matches!(age, 0..=1800)
+            || original.and_then(|s| s["resume_proof"].as_str()) != Some(proof.as_str())
+        {
+            return api_error(
+                StatusCode::CONFLICT,
+                "接续凭据已过期或项目、模型、预算已更改，请手动核对。",
+            );
+        }
+        if let Some(effort) =
+            original.and_then(|s| serde_json::from_value(s["effort"].clone()).ok())
+        {
+            selected.reasoning_effort = effort;
+        } else {
+            return api_error(StatusCode::CONFLICT, "缺少原始模型参数，无法自动接续。");
+        }
+    }
+    let resume_token =
+        if !continuing && has_project && mode == ExecutionMode::Plan && req.supports_reconnect {
+            use ring::rand::{SecureRandom, SystemRandom};
+            let mut bytes = [0u8; 32];
+            SystemRandom::new()
+                .fill(&mut bytes)
+                .ok()
+                .map(|_| STANDARD.encode(bytes))
+        } else {
+            None
+        };
     let provider = match configured_provider(&cfg, &profile, Some(&selected.model)) {
         Ok(p) => p,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, e.to_string()),
@@ -463,7 +615,7 @@ pub(super) async fn chat_stream(
         }
     }
     let tuning = selected.tuning.clone();
-    let selection = json!({
+    let mut selection = json!({
         "binding":binding, "preference":selected.preference, "task_kind":selected.task_kind,
         "route":selected.reason,"effort":selected.reasoning_effort,
         "effort_reason":selected.effort_reason, "tuning_reason":selected.tuning_reason,
@@ -597,6 +749,13 @@ pub(super) async fn chat_stream(
                 if active_runs.contains_key(&sid) {
                     return api_error(StatusCode::CONFLICT, "当前会话已有任务正在运行。");
                 }
+                if let Err((code, message)) = state.authorize_session(
+                    &store,
+                    has_project.then_some(workspace.as_path()),
+                    &sid,
+                ) {
+                    return api_error(code, message);
+                }
                 match LiziRuntime::resume(
                     sid,
                     store,
@@ -623,12 +782,22 @@ pub(super) async fn chat_stream(
                 Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             },
         }
-        .with_model_selection(selection)
         .with_recovery_effort(selected.recovery_effort)
         .with_autonomy(tuning)
         .with_repo_map(has_project && cfg.repo_map_enabled)
         .with_browser_check(browser_check)
         .with_worker_plan(plan);
+        if let Some(expected) = original_step_id {
+            if runtime.last_recorded_event() != Some(expected.as_str()) {
+                return api_error(StatusCode::CONFLICT, "任务进度已经变化，请重新打开会话。");
+            }
+        }
+        if let Some(token) = &resume_token {
+            selection["issued_at"] = json!(chrono::Utc::now().timestamp());
+            selection["resume_proof"] =
+                json!(resume_proof(token, &runtime.session_id, &restart_context));
+        }
+        let runtime = runtime.with_model_selection(selection);
         let runtime = if let Some(worker) = worker_provider {
             runtime.with_worker_provider(worker)
         } else {
@@ -658,6 +827,7 @@ pub(super) async fn chat_stream(
     let _ = tx.try_send(Ok(SseEvent::default().event("meta").data(
         json!({
             "session_id": session_id,
+            "resume_token":resume_token,
             "profile": profile.label,
             "model": provider.model_name(),
             "route": selected.reason,
@@ -672,11 +842,20 @@ pub(super) async fn chat_stream(
         .to_string(),
     )));
 
-    let forwarder = tokio::spawn(forward_chat_trace(
-        rx_broadcast,
-        tx.clone(),
-        control.clone(),
-    ));
+    let forwarder = if req.supports_reconnect {
+        tokio::spawn(forward_reconnectable(
+            rx_broadcast,
+            tx.clone(),
+            control.clone(),
+            std::time::Duration::from_secs(60),
+        ))
+    } else {
+        tokio::spawn(forward_chat_trace(
+            rx_broadcast,
+            tx.clone(),
+            control.clone(),
+        ))
+    };
 
     let active_runs = state.active_runs.clone();
     let sid_cleanup = session_id.clone();
@@ -691,7 +870,11 @@ pub(super) async fn chat_stream(
 
     tokio::spawn(async move {
         let _scope = scope;
-        let run_res = if continuing {
+        let run_res = if automatic {
+            runtime
+                .continue_automatically_with_control(turn_opts, control)
+                .await
+        } else if continuing {
             runtime.continue_turn_with_control(turn_opts, control).await
         } else {
             runtime

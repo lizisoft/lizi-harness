@@ -6,88 +6,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$verify = Join-Path $PSScriptRoot 'verify-distribution.py'
 Push-Location -LiteralPath $root
 try {
-    $cargoToml = Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw -Encoding UTF8
-    if ($cargoToml -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
-        $version = $Matches[1]
-    } else {
-        throw 'Could not determine workspace version from Cargo.toml'
-    }
-
     if (-not $SkipBuild) {
-        & (Join-Path $PSScriptRoot 'build-release.ps1')
+        & (Join-Path $PSScriptRoot 'build-release.ps1') -RequireInstaller:$RequireInstaller -VsixPath $VsixPath
+        return
     }
 
-    $distDir = Join-Path $root 'dist'
-    foreach ($bin in @('lizi.exe', 'lizi-studio.exe')) {
-        $binPath = Join-Path $distDir $bin
-        if (-not (Test-Path -LiteralPath $binPath)) {
-            throw "Missing release binary: $binPath"
-        }
-    }
-
-    $releaseDir = Join-Path $distDir 'release'
-    [void](New-Item -ItemType Directory -Force -Path $releaseDir)
-
-    $packageName = "Lizi-Studio-v$version-windows-x64"
-    $stageRoot = Join-Path $releaseDir (".stage-" + [Guid]::NewGuid().ToString('N'))
-    $stageDir = Join-Path $stageRoot $packageName
-    $stageDistDir = Join-Path $stageDir 'dist'
-    [void](New-Item -ItemType Directory -Force -Path $stageDistDir)
-
-    try {
-        Copy-Item -LiteralPath (Join-Path $distDir 'lizi-studio.exe') -Destination $stageDistDir
-        Copy-Item -LiteralPath (Join-Path $distDir 'lizi.exe') -Destination $stageDistDir
-        Copy-Item -LiteralPath (Join-Path $root 'start-lizi.bat') -Destination $stageDir
-        Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination $stageDir
-        Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination $stageDir
-        Copy-Item -LiteralPath (Join-Path $root 'LIZI.md') -Destination $stageDir
-        $stageDocs = Join-Path $stageDir 'docs'
-        [void](New-Item -ItemType Directory -Path $stageDocs)
-        Copy-Item -LiteralPath (Join-Path $root 'README.en.md') -Destination $stageDir
-        $files = @(
-            'clients\remote\relay.py',
-            'evals\run.py', 'evals\cases.py', 'scripts\verify-evals.py',
-            'sdk\lizi-extension.schema.json', 'extensions\examples\review-workflow\lizi-extension.json',
-            'editors\vscode\README.md'
-        )
-        $files += @(Get-ChildItem -LiteralPath (Join-Path $root 'docs') -File -Filter '*.md' | ForEach-Object { "docs\$($_.Name)" })
-        $files += @('docs\screenshots\review.png', 'docs\screenshots\welcome.png', 'docs\screenshots\approval.png', 'docs\screenshots\diff.png', 'docs\screenshots\studio-21.png', 'docs\screenshots\settings-21.png', 'docs\screenshots\review-22.png')
-        foreach ($file in $files) {
-            $dest = Join-Path $stageDir $file
-            [void](New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest))
-            Copy-Item -LiteralPath (Join-Path $root $file) -Destination $dest
-        }
-        if ($VsixPath) {
-            $extension = Get-Content -LiteralPath (Join-Path $root 'editors\vscode\package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-            $extName = "$($extension.name)-$($extension.version).vsix"
-            Copy-Item -LiteralPath $VsixPath -Destination (Join-Path $stageDir "editors\vscode\$extName")
-            $releaseVsix = Join-Path $releaseDir $extName
-            $srcFull = (Resolve-Path -LiteralPath $VsixPath).Path
-            $dstFull = [IO.Path]::GetFullPath($releaseVsix)
-            if ($srcFull -ne $dstFull) {
-                Copy-Item -LiteralPath $VsixPath -Destination $releaseVsix -Force
-            }
-        }
-
-        $zipPath = Join-Path $releaseDir "$packageName.zip"
-        $newArchive = Join-Path $stageRoot 'archive.zip'
-        Compress-Archive -LiteralPath $stageDir -DestinationPath $newArchive -CompressionLevel Optimal
-        if (Test-Path -LiteralPath $zipPath) {
-            [IO.File]::Replace($newArchive, $zipPath, (Join-Path $stageRoot 'previous.zip'))
-        } else {
-            Move-Item -LiteralPath $newArchive -Destination $zipPath
-        }
-        Write-Host "[Windows Package] Created portable zip: $zipPath"
-    } finally {
-        if (Test-Path -LiteralPath $stageRoot) {
-            $actualStage = (Resolve-Path -LiteralPath $stageRoot).Path
-            if ((Split-Path -Parent $actualStage) -ne (Resolve-Path -LiteralPath $releaseDir).Path -or
-                (Split-Path -Leaf $actualStage) -notmatch '^\.stage-[a-f0-9]{32}$') { throw 'Invalid staging path' }
-            Remove-Item -LiteralPath $actualStage -Recurse -Force
-        }
-    }
+    $version = python -I -B -X utf8 $verify version
+    if ($LASTEXITCODE -ne 0) { throw 'Could not determine workspace version' }
+    $extName = python -I -B -X utf8 $verify vsix-name
+    if ($LASTEXITCODE -ne 0) { throw 'VS Code extension version does not match the release' }
 
     $iscc = $null
     $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
@@ -104,22 +34,97 @@ try {
             }
         }
     }
-
-    if ($iscc) {
-        $issPath = Join-Path $root 'packaging\windows-installer.iss'
-        & $iscc "/DAppVersion=$version" "/DSourceDistDir=$distDir" "/DOutputDir=$releaseDir" $issPath
-        if ($LASTEXITCODE -ne 0) {
-            throw "Inno Setup compiler failed with exit code $LASTEXITCODE"
-        }
-        $installerPath = Join-Path $releaseDir "$packageName-setup.exe"
-        if (-not (Test-Path -LiteralPath $installerPath)) {
-            throw "Expected installer was not produced: $installerPath"
-        }
-        Write-Host "[Windows Package] Created installer: $installerPath"
-    } elseif ($RequireInstaller) {
+    if (-not $iscc -and $RequireInstaller) {
         throw 'Inno Setup (iscc.exe) not found, and -RequireInstaller was specified.'
-    } else {
-        Write-Warning 'Inno Setup (iscc.exe) not found; skipped installer .exe generation (portable .zip created).'
+    }
+
+    $distDir = Join-Path $root 'dist'
+    $releaseDir = Join-Path $distDir 'release'
+    $packageName = "Lizi-Studio-v$version-windows-x64"
+    if (-not $iscc -and (Test-Path -LiteralPath (Join-Path $releaseDir "$packageName-setup.exe"))) {
+        throw 'Inno Setup is unavailable. The existing same-version installer and portable release were preserved to avoid a mixed release.'
+    }
+    $stageRoot = Join-Path $distDir ('.stage-package-' + [Guid]::NewGuid().ToString('N'))
+    $stageDir = Join-Path $stageRoot $packageName
+    $stageDistDir = Join-Path $stageDir 'dist'
+    $assetsDir = Join-Path $stageRoot 'assets'
+    [void](New-Item -ItemType Directory -Force -Path $stageDistDir, $assetsDir)
+    $published = $false
+    try {
+        foreach ($bin in @('lizi.exe', 'lizi-studio.exe')) {
+            $source = Join-Path $distDir $bin
+            Copy-Item -LiteralPath $source -Destination $stageDistDir
+            if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath (Join-Path $stageDistDir $bin)).Hash) {
+                throw "Binary changed during staging: $bin"
+            }
+        }
+        python -I -B -X utf8 $verify binaries --bin-dir $stageDistDir
+        if ($LASTEXITCODE -ne 0) { throw 'Release binaries do not match the current source' }
+
+        python -I -B -X utf8 $verify stage-common --stage $stageDir
+        if ($LASTEXITCODE -ne 0) { throw 'Could not stage portable release files' }
+        Copy-Item -LiteralPath (Join-Path $root 'start-lizi.bat') -Destination $stageDir
+
+        $releaseVsix = Join-Path $assetsDir $extName
+        if ($VsixPath) {
+            Copy-Item -LiteralPath $VsixPath -Destination $releaseVsix
+        } else {
+            python -I -B -X utf8 (Join-Path $PSScriptRoot 'package-vsix.py') --output $releaseVsix
+            if ($LASTEXITCODE -ne 0) { throw 'VSIX packaging failed' }
+        }
+        python -I -B -X utf8 $verify vsix --path $releaseVsix
+        if ($LASTEXITCODE -ne 0) { throw 'VSIX does not match the current extension source' }
+        Copy-Item -LiteralPath $releaseVsix -Destination (Join-Path $stageDir "editors\vscode\$extName")
+
+        $zipName = "$packageName.zip"
+        $zipPath = Join-Path $assetsDir $zipName
+        Compress-Archive -LiteralPath $stageDir -DestinationPath $zipPath -CompressionLevel Optimal
+        python -I -B -X utf8 $verify windows-zip --path $zipPath --stage $stageDir
+        if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP verification failed' }
+        $assets = @($zipName, $extName)
+
+        if ($iscc) {
+            $issPath = Join-Path $root 'packaging\windows-installer.iss'
+            & $iscc "/DAppVersion=$version" "/DSourceDistDir=$stageDistDir" "/DOutputDir=$assetsDir" $issPath
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup compiler failed with exit code $LASTEXITCODE" }
+
+            $installerName = "$packageName-setup.exe"
+            $installerPath = Join-Path $assetsDir $installerName
+            $installer = Get-Item -LiteralPath $installerPath
+            if ($installer.Length -eq 0) { throw 'Installer is empty' }
+            $info = $installer.VersionInfo
+            if ($info.FileVersion -ne "$version.0" -or $info.ProductVersion -notin @($version, "$version.0")) {
+                throw "Unexpected installer version: FileVersion=$($info.FileVersion), ProductVersion=$($info.ProductVersion)"
+            }
+            $assets += $installerName
+        } else {
+            Write-Warning 'Inno Setup is unavailable. This build produces the portable ZIP and VSIX only. The SHA256 manifest will list only the files generated in this run.'
+        }
+
+        # Recheck the source and staged binaries after archiving and compiling the installer.
+        python -I -B -X utf8 $verify binaries --bin-dir $stageDistDir
+        if ($LASTEXITCODE -ne 0) { throw 'The source changed during packaging' }
+        $manifestName = 'SHA256SUMS-windows-x64.txt'
+        python -I -B -X utf8 $verify manifest --directory $assetsDir --name $manifestName @assets
+        if ($LASTEXITCODE -ne 0) { throw 'Could not verify release checksums' }
+        python -I -B -X utf8 $verify publish --stage $assetsDir --destination $releaseDir --manifest $manifestName
+        if ($LASTEXITCODE -ne 0) { throw 'Could not replace release assets' }
+        $published = $true
+        foreach ($name in $assets + $manifestName) {
+            Write-Host "[Windows Package] Verified: $(Join-Path $releaseDir $name)"
+        }
+    } finally {
+        if (Test-Path -LiteralPath $stageRoot) {
+            $actualStage = (Resolve-Path -LiteralPath $stageRoot).Path
+            if ((Split-Path -Parent $actualStage) -ne (Resolve-Path -LiteralPath $distDir).Path -or
+                (Split-Path -Leaf $actualStage) -notmatch '^\.stage-package-[a-f0-9]{32}$') { throw 'Invalid staging path' }
+            try {
+                Remove-Item -LiteralPath $actualStage -Recurse -Force
+            } catch {
+                if (-not $published) { throw }
+                Write-Warning "Release verified, but staging cleanup failed: $actualStage"
+            }
+        }
     }
 } finally {
     Pop-Location

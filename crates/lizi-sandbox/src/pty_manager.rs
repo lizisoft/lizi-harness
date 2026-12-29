@@ -691,7 +691,10 @@ mod tests {
         id: &str,
         predicate: impl Fn(&ProcessLogSnapshot) -> bool,
     ) -> ProcessLogSnapshot {
-        for _ in 0..100 {
+        // Use a bounded wall-clock deadline for concurrent cold PowerShell
+        // launches. Success still requires the actual prompt or exit record.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        while tokio::time::Instant::now() < deadline {
             let snapshot = manager.logs(id, 500).await.unwrap();
             if predicate(&snapshot) {
                 return snapshot;

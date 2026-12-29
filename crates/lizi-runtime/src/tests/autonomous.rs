@@ -556,6 +556,22 @@ async fn unfinished_work_gets_one_reconciliation_then_stops_on_no_progress() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn steering_and_stop_must_not_be_acknowledged_after_delivery_starts() {
+    let control = RunControl::new();
+    assert!(control.try_steer("new direction"));
+    assert!(!control.finish_if_idle());
+    assert_eq!(control.drain_steers(), ["new direction"]);
+    assert!(control.finish_if_idle());
+    assert!(!control.try_steer("late correction"));
+    assert!(!control.try_abort());
+    assert!(!control.is_aborted());
+    let stopped = RunControl::new();
+    assert!(stopped.try_abort());
+    assert!(!stopped.try_abort());
+    assert!(!stopped.try_steer("too late"));
+}
+
 #[tokio::test]
 async fn user_steering_can_explicitly_supersede_a_multi_step_goal() {
     let dir = env::temp_dir().join(new_id("lizi_review_steer"));
@@ -660,15 +676,15 @@ async fn task_review_flags_unresolved_failed_command_after_write_until_retest_pa
     let dir = env::temp_dir().join(new_id("lizi_review_cmd"));
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("flag.txt"), "old\n").unwrap();
-    let fail_cmd = if cfg!(windows) {
-        "Write-Output fail-check; exit 1"
+    let check_cmd = if cfg!(windows) {
+        "if (Test-Path repaired.txt) { exit 0 } else { exit 1 }"
     } else {
-        "echo fail-check; exit 1"
+        "test -f repaired.txt"
     };
-    let pass_cmd = if cfg!(windows) {
-        "Write-Output ok-check; exit 0"
+    let unrelated_cmd = if cfg!(windows) {
+        "Write-Output unrelated"
     } else {
-        "echo ok-check; exit 0"
+        "echo unrelated"
     };
     let n = AtomicUsize::new(0);
     let provider = Arc::new(ScriptedProvider {
@@ -681,14 +697,36 @@ async fn task_review_flags_unresolved_failed_command_after_write_until_retest_pa
                     json!({"path": "flag.txt", "target": "old", "replacement": "new"}),
                 )],
             ),
-            1 => answer("", vec![call("c1", "exec_cmd", json!({"command": fail_cmd}))]),
-            2 => answer("All good!", vec![]),
-            3 => {
+            1 => answer(
+                "",
+                vec![call("c1", "exec_cmd", json!({"command": check_cmd}))],
+            ),
+            2 => answer(
+                "",
+                vec![call(
+                    "unrelated",
+                    "exec_cmd",
+                    json!({"command": unrelated_cmd}),
+                )],
+            ),
+            3 => answer("All good!", vec![]),
+            4 => {
                 let fb = &ctx.messages.last().unwrap().content;
                 assert!(fb.contains("[Lizi task review]") && fb.contains("尚未通过复测"));
-                answer("", vec![call("c2", "exec_cmd", json!({"command": pass_cmd}))])
+                answer(
+                    "",
+                    vec![call(
+                        "repair",
+                        "apply_patch",
+                        json!({"path":"repaired.txt","full_content":"ready"}),
+                    )],
+                )
             }
-            4 => answer("Verified after retest.", vec![]),
+            5 => answer(
+                "",
+                vec![call("c2", "exec_cmd", json!({"command": check_cmd}))],
+            ),
+            6 => answer("Verified after retest.", vec![]),
             _ => panic!("unexpected extra step"),
         }),
     });

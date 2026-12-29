@@ -5,7 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use lizi_protocol::{EventKind, SessionKind, TurnStatus};
+use lizi_protocol::{EventKind, TurnStatus};
 use lizi_store::{EventStore, MemoryUpdate};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -173,15 +173,16 @@ pub(super) async fn list_knowledge_sources(
     State(state): State<AppState>,
     Query(query): Query<KnowledgeSourceQuery>,
 ) -> Response {
+    let _scope = state.project_lease.read().await;
+    let workspace = state.current_project_workspace();
     let store = match state.current_store() {
         Ok(store) => store,
         Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
-    if store
-        .load_meta(&query.session_id)
-        .is_some_and(|meta| meta.kind != SessionKind::Chat)
+    if let Err((status, message)) =
+        state.authorize_session(&store, workspace.as_deref(), &query.session_id)
     {
-        return api_error(StatusCode::BAD_REQUEST, "仅支持用户会话");
+        return api_error(status, message);
     }
     let events = match store.load_events(&query.session_id) {
         Ok(events) => events,
@@ -224,14 +225,20 @@ pub(super) async fn derive_knowledge(
     State(state): State<AppState>,
     Json(req): Json<DeriveKnowledgeReq>,
 ) -> Response {
+    let _scope = state.project_lease.read().await;
     let project = state.current_project_workspace();
-    let (store, scope) = match project {
+    let (store, scope) = match project.as_ref() {
         Some(path) => match EventStore::default_in_workspace(path) {
             Ok(store) => (store, "project"),
             Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
         },
         None => (state.root_store.clone(), "global"),
     };
+    if let Err((status, message)) =
+        state.authorize_session(&store, project.as_deref(), &req.session_id)
+    {
+        return api_error(status, message);
+    }
     match store.derive_knowledge(
         &req.session_id,
         req.turn_event_id.as_deref(),

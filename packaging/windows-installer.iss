@@ -1,5 +1,5 @@
 ﻿#ifndef AppVersion
-  #define AppVersion "2.3.0"
+  #define AppVersion "3.0.0"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist"
@@ -11,6 +11,8 @@
 [Setup]
 AppId={{8E9A7A56-5B4E-4B1D-9C2F-4F7D3E6A1B20}
 AppName=栗子工作台
+VersionInfoVersion={#AppVersion}.0
+VersionInfoProductVersion={#AppVersion}
 AppVerName=栗子工作台 v{#AppVersion}
 AppPublisher=Lizi Harness
 DefaultDirName={autopf}\Lizi Studio

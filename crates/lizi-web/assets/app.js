@@ -919,8 +919,10 @@
       $('settingsWorkspacePath').textContent = workspace || '通用对话（未绑定项目目录）';
       session.showArchived = false;
       $('btnShowArchived').classList.remove('active');
+      resetToNewChat();
       renderProjectList();
       await loadSessions();
+      if(activeProjectId!==targetId)return;
       if (activeProjectId) loadGitDiff();
     }
     await sessions.openSession(sid, title);
@@ -2389,6 +2391,10 @@
     onViewChanged:()=>conversation.syncStreamingUI(),
     getRunningSessionIds:()=>conversation.runningSessionIds(),
     onScopeChange:()=>conversation.clearDraft(),
+    getScopeKey:()=>activeProjectId||'',
+    onSnapshot:(sid,data)=>conversation.acceptSessionSnapshot(sid,data),
+    onSessionSelected:sid=>conversation.rememberSession(sid),
+    onRunningSessions:(ids,projectId,list)=>conversation.watchRunningSessions(ids,projectId,list),
     onSessionsChange: (list, archived) => {
       if (archived) return;
       const compact = list.map((s) => ({
@@ -2419,17 +2425,21 @@
     confirmDialog,
   });
   const { loadSessions, renderSessionList, resetToNewChat, syncCheckpointsHeader } = sessions;
+  globalThis.LiziRecovery = {open:sessions.openRecovery};
   const conversation = createConversation({
     $, session, ICONS, timeline, showToast, escapeHtml, renderMarkdown, wireCopyButtons,
     activeProfile, profileReady, openSettingsModal, loadSessions, loadGitDiff, syncCheckpointsHeader,
     getModelDestinationKey:studioPreferences.destination,
+    getScopeKey:()=>activeProjectId||'',
     onRunsChange: (ids) => {
       sessions.syncRunningDots(ids);
       document.querySelectorAll('.ws-child-row[data-sid]').forEach((el) => {
         el.classList.toggle('is-running', ids.has(el.dataset.sid));
       });
     },
-    onSessionStarted: (sid, title) => sessions.upsertRunningSession(sid, title),
+    onSessionStarted: (sid,title,projectId) => {
+      if((activeProjectId||'')===(projectId||'')) sessions.upsertRunningSession(sid,title);
+    },
     runSettings: () => ({
       project_id:activeProjectId||'',
       use_routing:studioPreferences.usesRouting(),
@@ -2466,7 +2476,9 @@
     syncCheckpointsHeader();
     if(typeof location!=='undefined'&&location.search?.includes('liziDraft=')){
       await globalThis.LiziEngineering?.takeDraft({projectId:activeProjectId,onDraft:insertDraft,onError:showToast});
-    } else if(config.reopen_recent && recent && !session.id && !$('promptInput').value && !isStreaming()) {
-      await sessions.openSession(recent.session_id,recent.title);
+    } else if(!session.id && !$('promptInput').value && !isStreaming()) {
+      const active = conversation.recentSessionId();
+      if(active) await sessions.openSession(active,recent?.session_id===active?recent.title:'对话');
+      else if(config.reopen_recent && recent) await sessions.openSession(recent.session_id,recent.title);
     }
   })();

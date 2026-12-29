@@ -97,7 +97,72 @@ pub struct Interruption {
     pub remaining_calls: usize,
     pub last_event_id: String,
     pub read_only: bool,
+    pub execution_mode: ExecutionMode,
     pub completed_steps: usize,
+    pub auto_resume: AutoResume,
+}
+
+/// Eligibility is evidence about the original running turn, never a grant to
+/// send a new model request. The caller must still possess live authorization.
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoResume {
+    pub eligible: bool,
+    pub reason: AutoResumeReason,
+    pub remaining_steps: usize,
+    pub message: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoResumeReason {
+    Eligible,
+    UserStopped,
+    BudgetExhausted,
+    AlreadyResumed,
+    NotReadOnly,
+    ApprovalRequired,
+    ApprovalDenied,
+    UnknownEffect,
+    WorkerPending,
+    UnknownProviderRequest,
+    RuntimeError,
+    FinalResponseRecorded,
+    IncompleteEvidence,
+    WorkspaceChanged,
+    WorkspaceUnverified,
+}
+
+impl AutoResumeReason {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Eligible => "原只读任务有安全回执，剩余预算内可以接续。",
+            Self::UserStopped => "用户已停止任务，需要重新确认。",
+            Self::BudgetExhausted => "原任务预算已耗尽，等待用户确认。",
+            Self::AlreadyResumed => "已尝试接续过该任务，需要人工确认下一步。",
+            Self::NotReadOnly => "原任务允许修改，需要确认后继续。",
+            Self::ApprovalRequired => "存在审批或操作授权记录，需要重新确认。",
+            Self::ApprovalDenied => "存在被拒绝的操作，自动接续已停止。",
+            Self::UnknownEffect => "有操作或文件变化尚未确认，需要只读核对。",
+            Self::WorkerPending => "存在子任务、合并或验证记录，需要核对结果。",
+            Self::UnknownProviderRequest => "已发出的模型请求可能产生费用，结果尚未确认。",
+            Self::RuntimeError => "原任务运行失败，需要确认后继续。",
+            Self::FinalResponseRecorded => "模型已返回最终回复，等待核对任务结果。",
+            Self::IncompleteEvidence => "缺少完整预算或运行回执，等待确认。",
+            Self::WorkspaceChanged => "已读或已修改文件的当前版本有变化，需要重新确认。",
+            Self::WorkspaceUnverified => "无法确认已记录的文件版本，需要重新核对。",
+        }
+    }
+}
+
+impl AutoResume {
+    fn new(reason: AutoResumeReason, remaining_steps: usize) -> Self {
+        Self {
+            eligible: reason == AutoResumeReason::Eligible,
+            reason,
+            remaining_steps,
+            message: reason.message(),
+        }
+    }
 }
 
 struct Pending {
@@ -118,6 +183,234 @@ fn has_uncertain_side_effect(name: &str) -> bool {
     name != "update_task_plan" && !is_read_only_tool(name)
 }
 
+fn locally_recoverable_read(name: &str) -> bool {
+    matches!(name, "read_file" | "search_files" | "read_artifact")
+}
+
+/// A continuation may narrow the original turn's authorization, but raising
+/// it requires a new user task. Do not rely on the order of enum variants.
+fn restrict_mode(original: ExecutionMode, requested: ExecutionMode) -> ExecutionMode {
+    match (original, requested) {
+        (ExecutionMode::Plan, _) | (_, ExecutionMode::Plan) => ExecutionMode::Plan,
+        (ExecutionMode::Ask, _) | (_, ExecutionMode::Ask) => ExecutionMode::Ask,
+        (ExecutionMode::Auto, ExecutionMode::Auto) => ExecutionMode::Auto,
+    }
+}
+
+fn dispatched_requests(tail: &[TraceEvent]) -> usize {
+    tail.iter()
+        .filter(|event| matches!(event.kind, EventKind::LlmRequestStarted { .. }))
+        .count()
+}
+
+/// A conservative single-attempt gate. A provider start counts against the
+/// original hard step allowance even when its response did not reach disk.
+fn auto_resume_from_trace(tail: &[TraceEvent], uncertain: bool) -> AutoResume {
+    use AutoResumeReason::*;
+
+    let original_limit = tail.iter().find_map(|event| match &event.kind {
+        EventKind::InferenceConfigured { step_limit, .. } => Some(*step_limit),
+        _ => None,
+    });
+    let requests = dispatched_requests(tail);
+    let remaining = original_limit.unwrap_or_default().saturating_sub(requests);
+    let blocked = |reason| AutoResume::new(reason, remaining);
+
+    if tail.iter().any(|event| {
+        matches!(
+            event.kind,
+            EventKind::RunAborted { .. }
+                | EventKind::TurnCompleted {
+                    status: TurnStatus::Aborted,
+                    ..
+                }
+        )
+    }) {
+        return blocked(UserStopped);
+    }
+    if original_limit.is_some() && remaining == 0
+        || tail.iter().any(|event| {
+            matches!(
+                event.kind,
+                EventKind::BudgetGuardTriggered { .. }
+                    | EventKind::TurnCompleted {
+                        status: TurnStatus::BudgetExhausted,
+                        ..
+                    }
+            )
+        })
+    {
+        return blocked(BudgetExhausted);
+    }
+    if tail.iter().any(|event| {
+        matches!(
+            event.kind,
+            EventKind::RecoveryGuard { .. } | EventKind::TurnResumed { .. }
+        )
+    }) || tail
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnPolicy { .. }))
+        .count()
+        > 1
+    {
+        return blocked(AlreadyResumed);
+    }
+    if tail.iter().any(|event| {
+        matches!(
+            event.kind,
+            EventKind::ToolApprovalResolved {
+                decision: ApprovalDecision::Deny,
+                ..
+            }
+        )
+    }) {
+        return blocked(ApprovalDenied);
+    }
+    if tail.iter().any(|event| {
+        matches!(
+            event.kind,
+            EventKind::ToolApprovalRequested { .. } | EventKind::ToolApprovalResolved { .. }
+        )
+    }) {
+        return blocked(ApprovalRequired);
+    }
+    if uncertain {
+        return blocked(UnknownEffect);
+    }
+    match tail.get(1).map(|event| &event.kind) {
+        Some(EventKind::TurnPolicy {
+            mode: ExecutionMode::Plan,
+        }) => {}
+        Some(EventKind::TurnPolicy { .. }) => return blocked(NotReadOnly),
+        _ => return blocked(IncompleteEvidence),
+    }
+    if original_limit.is_none() {
+        return blocked(IncompleteEvidence);
+    }
+
+    let mut outstanding_request = None;
+    let mut outstanding_auxiliary = HashSet::<&str>::new();
+    let mut pending = HashMap::<&str, &ToolCall>::new();
+    let mut started = HashSet::<&str>::new();
+    let mut seen_calls = HashSet::<&str>::new();
+    let mut next_step = 1;
+    let mut configured = false;
+    let mut runtime_error = false;
+    let mut final_response = false;
+    for event in tail {
+        match &event.kind {
+            EventKind::InferenceConfigured { .. } => {
+                if configured {
+                    return blocked(IncompleteEvidence);
+                }
+                configured = true;
+            }
+            EventKind::LlmRequestStarted { step, .. } => {
+                if !configured
+                    || *step != next_step
+                    || outstanding_request.replace(*step).is_some()
+                    || !pending.is_empty()
+                    || !outstanding_auxiliary.is_empty()
+                {
+                    return blocked(UnknownProviderRequest);
+                }
+                next_step += 1;
+            }
+            EventKind::TurnPolicy { mode } if *mode != ExecutionMode::Plan => {
+                return blocked(NotReadOnly);
+            }
+            EventKind::LlmResponse {
+                step, tool_calls, ..
+            } => {
+                if outstanding_request.take() != Some(*step) {
+                    return blocked(IncompleteEvidence);
+                }
+                final_response = tool_calls.is_empty();
+                for call in tool_calls {
+                    if has_uncertain_side_effect(&call.name) {
+                        return blocked(UnknownEffect);
+                    }
+                    if !seen_calls.insert(&call.id) {
+                        return blocked(IncompleteEvidence);
+                    }
+                    pending.insert(&call.id, call);
+                }
+            }
+            EventKind::ToolCallStarted { call } => {
+                let Some(proposed) = pending.get(call.id.as_str()) else {
+                    return blocked(IncompleteEvidence);
+                };
+                if proposed.name != call.name
+                    || proposed.arguments != call.arguments
+                    || !started.insert(&call.id)
+                {
+                    return blocked(IncompleteEvidence);
+                }
+            }
+            EventKind::ToolCallCompleted { result } => {
+                let Some(call) = pending.remove(result.call_id.as_str()) else {
+                    return blocked(IncompleteEvidence);
+                };
+                if call.name != result.tool_name || !result.ok {
+                    return blocked(UnknownEffect);
+                }
+                if !started.remove(result.call_id.as_str()) {
+                    return blocked(IncompleteEvidence);
+                }
+            }
+            EventKind::WorkerPlanStarted { .. }
+            | EventKind::SubagentStarted { .. }
+            | EventKind::SubagentCompleted { .. }
+            | EventKind::WorkerWorkspacePrepared { .. }
+            | EventKind::WorkerMergePreview { .. }
+            | EventKind::WorkerMergeCompleted { .. }
+            | EventKind::VerifierStarted { .. }
+            | EventKind::VerifierCompleted { .. }
+            | EventKind::AutomaticCheckStarted { .. }
+            | EventKind::AutomaticCheckCompleted { .. } => return blocked(WorkerPending),
+            EventKind::CheckpointCreated { .. }
+            | EventKind::CheckpointRewound { .. }
+            | EventKind::MemorySaved { .. }
+            | EventKind::CommandDirectoryChanged { .. } => return blocked(UnknownEffect),
+            EventKind::Error { .. }
+            | EventKind::TurnCompleted {
+                status: TurnStatus::Error,
+                ..
+            } => runtime_error = true,
+            EventKind::AuxiliaryRequestStarted { source } => {
+                if !configured
+                    || outstanding_request.is_some()
+                    || !outstanding_auxiliary.insert(source)
+                {
+                    return blocked(UnknownProviderRequest);
+                }
+            }
+            EventKind::AuxiliaryUsageRecorded { source, .. } => {
+                if source.ends_with("_failed") || !outstanding_auxiliary.remove(source.as_str()) {
+                    return blocked(UnknownProviderRequest);
+                }
+            }
+            _ => {}
+        }
+    }
+    if outstanding_request.is_some() || !outstanding_auxiliary.is_empty() {
+        return blocked(UnknownProviderRequest);
+    }
+    if runtime_error {
+        return blocked(RuntimeError);
+    }
+    if pending
+        .values()
+        .any(|call| !locally_recoverable_read(&call.name) && call.name != "update_task_plan")
+    {
+        return blocked(UnknownEffect);
+    }
+    if final_response {
+        return blocked(FinalResponseRecorded);
+    }
+    AutoResume::new(Eligible, remaining)
+}
+
 fn analyze(events: &[TraceEvent]) -> Option<Progress> {
     let begin = events
         .iter()
@@ -131,23 +424,41 @@ fn analyze(events: &[TraceEvent]) -> Option<Progress> {
     };
     let mut pending: Vec<Pending> = Vec::new();
     let mut approvals = HashMap::<String, String>::new();
+    let mut denied_calls = HashSet::new();
+    let mut started_effects = HashSet::new();
+    let mut writable_workers = HashSet::new();
+    let mut pending_merges = HashSet::new();
     let mut completed_tools = 0;
     let mut completed_steps = 0;
     let mut finished = false;
-    // Legacy traces and a crash before the original policy was persisted
-    // cannot prove that writes were authorized.
-    let mut read_only = true;
+    // The initial policy is emitted immediately after UserMessage. Legacy
+    // traces without it cannot establish write permission. Later policies
+    // narrow the ceiling and are never a fresh grant of stronger permission.
+    let mut permitted_mode = match tail.get(1).map(|event| &event.kind) {
+        Some(EventKind::TurnPolicy { mode }) => *mode,
+        _ => ExecutionMode::Plan,
+    };
     let mut previous_uncertainty = false;
     let mut verifier = false;
     let mut last_status = None;
-    for ev in tail {
+    for (index, ev) in tail.iter().enumerate() {
         match &ev.kind {
-            EventKind::TurnPolicy { mode } => read_only = *mode == ExecutionMode::Plan,
+            EventKind::TurnPolicy { mode } => {
+                permitted_mode = restrict_mode(permitted_mode, *mode);
+            }
             EventKind::RecoveryGuard {
                 uncertain,
                 read_only: guard,
             } => {
-                read_only |= *guard;
+                if *guard || *uncertain {
+                    permitted_mode = ExecutionMode::Plan;
+                } else if index <= 2
+                    || !matches!(tail[index - 1].kind, EventKind::TurnPolicy { .. })
+                {
+                    // Older recovery guards recorded only read_only. When the
+                    // prior effective mode is missing, do not infer Auto.
+                    permitted_mode = restrict_mode(permitted_mode, ExecutionMode::Ask);
+                }
                 previous_uncertainty |= *uncertain;
                 if *uncertain {
                     finished = false;
@@ -155,7 +466,6 @@ fn analyze(events: &[TraceEvent]) -> Option<Progress> {
             }
             EventKind::TurnResumed { uncertain, .. } => {
                 finished = false;
-                read_only |= *uncertain;
                 previous_uncertainty |= *uncertain;
                 last_status = None;
                 verifier = false;
@@ -187,6 +497,7 @@ fn analyze(events: &[TraceEvent]) -> Option<Progress> {
             } => {
                 if *decision == ApprovalDecision::Deny {
                     if let Some(id) = approvals.get(request_id) {
+                        denied_calls.insert(id.clone());
                         if let Some(p) = pending.iter_mut().find(|p| p.call.id == *id) {
                             p.denied = true;
                         }
@@ -194,11 +505,15 @@ fn analyze(events: &[TraceEvent]) -> Option<Progress> {
                 }
             }
             EventKind::ToolCallStarted { call } => {
+                if has_uncertain_side_effect(&call.name) && !denied_calls.contains(&call.id) {
+                    started_effects.insert(call.id.clone());
+                }
                 if let Some(p) = pending.iter_mut().find(|p| p.call.id == call.id) {
                     p.started = true;
                 }
             }
             EventKind::ToolCallCompleted { result } => {
+                started_effects.remove(&result.call_id);
                 if !result.ok
                     && result.content.starts_with("Interrupted after dispatch.")
                     && has_uncertain_side_effect(&result.tool_name)
@@ -209,6 +524,22 @@ fn analyze(events: &[TraceEvent]) -> Option<Progress> {
                     pending.remove(n);
                 }
                 completed_tools += 1;
+            }
+            EventKind::SubagentStarted {
+                subagent_id,
+                read_only,
+                ..
+            } if !*read_only => {
+                writable_workers.insert(subagent_id);
+            }
+            EventKind::SubagentCompleted { subagent_id, .. } => {
+                writable_workers.remove(subagent_id);
+            }
+            EventKind::WorkerMergePreview { subagent_id, .. } => {
+                pending_merges.insert(subagent_id);
+            }
+            EventKind::WorkerMergeCompleted { subagent_id, .. } => {
+                pending_merges.remove(subagent_id);
             }
             EventKind::VerifierStarted { .. } => verifier = true,
             EventKind::VerifierCompleted { .. } => verifier = false,
@@ -230,9 +561,18 @@ fn analyze(events: &[TraceEvent]) -> Option<Progress> {
     }
     let uncertain = previous_uncertainty
         || verifier
+        || !started_effects.is_empty()
+        || !writable_workers.is_empty()
+        || !pending_merges.is_empty()
         || pending
             .iter()
             .any(|p| p.started && !p.denied && has_uncertain_side_effect(&p.call.name));
+    let execution_mode = if uncertain {
+        ExecutionMode::Plan
+    } else {
+        permitted_mode
+    };
+    let read_only = execution_mode == ExecutionMode::Plan;
     let why = match last_status {
         Some(TurnStatus::BudgetExhausted) => "上轮达到运行预算",
         Some(TurnStatus::Aborted) => "上轮已停止",
@@ -241,7 +581,7 @@ fn analyze(events: &[TraceEvent]) -> Option<Progress> {
     };
     let message=format!("{why}。已记录 {completed_steps} 次模型回复和 {completed_tools} 项工具结果，另有 {} 项待核对。{}",
         pending.len(), if uncertain {"有操作已经开始但没有确认结果。继续时只读核查，请先核对现状，避免重复执行。"}
-        else if read_only {"继续时保持只读。"} else {"继续时保留已完成步骤，并沿用当前执行模式。"});
+        else if read_only {"继续时保持只读。"} else if execution_mode == ExecutionMode::Ask {"继续时保留已完成步骤，修改仍须逐项确认。"} else {"继续时保留已完成步骤，执行模式不超过原授权。"});
     let remaining_calls = pending.len();
     Some(Progress {
         prompt: prompt.clone(),
@@ -252,14 +592,175 @@ fn analyze(events: &[TraceEvent]) -> Option<Progress> {
             completed_tools,
             remaining_calls,
             last_event_id: tail.last()?.event_id.clone(),
-            read_only: read_only || uncertain,
+            read_only,
+            execution_mode,
             completed_steps,
+            auto_resume: auto_resume_from_trace(tail, uncertain),
         },
     })
 }
 
 pub fn inspect_interruption(events: &[TraceEvent]) -> Option<Interruption> {
     analyze(events).map(|p| p.details)
+}
+
+impl Interruption {
+    pub fn continuation_mode(&self, requested: ExecutionMode) -> ExecutionMode {
+        restrict_mode(self.execution_mode, requested)
+    }
+
+    pub fn mark_workspace_unverified(&mut self) {
+        if self.auto_resume.eligible {
+            self.auto_resume = AutoResume::new(
+                AutoResumeReason::WorkspaceUnverified,
+                self.auto_resume.remaining_steps,
+            );
+        }
+    }
+
+    /// Confirm the remaining allowance against the currently bound configuration.
+    /// Session accounting also includes earlier completed turns and auxiliary calls.
+    pub fn check_budget(&mut self, events: &[TraceEvent], max_steps: usize, max_cost_usd: f64) {
+        if !self.auto_resume.eligible {
+            return;
+        }
+        let remaining = self
+            .auto_resume
+            .remaining_steps
+            .min(max_steps.saturating_sub(dispatched_requests(latest_turn(events))));
+        let mut usage = Usage::default();
+        for event in events {
+            match &event.kind {
+                EventKind::LlmResponse {
+                    usage: recorded, ..
+                }
+                | EventKind::AuxiliaryUsageRecorded {
+                    usage: recorded, ..
+                } => usage.add(recorded),
+                _ => {}
+            }
+        }
+        let reason = if remaining == 0
+            || !max_cost_usd.is_finite()
+            || max_cost_usd <= 0.0
+            || !usage.estimated_cost_usd.is_finite()
+            || usage.estimated_cost_usd >= max_cost_usd
+        {
+            AutoResumeReason::BudgetExhausted
+        } else {
+            AutoResumeReason::Eligible
+        };
+        self.auto_resume = AutoResume::new(reason, remaining);
+    }
+
+    /// Confirm tracked local file observations. Missing evidence, changed bytes,
+    /// aliases or oversized files require a user decision before requesting a model.
+    /// Observations from other kinds of reads still require ordinary revalidation.
+    pub fn check_workspace(
+        &mut self,
+        events: &[TraceEvent],
+        policy: &SandboxPolicy,
+        checkpoint_root: &Path,
+    ) {
+        if !self.auto_resume.eligible {
+            return;
+        }
+        let reason = if events.last().map(|event| &event.event_id) != Some(&self.last_event_id) {
+            Err(AutoResumeReason::IncompleteEvidence)
+        } else {
+            confirm_read_versions(events, policy, checkpoint_root)
+        };
+        if let Err(reason) = reason {
+            self.auto_resume = AutoResume::new(reason, self.auto_resume.remaining_steps);
+        }
+    }
+}
+
+fn confirm_read_versions(
+    events: &[TraceEvent],
+    policy: &SandboxPolicy,
+    checkpoint_root: &Path,
+) -> std::result::Result<(), AutoResumeReason> {
+    use AutoResumeReason::{WorkspaceChanged, WorkspaceUnverified};
+    let mut proposed = HashMap::new();
+    let mut paths = HashSet::new();
+    for event in latest_turn(events) {
+        match &event.kind {
+            EventKind::LlmResponse { tool_calls, .. } => {
+                for call in tool_calls.iter().filter(|call| call.name == "read_file") {
+                    proposed.insert(call.id.as_str(), call.arguments["path"].as_str());
+                }
+            }
+            EventKind::ToolCallCompleted { result }
+                if result.ok && result.tool_name == "read_file" =>
+            {
+                let label = proposed
+                    .remove(result.call_id.as_str())
+                    .flatten()
+                    .ok_or(WorkspaceUnverified)?;
+                paths.insert(label);
+            }
+            _ => {}
+        }
+    }
+    if paths.is_empty() {
+        return Ok(());
+    }
+    if paths.len() > VERSION_FILES {
+        return Err(WorkspaceUnverified);
+    }
+    // Same durable index used by FileVersionTracker. The preview and timestamps
+    // are not consulted or exposed in recovery output.
+    let parent = checkpoint_root
+        .parent()
+        .ok_or(WorkspaceUnverified)?
+        .canonicalize()
+        .map_err(|_| WorkspaceUnverified)?;
+    let index = parent.join("file_versions.json");
+    let bytes = stable_read(&index, VERSION_FILE_BYTES).map_err(|_| WorkspaceUnverified)?;
+    let versions: Value = serde_json::from_slice(&bytes).map_err(|_| WorkspaceUnverified)?;
+    let mut remaining = VERSION_TOTAL_BYTES;
+    let mut checked = HashSet::new();
+    for label in paths {
+        let path = policy
+            .resolve_workspace_read_path(label)
+            .map_err(|_| WorkspaceChanged)?;
+        if !checked.insert(path.clone()) {
+            continue;
+        }
+        let key = if cfg!(windows) {
+            path.to_string_lossy().to_lowercase()
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        let expected = versions
+            .get(key.as_str())
+            .and_then(|entry| entry["digest"].as_str())
+            .ok_or(WorkspaceUnverified)?;
+        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                WorkspaceChanged
+            } else {
+                WorkspaceUnverified
+            }
+        })?;
+        if !metadata.is_file() || metadata.len() > VERSION_FILE_BYTES.min(remaining) {
+            return Err(WorkspaceUnverified);
+        }
+        remaining -= metadata.len();
+        let actual = lizi_sandbox::with_path_lock(&path, || {
+            anyhow::ensure!(
+                policy.resolve_workspace_read_path(label)? == path,
+                "file location changed"
+            );
+            stable_read(&path, metadata.len())
+        })
+        .map_err(|_| WorkspaceUnverified)?;
+        if file_digest(&actual) != expected {
+            return Err(WorkspaceChanged);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default, Serialize)]
@@ -588,6 +1089,53 @@ impl LiziRuntime {
         ))
     }
 
+    /// Exactly one evidence-checked continuation of an already-authorized live
+    /// read-only turn. This entry point is intentionally separate from explicit
+    /// continuation. Its caller must validate the original client authorization,
+    /// project, bound model, credentials and budget before entering it.
+    pub async fn continue_automatically_with_control(
+        &mut self,
+        mut opts: TurnOptions,
+        control: RunControl,
+    ) -> Result<TurnOutcome> {
+        let events = self.store.load_events(&self.session_id)?;
+        let mut info = inspect_interruption(&events).context("当前会话没有可接续的任务")?;
+        if self.last_event_id.as_ref() != Some(&info.last_event_id) || control.is_aborted() {
+            bail!("任务断点已变化或用户已停止，等待重新确认。");
+        }
+        info.check_budget(&events, self.budget.max_steps, self.budget.max_cost_usd);
+        let policy = self.sandbox.policy().clone();
+        let checkpoint_root = self.store.checkpoints_dir(&self.session_id);
+        let info = tokio::task::spawn_blocking(move || {
+            info.check_workspace(&events, &policy, &checkpoint_root);
+            info
+        })
+        .await?;
+        if control.is_aborted() {
+            bail!("用户已停止任务，等待重新确认。");
+        }
+        if !info.auto_resume.eligible {
+            bail!("{}", info.auto_resume.message);
+        }
+
+        let original_steps = self.budget.max_steps;
+        let original_compaction = self.autonomy.semantic_compaction;
+        let original_delegation = self.delegation_enabled;
+        self.budget.max_steps = info.auto_resume.remaining_steps;
+        self.autonomy.semantic_compaction = false;
+        self.delegation_enabled = false;
+        opts.execution_mode = ExecutionMode::Plan;
+        opts.verify_command = None;
+        // prepare_interrupted_calls writes RecoveryGuard under the same session
+        // turn lease before sending a model request. A second automatic restart
+        // will see that durable guard and be rejected.
+        let outcome = self.continue_turn_with_control(opts, control).await;
+        self.budget.max_steps = original_steps;
+        self.autonomy.semantic_compaction = original_compaction;
+        self.delegation_enabled = original_delegation;
+        outcome
+    }
+
     /// This method is reached only after an explicit resume or a safe read-only
     /// schedule recovery. No approval grants or active shell are carried over.
     pub async fn continue_turn_with_control(
@@ -600,11 +1148,7 @@ impl LiziRuntime {
         if self.last_event_id.as_ref() != Some(&p.details.last_event_id) {
             bail!("会话进度已经变化，请刷新后重试。");
         }
-        opts.execution_mode = if p.details.read_only || opts.execution_mode == ExecutionMode::Plan {
-            ExecutionMode::Plan
-        } else {
-            opts.execution_mode
-        };
+        opts.execution_mode = p.details.continuation_mode(opts.execution_mode);
         opts.images.clear();
         self.continuing_turn = true;
         let result = self.run_turn_with_control(p.prompt, opts, control).await;
@@ -631,9 +1175,23 @@ impl LiziRuntime {
         let Some(p) = analyze(&events) else {
             return Ok(());
         };
-        if p.details.read_only && self.continuing_turn && opts.execution_mode != ExecutionMode::Plan
-        {
-            bail!("当前断点只允许只读核对。")
+        if self.continuing_turn {
+            if p.details.continuation_mode(opts.execution_mode) != opts.execution_mode {
+                bail!("当前断点的原始授权不允许提高执行权限。")
+            }
+            // Reusing a RunControl must not carry approval grants from its
+            // interrupted turn. This runs under the exclusive session lease.
+            control.deny_pending_approvals();
+            control
+                .session_allowed_tools
+                .lock()
+                .map_err(|_| anyhow::anyhow!("审批状态不可用"))?
+                .clear();
+            // Preserve the effective ceiling before the RecoveryGuard. Even a
+            // crash between these two events cannot lose a narrowed permission.
+            self.emit(EventKind::TurnPolicy {
+                mode: opts.execution_mode,
+            })?;
         }
         self.emit(EventKind::RecoveryGuard {
             uncertain: p.details.uncertain,
@@ -661,10 +1219,8 @@ impl LiziRuntime {
                 && self.total_usage.estimated_cost_usd < self.budget.max_cost_usd
                 && self.budget.max_steps > 0
                 && approved_reads.iter().any(|spec| spec.name == call.name)
-                && matches!(
-                    call.name.as_str(),
-                    "read_file" | "search_files" | "read_artifact"
-                ) {
+                && locally_recoverable_read(&call.name)
+            {
                 if !item.started {
                     self.emit(EventKind::ToolCallStarted { call: call.clone() })?;
                 }
@@ -743,6 +1299,354 @@ mod tests {
             content: "test task".into(),
             attachments: vec![],
         })
+    }
+
+    fn plan_turn(limit: usize) -> Vec<TraceEvent> {
+        vec![
+            user(),
+            event(EventKind::TurnPolicy {
+                mode: ExecutionMode::Plan,
+            }),
+            event(EventKind::InferenceConfigured {
+                model: "fixture".into(),
+                api: "fixture".into(),
+                mode: "fixture".into(),
+                context_tokens: 1024,
+                step_limit: limit,
+                worker_model: None,
+                selection: None,
+            }),
+        ]
+    }
+
+    fn request(step: usize) -> TraceEvent {
+        event(EventKind::LlmRequestStarted {
+            step,
+            estimated_tokens: 10,
+            prefix_hash: "fixture".into(),
+        })
+    }
+
+    fn read_call() -> ToolCall {
+        ToolCall {
+            id: "read".into(),
+            name: "read_file".into(),
+            arguments: json!({"path":"fixture.txt"}),
+        }
+    }
+
+    fn response(calls: Vec<ToolCall>) -> TraceEvent {
+        event(EventKind::LlmResponse {
+            step: 1,
+            content: String::new(),
+            reasoning: None,
+            tool_calls: calls,
+            usage: Usage::default(),
+            latency_ms: 0,
+        })
+    }
+
+    fn read_receipt(call: &ToolCall) -> TraceEvent {
+        event(EventKind::ToolCallCompleted {
+            result: ToolResult {
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                ok: true,
+                total_bytes: 7,
+                content: "fixture".into(),
+                truncated: false,
+                artifact_id: None,
+                duration_ms: 0,
+            },
+        })
+    }
+
+    fn reason(events: &[TraceEvent]) -> AutoResumeReason {
+        inspect_interruption(events).unwrap().auto_resume.reason
+    }
+
+    #[test]
+    fn continuation_permission_never_exceeds_original_or_any_later_restriction() {
+        use ExecutionMode::{Ask, Auto, Plan};
+        for (original, request, expected) in [
+            (Auto, Auto, Auto),
+            (Auto, Ask, Ask),
+            (Auto, Plan, Plan),
+            (Ask, Auto, Ask),
+            (Ask, Ask, Ask),
+            (Ask, Plan, Plan),
+            (Plan, Auto, Plan),
+            (Plan, Ask, Plan),
+            (Plan, Plan, Plan),
+        ] {
+            let mut events = plan_turn(4);
+            events[1] = event(EventKind::TurnPolicy { mode: original });
+            let info = inspect_interruption(&events).unwrap();
+            assert_eq!(info.continuation_mode(request), expected);
+            assert_eq!(info.read_only, original == Plan);
+            assert_eq!(info.execution_mode, original);
+        }
+
+        let mut events = plan_turn(4);
+        events[1] = event(EventKind::TurnPolicy { mode: Auto });
+        events.push(event(EventKind::TurnPolicy { mode: Ask }));
+        let info = inspect_interruption(&events).unwrap();
+        assert_eq!(info.continuation_mode(Auto), Ask); // crash before guard
+        assert_eq!(info.auto_resume.reason, AutoResumeReason::AlreadyResumed);
+        events.push(event(EventKind::RecoveryGuard {
+            uncertain: false,
+            read_only: false,
+        }));
+        events.push(event(EventKind::TurnPolicy { mode: Auto })); // forged escalation
+        events.push(event(EventKind::RecoveryGuard {
+            uncertain: false,
+            read_only: false,
+        }));
+        assert_eq!(
+            inspect_interruption(&events)
+                .unwrap()
+                .continuation_mode(Auto),
+            Ask
+        );
+        events.push(event(EventKind::TurnPolicy { mode: Plan }));
+        events.push(event(EventKind::RecoveryGuard {
+            uncertain: false,
+            read_only: true,
+        }));
+        events.push(event(EventKind::TurnPolicy { mode: Auto }));
+        assert_eq!(
+            inspect_interruption(&events)
+                .unwrap()
+                .continuation_mode(Auto),
+            Plan
+        );
+        // A new user task has its own new, explicit authorization.
+        events.push(user());
+        events.push(event(EventKind::TurnPolicy { mode: Auto }));
+        assert_eq!(
+            inspect_interruption(&events)
+                .unwrap()
+                .continuation_mode(Auto),
+            Auto
+        );
+    }
+
+    #[test]
+    fn legacy_recovery_does_not_infer_missing_approval_permissions() {
+        use ExecutionMode::{Ask, Auto, Plan};
+        let mut events = plan_turn(4);
+        events[1] = event(EventKind::TurnPolicy { mode: Auto });
+        let mut old = events.clone();
+        old.remove(1); // older trace lost the original turn policy
+        old.push(event(EventKind::TurnPolicy { mode: Auto }));
+        assert_eq!(
+            inspect_interruption(&old).unwrap().continuation_mode(Auto),
+            Plan
+        );
+        let guard = event(EventKind::RecoveryGuard {
+            uncertain: false,
+            read_only: false,
+        });
+        events.push(guard.clone()); // old guard did not persist the resumed mode
+        assert_eq!(
+            inspect_interruption(&events)
+                .unwrap()
+                .continuation_mode(Auto),
+            Ask
+        );
+
+        let mut known_auto = plan_turn(4);
+        known_auto[1] = event(EventKind::TurnPolicy { mode: Auto });
+        known_auto.push(event(EventKind::TurnPolicy { mode: Auto }));
+        known_auto.push(guard);
+        assert_eq!(
+            inspect_interruption(&known_auto)
+                .unwrap()
+                .continuation_mode(Auto),
+            Auto
+        );
+        known_auto.push(event(EventKind::RecoveryGuard {
+            uncertain: true,
+            read_only: true,
+        }));
+        assert_eq!(
+            inspect_interruption(&known_auto)
+                .unwrap()
+                .continuation_mode(Auto),
+            Plan
+        );
+    }
+
+    #[test]
+    fn auto_resume_requires_a_read_only_turn_with_a_known_original_allowance() {
+        use AutoResumeReason::*;
+        assert_eq!(reason(&[user()]), IncompleteEvidence);
+        let mut events = plan_turn(3);
+        assert_eq!(reason(&events), Eligible);
+        assert_eq!(reason(&events[..2]), IncompleteEvidence);
+        events.push(request(1));
+        assert_eq!(reason(&events), UnknownProviderRequest);
+        let call = read_call();
+        events.push(response(vec![call.clone()]));
+        assert_eq!(reason(&events), Eligible); // never dispatched local read
+        events.push(event(EventKind::ToolCallStarted { call: call.clone() }));
+        assert_eq!(reason(&events), Eligible); // idempotent local read
+        events.push(read_receipt(&call));
+        let info = inspect_interruption(&events).unwrap();
+        assert_eq!(info.completed_tools, 1);
+        assert_eq!(info.remaining_calls, 0);
+        assert_eq!(info.auto_resume.remaining_steps, 2);
+        assert_eq!(info.auto_resume.reason, Eligible);
+        events.push(request(2));
+        assert_eq!(reason(&events), UnknownProviderRequest);
+        events.pop();
+        events.push(event(EventKind::RecoveryGuard {
+            uncertain: false,
+            read_only: true,
+        }));
+        assert_eq!(reason(&events), AlreadyResumed);
+        assert!(inspect_interruption(&events).is_some()); // explicit continuation persists
+
+        let mut ask = plan_turn(3);
+        ask[1] = event(EventKind::TurnPolicy {
+            mode: ExecutionMode::Ask,
+        });
+        assert_eq!(reason(&ask), NotReadOnly);
+        let mut finished = plan_turn(3);
+        finished.extend([request(1), response(vec![])]);
+        assert_eq!(reason(&finished), FinalResponseRecorded);
+    }
+
+    #[test]
+    fn auto_resume_does_not_replay_stopped_denied_or_budget_exhausted_work() {
+        use AutoResumeReason::*;
+        let base = plan_turn(2);
+        let mut events = base.clone();
+        events.push(event(EventKind::RunAborted {
+            reason: "user".into(),
+        }));
+        assert_eq!(reason(&events), UserStopped);
+        events = base.clone();
+        events.push(event(EventKind::BudgetGuardTriggered {
+            reason: "budget".into(),
+        }));
+        assert_eq!(reason(&events), BudgetExhausted);
+        events = plan_turn(1);
+        events.extend([request(1), response(vec![read_call()])]);
+        assert_eq!(reason(&events), BudgetExhausted);
+
+        events = base.clone();
+        let mut info = inspect_interruption(&events).unwrap();
+        info.check_budget(&events, 2, 0.0);
+        assert_eq!(info.auto_resume.reason, BudgetExhausted);
+
+        let call = read_call();
+        events.extend([
+            request(1),
+            response(vec![call.clone()]),
+            event(EventKind::ToolCallStarted { call: call.clone() }),
+            read_receipt(&call),
+        ]);
+        let mut info = inspect_interruption(&events).unwrap();
+        info.check_budget(&events, 1, 1.0);
+        assert_eq!(info.auto_resume.reason, BudgetExhausted);
+        if let EventKind::LlmResponse { usage, .. } = &mut events[4].kind {
+            usage.estimated_cost_usd = 0.5;
+        }
+        let mut info = inspect_interruption(&events).unwrap();
+        info.check_budget(&events, 2, 0.25);
+        assert_eq!(info.auto_resume.reason, BudgetExhausted);
+
+        events = base;
+        events.push(event(EventKind::ToolApprovalRequested {
+            request_id: "pending".into(),
+            call,
+            preview: None,
+        }));
+        assert_eq!(reason(&events), ApprovalRequired);
+        events.push(event(EventKind::ToolApprovalResolved {
+            request_id: "pending".into(),
+            decision: ApprovalDecision::Deny,
+        }));
+        assert_eq!(reason(&events), ApprovalDenied);
+    }
+
+    #[test]
+    fn auto_resume_guards_outstanding_auxiliary_requests_mutations_and_merges() {
+        use AutoResumeReason::*;
+        let mut events = plan_turn(4);
+        events.push(event(EventKind::AuxiliaryRequestStarted {
+            source: "compaction".into(),
+        }));
+        assert_eq!(reason(&events), UnknownProviderRequest);
+        events.push(event(EventKind::AuxiliaryUsageRecorded {
+            source: "compaction".into(),
+            usage: Usage::default(),
+        }));
+        assert_eq!(reason(&events), Eligible);
+        let mut call = read_call();
+        call.name = "apply_patch".into();
+        events.extend([request(1), response(vec![call.clone()])]);
+        assert_eq!(reason(&events), UnknownEffect);
+        assert!(!inspect_interruption(&events).unwrap().uncertain);
+        events.push(event(EventKind::ToolCallStarted { call }));
+        let info = inspect_interruption(&events).unwrap();
+        assert_eq!(info.auto_resume.reason, UnknownEffect);
+        assert!(info.uncertain && info.read_only);
+
+        let mut merge = plan_turn(4);
+        merge.push(event(EventKind::WorkerMergePreview {
+            subagent_id: "worker".into(),
+            artifact_id: "fixture".into(),
+            files: vec![],
+            conflicts: vec![],
+        }));
+        let info = inspect_interruption(&merge).unwrap();
+        assert_eq!(info.auto_resume.reason, UnknownEffect);
+        assert!(info.uncertain && info.read_only);
+    }
+
+    #[test]
+    fn auto_resume_rechecks_recorded_file_bytes_before_any_new_model_call() {
+        let root = std::env::temp_dir().join(new_id("lizi_auto_resume_versions"));
+        fs::create_dir_all(&root).unwrap();
+        let store = EventStore::default_in_workspace(&root).unwrap();
+        let checkpoint_root = store.checkpoints_dir("ses_fixture");
+        fs::create_dir_all(checkpoint_root.parent().unwrap()).unwrap();
+        fs::write(root.join("fixture.txt"), "original").unwrap();
+        let policy = SandboxPolicy::default_for_workspace(&root).unwrap();
+        let path = policy.resolve_workspace_read_path("fixture.txt").unwrap();
+        let key = if cfg!(windows) {
+            path.to_string_lossy().to_lowercase()
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        let versions = checkpoint_root.parent().unwrap().join("file_versions.json");
+        let mut events = plan_turn(4);
+        let call = read_call();
+        events.extend([
+            request(1),
+            response(vec![call.clone()]),
+            event(EventKind::ToolCallStarted { call: call.clone() }),
+            read_receipt(&call),
+        ]);
+        let inspect = || {
+            let mut info = inspect_interruption(&events).unwrap();
+            info.check_workspace(&events, &policy, &checkpoint_root);
+            info.auto_resume.reason
+        };
+        assert_eq!(inspect(), AutoResumeReason::WorkspaceUnverified);
+        fs::write(
+            &versions,
+            json!({(key): {"digest":file_digest(b"original")}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(inspect(), AutoResumeReason::Eligible);
+        fs::write(root.join("fixture.txt"), "manual edit").unwrap();
+        assert_eq!(inspect(), AutoResumeReason::WorkspaceChanged);
+        fs::remove_file(root.join("fixture.txt")).unwrap();
+        assert_eq!(inspect(), AutoResumeReason::WorkspaceChanged);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

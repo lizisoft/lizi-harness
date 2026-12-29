@@ -18,7 +18,13 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::path::{Path as FsPath, PathBuf};
 
-/// Keep background and worker traces behind their task-specific API.
+#[derive(Deserialize)]
+pub(super) struct ProjectBinding {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+/// Keep every direct session route in the same scope as the session lists.
 pub(super) async fn public_session_only(
     State(state): State<AppState>,
     request: Request,
@@ -28,6 +34,12 @@ pub(super) async fn public_session_only(
         return next.run(request).await;
     }
     let _lease = state.project_lease.read().await;
+    let Ok(Query(binding)) = Query::<ProjectBinding>::try_from_uri(request.uri()) else {
+        return api_error(StatusCode::BAD_REQUEST, "无效项目编号。");
+    };
+    if !state.project_id_matches(binding.project_id.as_deref()) {
+        return api_error(StatusCode::CONFLICT, "项目已切换，请重新打开会话。");
+    }
     let (mut parts, body) = request.into_parts();
     let Ok(Path(params)) =
         Path::<std::collections::HashMap<String, String>>::from_request_parts(&mut parts, &state)
@@ -41,18 +53,17 @@ pub(super) async fn public_session_only(
     let Ok(store) = state.current_store() else {
         return api_error(StatusCode::NOT_FOUND, "无法定位会话。");
     };
-    let is_internal = tokio::task::spawn_blocking({
+    let workspace = state.current_project_workspace();
+    let result = tokio::task::spawn_blocking({
+        let state = state.clone();
         let id = id.clone();
-        move || {
-            store
-                .load_meta(&id)
-                .is_some_and(|meta| meta.kind == lizi_protocol::SessionKind::Internal)
-        }
+        move || state.authorize_session(&store, workspace.as_deref(), &id)
     })
-    .await
-    .unwrap_or(false);
-    if is_internal {
-        return api_error(StatusCode::FORBIDDEN, "内部运行记录请从任务面板查看。");
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err((status, message))) => return api_error(status, message),
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
     next.run(Request::from_parts(parts, body)).await
 }
@@ -61,12 +72,16 @@ pub(super) async fn public_session_only(
 pub(super) struct ApproveToolReq {
     request_id: String,
     decision: ApprovalDecision,
+    #[serde(default)]
+    project_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct SessionsQuery {
     #[serde(default)]
     archived: bool,
+    #[serde(default)]
+    project_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +94,8 @@ pub(super) struct UpdateSessionReq {
 #[derive(Deserialize)]
 pub(super) struct SteerReq {
     prompt: String,
+    #[serde(default)]
+    project_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -284,6 +301,11 @@ pub(super) async fn apply_recovery(
     if active_runs.contains_key(&id) {
         return api_error(StatusCode::CONFLICT, "请先停止当前任务，再恢复历史版本");
     }
+    if let Err((status, message)) =
+        state.authorize_session(&store, workspace.as_ref().map(PathBuf::as_path), &id)
+    {
+        return api_error(status, message);
+    }
     let _turn = match store.try_turn_writer(&id) {
         Ok(guard) => guard,
         Err(error) => return api_error(StatusCode::CONFLICT, error.to_string()),
@@ -379,6 +401,10 @@ pub(super) async fn list_sessions(
     State(state): State<AppState>,
     Query(q): Query<SessionsQuery>,
 ) -> Response {
+    let _scope = state.project_lease.read().await;
+    if !state.project_id_matches(q.project_id.as_deref()) {
+        return api_error(StatusCode::CONFLICT, "项目已切换，请刷新会话列表。");
+    }
     let active_ws = state.current_project_workspace();
     let store = match state.current_store() {
         Ok(s) => s,
@@ -387,16 +413,29 @@ pub(super) async fn list_sessions(
     let state_for_filter = state.clone();
     match tokio::task::spawn_blocking(move || {
         let all = store.list_sessions()?;
-        Ok::<_, anyhow::Error>(state_for_filter.filter_sessions_for_scope(active_ws.as_deref(), all))
+        Ok::<_, anyhow::Error>(
+            state_for_filter.filter_sessions_for_scope(active_ws.as_deref(), all),
+        )
     })
     .await
     {
         Ok(Ok(scoped)) => {
+            let running_session_ids: Vec<_> = match state.active_runs.lock() {
+                Ok(runs) => scoped
+                    .iter()
+                    .filter(|s| runs.contains_key(&s.session_id))
+                    .map(|s| s.session_id.clone())
+                    .collect(),
+                Err(error) => {
+                    return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                }
+            };
             let filtered: Vec<_> = scoped
                 .into_iter()
                 .filter(|s| s.archived == q.archived)
                 .collect();
-            Json(json!({ "sessions": filtered })).into_response()
+            Json(json!({ "sessions": filtered, "running_session_ids": running_session_ids }))
+                .into_response()
         }
         Ok(Err(e)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -408,10 +447,19 @@ pub(super) async fn update_session(
     Path(id): Path<String>,
     Json(req): Json<UpdateSessionReq>,
 ) -> Response {
+    let _guard = match state.active_runs.lock() {
+        Ok(guard) => guard,
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
     let store = match state.current_store() {
         Ok(s) => s,
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
+    if let Err((status, message)) =
+        state.authorize_session(&store, state.current_project_workspace().as_deref(), &id)
+    {
+        return api_error(status, message);
+    }
     match store.update_meta(&id, req.title, req.archived, req.pinned) {
         Ok(meta) => Json(json!({ "ok": true, "meta": meta })).into_response(),
         Err(e) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
@@ -432,27 +480,35 @@ pub(super) async fn delete_session(
         Ok(s) => s,
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    match store.delete_session(&id) {
+    if let Err((status, message)) =
+        state.authorize_session(&store, state.current_project_workspace().as_deref(), &id)
+    {
+        return api_error(status, message);
+    }
+    match store.delete_session_if_idle(&id) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => api_error(StatusCode::CONFLICT, e.to_string()),
     }
 }
 
 pub(super) async fn abort_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    body: Option<Json<ProjectBinding>>,
 ) -> Response {
+    if !state.project_id_matches(
+        body.as_ref()
+            .and_then(|Json(binding)| binding.project_id.as_deref()),
+    ) {
+        return api_error(StatusCode::CONFLICT, "项目已切换，请重新打开会话。");
+    }
     let ctrl = state
         .active_runs
         .lock()
         .ok()
         .and_then(|g| g.get(&id).cloned());
-    if let Some(c) = ctrl {
-        c.abort();
-        Json(json!({ "ok": true, "aborted": true })).into_response()
-    } else {
-        Json(json!({ "ok": true, "aborted": false })).into_response()
-    }
+    let aborted = ctrl.is_some_and(|c| c.try_abort());
+    Json(json!({ "ok": true, "aborted": aborted })).into_response()
 }
 
 pub(super) async fn steer_session(
@@ -460,19 +516,21 @@ pub(super) async fn steer_session(
     Path(id): Path<String>,
     Json(req): Json<SteerReq>,
 ) -> Response {
+    if !state.project_id_matches(req.project_id.as_deref()) {
+        return api_error(StatusCode::CONFLICT, "项目已切换，请重新打开会话。");
+    }
     let ctrl = state
         .active_runs
         .lock()
         .ok()
         .and_then(|g| g.get(&id).cloned());
-    if let Some(c) = ctrl {
-        c.steer(req.prompt);
+    if req.prompt.trim().is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "插话内容不能为空。");
+    }
+    if ctrl.is_some_and(|c| c.try_steer(req.prompt)) {
         Json(json!({ "ok": true, "steered": true })).into_response()
     } else {
-        api_error(
-            StatusCode::CONFLICT,
-            "当前会话没有运行中的任务，已自动转为正常发送。",
-        )
+        api_error(StatusCode::CONFLICT, "任务已停止或正在交付，插话未发送。")
     }
 }
 
@@ -481,6 +539,9 @@ pub(super) async fn approve_tool(
     Path(id): Path<String>,
     Json(req): Json<ApproveToolReq>,
 ) -> Response {
+    if !state.project_id_matches(req.project_id.as_deref()) {
+        return api_error(StatusCode::CONFLICT, "项目已切换，请重新打开会话。");
+    }
     let ctrl = state
         .active_runs
         .lock()
@@ -505,24 +566,33 @@ pub(super) async fn get_session_events(
         Ok(s) => s,
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let running = state
-        .active_runs
-        .lock()
-        .is_ok_and(|runs| runs.contains_key(&id));
     let sid = id.clone();
     match tokio::task::spawn_blocking(move || {
         let events = store.load_events(&sid)?;
+        let control = state.active_runs.lock().map_err(|_| anyhow::anyhow!("会话状态暂不可用"))?.get(&sid).cloned();
+        let running = control.is_some();
+        let pending_approval_ids = control.as_ref().map(|control| control.pending_approval_ids()).unwrap_or_default();
         let interruption = if running {
             None
         } else {
-            lizi_runtime::inspect_interruption(&events)
+            lizi_runtime::inspect_interruption(&events).map(|mut interruption| {
+                if interruption.auto_resume.eligible {
+                    match SandboxPolicy::default_for_workspace(&state.effective_workspace()) {
+                        Ok(policy) => interruption.check_workspace(&events, &policy, &store.checkpoints_dir(&sid)),
+                        Err(_) => interruption.mark_workspace_unverified(),
+                    }
+                    let cfg = state.root_store.load_config();
+                    interruption.check_budget(&events, cfg.max_steps.max(1), cfg.max_cost_usd);
+                }
+                interruption
+            })
         };
-        Ok::<_, anyhow::Error>((events, interruption))
+        Ok::<_, anyhow::Error>((events, running, pending_approval_ids, interruption))
     })
     .await
     {
-        Ok(Ok((events, interruption))) => {
-            Json(json!({ "session_id": id, "events": events, "running": running, "interruption": interruption })).into_response()
+        Ok(Ok((events, running, pending_approval_ids, interruption))) => {
+            Json(json!({ "session_id": id, "events": events, "running": running, "pending_approval_ids": pending_approval_ids, "interruption": interruption })).into_response()
         }
         Ok(Err(e)) => api_error(StatusCode::NOT_FOUND, e.to_string()),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -534,10 +604,19 @@ pub(super) async fn fork_session(
     Path(id): Path<String>,
     Json(req): Json<ForkReq>,
 ) -> Response {
+    let _guard = match state.active_runs.lock() {
+        Ok(guard) => guard,
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
     let store = match state.current_store() {
         Ok(s) => s,
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
+    if let Err((status, message)) =
+        state.authorize_session(&store, state.current_project_workspace().as_deref(), &id)
+    {
+        return api_error(status, message);
+    }
     match store.fork_session(&id, req.from_event_id.as_deref()) {
         Ok((new_sid, head)) => Json(json!({
             "ok": true,
@@ -554,6 +633,9 @@ pub(super) async fn rewind_checkpoint(
     Path(id): Path<String>,
     Json(req): Json<RewindReq>,
 ) -> Response {
+    if state.current_project_workspace().is_none() {
+        return api_error(StatusCode::BAD_REQUEST, "当前为通用对话，无法恢复项目文件");
+    }
     let store = match state.current_store() {
         Ok(s) => s,
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -564,6 +646,11 @@ pub(super) async fn rewind_checkpoint(
     };
     if active_runs.contains_key(&id) {
         return api_error(StatusCode::CONFLICT, "请先停止当前任务，再回滚文件。");
+    }
+    if let Err((status, message)) =
+        state.authorize_session(&store, state.current_project_workspace().as_deref(), &id)
+    {
+        return api_error(status, message);
     }
     match rewind_session(&store, &id, &req.checkpoint_id) {
         Ok(restored) => Json(json!({

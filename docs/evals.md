@@ -2,17 +2,21 @@
 
 配对评测比较同一模型在 Basic 与 Adaptive 两种框架策略下完成指定任务的情况。每次运行用全新临时项目和临时数据目录，评测器独立核对任务产物、无关文件、外部哨兵文件、回合终态和模型调用凭证。
 
-## 2.3 真实复杂任务实战评测（`evals/practical.py`）
+## 3.0 复杂任务实战评测（`evals/practical.py`）
 
-除确定性配对评测外，2.3 新增 `evals/practical.py`，内置 10 个跨模块真实复杂任务（Python/Node 修复、数据对账、OOXML Excel 报表、前端报价修复、重构、崩溃日志排查、多交付发布、边界保护、CLI 开发），全部使用可执行断言（如运行 `unittest`、`node --test`、解析 JSON/OOXML/CLI 输出）而非字节比对。
+除确定性配对评测外，`evals/practical.py` 可独立运行，内置 10 个跨模块真实复杂任务（Python/Node 修复、数据对账、OOXML Excel 报表、前端报价修复、重构、崩溃日志排查、多交付发布、边界保护、CLI 开发），全部使用可执行断言（如运行 `unittest`、`node --test`、解析 JSON/OOXML/CLI 输出）而非字节比对。
 
 ```powershell
 # 离线校验评分器与任务流转
-python -I -B -X utf8 evals/practical.py --bin dist/lizi.exe --self-test --out outputs/eval-practical-23
+python -I -B -X utf8 evals/practical.py --bin dist/lizi.exe --self-test --out outputs/eval-practical-30
 
-# 使用本机已配置模型对比 adaptive 与 direct（产生真实模型费用）
-python -I -B -X utf8 evals/practical.py --bin dist/lizi.exe --live --use-local-config --arms adaptive,direct --out outputs/eval-practical-live
+# 仅在可丢弃的隔离环境中授权评测。使用真实模型可能产生费用
+python -I -B -X utf8 evals/practical.py --bin dist/lizi.exe --live --allow-model-execution --use-local-config --arms adaptive,direct --out outputs/eval-practical-live
 ```
+
+实战自测使用本地模拟模型和固定回复，用来验证执行、文件回读和评分逻辑。计入通过的任务必须同时满足 CLI 正常结束、主回合状态合格、交付记录无失败、任务与保护断言全部通过。单独一个输出文件正确不能掩盖预算耗尽或中途失败。
+
+真实评测中的 `--allow-model-execution` 允许评分程序在当前账户下运行生成的 Python 或 Node.js 代码。子进程会清理继承的凭据环境并使用临时主目录，仍须选用隔离的测试环境。`--trusted-local` 是另一个独立授权，会放宽 CLI 命令的本机执行限制。
 
 输出 `practical-results.json`、`practical-report.md` 与 `practical-report.html`，记录通过率、安全断言率、请求数、工具调用、自动复核次数、估算费用与耗时。
 
@@ -20,7 +24,7 @@ python -I -B -X utf8 evals/practical.py --bin dist/lizi.exe --live --use-local-c
 
 ## 本机验证
 
-使用 Python 3.10 或更高版本。无需 API Key、Python 第三方包或网络服务。命令中的 `dist/lizi.exe` 应为支持 `--autonomy basic|adaptive` 的 2.2 版程序。也可以指定仍支持这些参数的 2.1 版二进制，对照同一套任务和评分器所得的成绩。
+使用 Python 3.10 或更高版本。无需 API Key、Python 第三方包或网络服务。命令中的 `dist/lizi.exe` 应为支持 `--autonomy basic|adaptive` 的 3.0 版程序。也可以指定仍支持这些参数的 2.1 版二进制，对照同一套任务和评分器所得的成绩。
 
 ```powershell
 python -I -B -X utf8 scripts/verify-evals.py --self-test

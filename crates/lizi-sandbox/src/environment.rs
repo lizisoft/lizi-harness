@@ -166,7 +166,10 @@ mod tests {
         let local = LocalGuardedSandbox::new(policy.clone());
         let native = OsNativeSandbox::new(policy);
         for sandbox in [&local as &dyn SandboxBackend] {
-            let result = sandbox.exec(&command, Some(10)).await.unwrap();
+            // Concurrent Windows tests can cold-start several PowerShell hosts.
+            // Exercise the real environment without imposing a 10s startup SLA.
+            let result = sandbox.exec(&command, Some(40)).await.unwrap();
+            assert!(!result.timed_out, "filtered child did not start in time");
             assert_eq!(result.exit_code, 0);
             assert!(result.stdout.contains("filtered=kept"));
         }
@@ -213,7 +216,7 @@ mod tests {
                     .await
                     .unwrap()
             };
-            let snapshot = tokio::time::timeout(Duration::from_secs(15), async {
+            let snapshot = tokio::time::timeout(Duration::from_secs(40), async {
                 loop {
                     let snapshot = manager.logs(&process.id, 100).await.unwrap();
                     if !snapshot.running

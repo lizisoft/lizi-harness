@@ -231,8 +231,21 @@ async fn general_chat_stream_skips_configured_mcp_and_reports_its_terminal_statu
 #[tokio::test]
 async fn rewind_web_endpoint_blocks_active_runs_and_appends_audited_restore() {
     let temp = TestWorkspace::new();
-    let state = temp.app_state();
+    let store = EventStore::default_in_workspace(&temp.0).unwrap();
+    let state = AppState::from_workspace(&temp.0, store.clone(), "rewind-test".into());
+    *state.active_workspace.write().unwrap() = Some(temp.0.clone());
     let session_id = new_id("session");
+    let start = TraceEvent::new(
+        &session_id,
+        None,
+        EventKind::SessionStarted {
+            provider: "mock".into(),
+            model: "mock".into(),
+            workspace: temp.0.to_string_lossy().into_owned(),
+            forked_from: None,
+        },
+    );
+    store.append(&start).unwrap();
     let file = temp.0.join("document.txt");
     fs::write(&file, "before edit").unwrap();
     let checkpoint_id = CheckpointManager::new(state.root_store.checkpoints_dir(&session_id))
@@ -240,7 +253,7 @@ async fn rewind_web_endpoint_blocks_active_runs_and_appends_audited_restore() {
         .unwrap();
     let snapshot = TraceEvent::new(
         &session_id,
-        None,
+        Some(start.event_id.clone()),
         EventKind::CheckpointCreated {
             checkpoint_id: checkpoint_id.clone(),
             path: "document.txt".into(),
@@ -262,7 +275,7 @@ async fn rewind_web_endpoint_blocks_active_runs_and_appends_audited_restore() {
     let busy = rewind_checkpoint(State(state.clone()), Path(session_id.clone()), request()).await;
     assert_eq!(busy.status(), StatusCode::CONFLICT);
     assert_eq!(fs::read_to_string(&file).unwrap(), "after edit");
-    assert_eq!(state.root_store.load_events(&session_id).unwrap().len(), 1);
+    assert_eq!(state.root_store.load_events(&session_id).unwrap().len(), 2);
 
     state.active_runs.lock().unwrap().remove(&session_id);
     let restored =
@@ -271,13 +284,13 @@ async fn rewind_web_endpoint_blocks_active_runs_and_appends_audited_restore() {
     assert_eq!(fs::read_to_string(&file).unwrap(), "before edit");
     let events = state.root_store.load_events(&session_id).unwrap();
     let recorded = events.last().unwrap();
-    assert_eq!(events.len(), 3);
-    assert_eq!(events[1].parent_id.as_ref(), Some(&snapshot.event_id));
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[2].parent_id.as_ref(), Some(&snapshot.event_id));
     assert!(
-        matches!(&events[1].kind,EventKind::CheckpointCreated{checkpoint_id:new_id,path,reason}
+        matches!(&events[2].kind,EventKind::CheckpointCreated{checkpoint_id:new_id,path,reason}
         if new_id!=&checkpoint_id && path=="document.txt" && reason==&format!("recovery: {checkpoint_id}"))
     );
-    assert_eq!(recorded.parent_id.as_ref(), Some(&events[1].event_id));
+    assert_eq!(recorded.parent_id.as_ref(), Some(&events[2].event_id));
     assert!(matches!(&recorded.kind, EventKind::CheckpointRewound {
         checkpoint_id: id, restored_files: 1,
     } if id == &checkpoint_id));
@@ -302,6 +315,69 @@ async fn closing_sse_denies_pending_approval_without_aborting_the_turn() {
         ApprovalDecision::Deny
     );
     assert!(!control.is_aborted());
+}
+
+#[tokio::test]
+async fn detached_snapshot_client_allows_resolution_then_rejects_late_decisions() {
+    let (trace, source) = broadcast::channel(1);
+    let (client, stream) = mpsc::channel(1);
+    let control = RunControl::new();
+    let first = control.register_approval("first");
+    let expired = control.register_approval("expired");
+    drop(stream);
+    let forwarder = tokio::spawn(forward_reconnectable(
+        source,
+        client,
+        control.clone(),
+        Duration::from_millis(100),
+    ));
+    tokio::task::yield_now().await;
+    assert_eq!(trace.receiver_count(), 1);
+    assert_eq!(control.pending_approval_ids().len(), 2);
+    assert!(control.resolve_approval("first", ApprovalDecision::AllowOnce));
+    assert_eq!(first.await.unwrap(), ApprovalDecision::AllowOnce);
+    assert!(!control.resolve_approval("first", ApprovalDecision::AllowSession));
+    tokio::time::timeout(Duration::from_secs(3), forwarder)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(trace.receiver_count(), 0);
+    assert!(expired.await.is_err());
+    assert!(!control.resolve_approval("expired", ApprovalDecision::AllowOnce));
+    assert!(!control.is_aborted());
+}
+
+#[tokio::test]
+async fn lagged_snapshot_stream_instructs_client_to_resync_without_replaying_approvals() {
+    let (trace, source) = broadcast::channel(1);
+    let (client, mut stream) = mpsc::channel(1);
+    let control = RunControl::new();
+    let approval = control.register_approval("pending");
+    for message in ["first", "second"] {
+        trace
+            .send(TraceEvent::new(
+                "session",
+                None,
+                EventKind::Error {
+                    message: message.into(),
+                },
+            ))
+            .unwrap();
+    }
+    let forwarder = tokio::spawn(forward_reconnectable(
+        source,
+        client,
+        control.clone(),
+        Duration::from_secs(2),
+    ));
+    assert!(tokio::time::timeout(Duration::from_secs(1), stream.recv())
+        .await
+        .unwrap()
+        .is_some());
+    assert!(control.resolve_approval("pending", ApprovalDecision::Deny));
+    assert_eq!(approval.await.unwrap(), ApprovalDecision::Deny);
+    drop(trace);
+    forwarder.await.unwrap();
 }
 
 #[tokio::test]
@@ -784,6 +860,27 @@ async fn git_diff_omits_private_store_files_and_hard_links_from_working_tree_and
 }
 
 #[tokio::test]
+async fn switching_after_recovery_waits_for_a_refresh_but_never_queues_behind_approval() {
+    let temp = TestWorkspace::new();
+    let state = temp.app_state();
+    let refresh = state.project_lease.read().await;
+    let (guard, ()) = tokio::join!(state.change_scope(), async move {
+        tokio::task::yield_now().await;
+        drop(refresh);
+    });
+    drop(guard.expect("a short history refresh must not produce a spurious 409"));
+
+    let _live = state.project_lease.read().await;
+    state
+        .active_runs
+        .lock()
+        .unwrap()
+        .insert("awaiting".into(), RunControl::new());
+    let attempt = tokio::time::timeout(Duration::from_millis(150), state.change_scope()).await;
+    assert!(matches!(attempt, Ok(Err(()))));
+}
+
+#[tokio::test]
 async fn workspace_session_isolation_and_projects_tree_payload() {
     let temp = TestWorkspace::new();
     let app_root = temp.0.join("app_root");
@@ -846,7 +943,11 @@ async fn workspace_session_isolation_and_projects_tree_payload() {
     assert_eq!(proj_ids, vec!["ses_project"]);
 
     // /api/sessions in General Chat only returns ses_general.
-    let res = send(&router, request(Method::GET, "/api/sessions?archived=false", None)).await;
+    let res = send(
+        &router,
+        request(Method::GET, "/api/sessions?archived=false", None),
+    )
+    .await;
     let body = read_json(res).await;
     let listed: Vec<_> = body["sessions"]
         .as_array()
@@ -867,7 +968,11 @@ async fn workspace_session_isolation_and_projects_tree_payload() {
     )
     .await;
     assert_eq!(res.status(), StatusCode::OK);
-    let res = send(&router, request(Method::GET, "/api/sessions?archived=false", None)).await;
+    let res = send(
+        &router,
+        request(Method::GET, "/api/sessions?archived=false", None),
+    )
+    .await;
     let body = read_json(res).await;
     let listed: Vec<_> = body["sessions"]
         .as_array()
@@ -893,7 +998,11 @@ async fn workspace_session_isolation_and_projects_tree_payload() {
         .collect();
     assert_eq!(gen_ids_after, vec!["ses_general"]);
 
-    let res = send(&router, request(Method::GET, "/api/sessions?archived=false", None)).await;
+    let res = send(
+        &router,
+        request(Method::GET, "/api/sessions?archived=false", None),
+    )
+    .await;
     let body = read_json(res).await;
     let listed_after: Vec<_> = body["sessions"]
         .as_array()
@@ -930,6 +1039,404 @@ async fn workspace_session_isolation_and_projects_tree_payload() {
         .collect();
     assert_eq!(readded_proj_ids, vec!["ses_project"]);
     assert_eq!(body["projects"][0]["total_sessions"].as_u64(), Some(1));
+}
+
+#[tokio::test]
+async fn direct_session_ids_and_live_controls_respect_shared_store_scope() {
+    let temp = TestWorkspace::new();
+    let app_root = temp.0.join("app_root");
+    let store = EventStore::default_in_workspace(&app_root).unwrap();
+    let state = AppState::from_workspace(&app_root, store.clone(), "shared-scope".into());
+    let router = build_router(state.clone());
+    let added = send(
+        &router,
+        request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({"path":app_root,"name":"Root"})),
+        ),
+    )
+    .await;
+    assert_eq!(added.status(), StatusCode::OK);
+    let project_id = read_json(added).await["active_project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let select = |project_id| {
+        request(
+            Method::POST,
+            "/api/projects/select",
+            Some(json!({"project_id":project_id})),
+        )
+    };
+    assert_eq!(
+        send(&router, select(None::<&str>)).await.status(),
+        StatusCode::OK
+    );
+
+    // Both actual paths use a different spelling from the canonical workspace.
+    // No metadata file is required for scope or kind to be derived from a trace.
+    for (id, workspace) in [
+        (
+            "general",
+            state.general_workspace.join("..").join("scratch"),
+        ),
+        ("project", app_root.join("..").join("app_root")),
+    ] {
+        store
+            .append(&TraceEvent::new(
+                id,
+                None,
+                EventKind::SessionStarted {
+                    provider: "mock".into(),
+                    model: "demo".into(),
+                    workspace: workspace.to_string_lossy().into_owned(),
+                    forked_from: None,
+                },
+            ))
+            .unwrap();
+        fs::remove_file(store.meta_path(id)).unwrap();
+    }
+    // A duplicate SessionStarted must never transfer a chat between scopes.
+    let first = store.load_events("project").unwrap()[0].event_id.clone();
+    store
+        .append(&TraceEvent::new(
+            "project",
+            Some(first),
+            EventKind::SessionStarted {
+                provider: "mock".into(),
+                model: "demo".into(),
+                workspace: state.general_workspace.to_string_lossy().into_owned(),
+                forked_from: None,
+            },
+        ))
+        .unwrap();
+    let old_scratch = temp.0.join("old-portable").join(".lizi").join("scratch");
+    store
+        .append(&TraceEvent::new(
+            "migrated-general",
+            None,
+            EventKind::SessionStarted {
+                provider: "mock".into(),
+                model: "demo".into(),
+                workspace: old_scratch.to_string_lossy().into_owned(),
+                forked_from: None,
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        send(
+            &router,
+            request(Method::GET, "/api/sessions/migrated-general/events", None)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let general_ctrl = RunControl::new();
+    let project_ctrl = RunControl::new();
+    let general_approval = general_ctrl.register_approval("general-request");
+    let mut project_approval = project_ctrl.register_approval("project-request");
+    state.active_runs.lock().unwrap().extend([
+        ("general".to_owned(), general_ctrl),
+        ("project".to_owned(), project_ctrl),
+    ]);
+
+    let list = send(
+        &router,
+        request(Method::GET, "/api/sessions?project_id=", None),
+    )
+    .await;
+    let data = read_json(list).await;
+    assert_eq!(data["running_session_ids"], json!(["general"]));
+    let history = send(
+        &router,
+        request(
+            Method::GET,
+            "/api/sessions/general/events?project_id=",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(history.status(), StatusCode::OK);
+    let history = read_json(history).await;
+    assert_eq!(history["pending_approval_ids"], json!(["general-request"]));
+    assert_eq!(history["running"], true);
+
+    for (method, suffix, body) in [
+        (Method::GET, "/events", None),
+        (Method::PATCH, "", Some(json!({"title":"wrong"}))),
+        (Method::DELETE, "", None),
+        (Method::POST, "/fork", Some(json!({}))),
+        (Method::GET, "/recovery", None),
+        (Method::POST, "/recovery/preview", Some(json!({}))),
+        (
+            Method::POST,
+            "/recovery",
+            Some(json!({"mode":"conversation","head_event_id":"stale"})),
+        ),
+        (
+            Method::POST,
+            "/rewind",
+            Some(json!({"checkpoint_id":"unused"})),
+        ),
+        (Method::POST, "/abort", None),
+        (Method::POST, "/steer", Some(json!({"prompt":"wrong"}))),
+        (
+            Method::POST,
+            "/approve",
+            Some(json!({"request_id":"project-request","decision":"allow_once"})),
+        ),
+    ] {
+        let path = format!("/api/sessions/project{suffix}");
+        assert_eq!(
+            send(&router, request(method, &path, body)).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    assert!(matches!(
+        project_approval.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    assert_eq!(store.load_events("project").unwrap().len(), 2);
+    assert_ne!(store.load_meta("project").unwrap().title, "wrong");
+    assert_eq!(
+        send(
+            &router,
+            request(
+                Method::GET,
+                &format!("/api/sessions?project_id={project_id}"),
+                None
+            )
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        send(
+            &router,
+            request(
+                Method::GET,
+                &format!("/api/sessions/general/events?project_id={project_id}"),
+                None
+            )
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(send(&router, request(Method::POST, "/api/sessions/general/approve", Some(json!({"request_id":"general-request","decision":"allow_once","project_id":project_id})))).await.status(), StatusCode::CONFLICT);
+    drop(general_approval);
+    state.active_runs.lock().unwrap().remove("general");
+    assert_eq!(
+        send(&router, select(Some(project_id.as_str())))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &router,
+            request(Method::GET, "/api/sessions/general/events", None)
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(
+            &router,
+            request(Method::GET, "/api/sessions/migrated-general/events", None)
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let history = send(
+        &router,
+        request(Method::GET, "/api/sessions/project/events", None),
+    )
+    .await;
+    assert_eq!(
+        read_json(history).await["pending_approval_ids"],
+        json!(["project-request"])
+    );
+    assert_eq!(
+        send(
+            &router,
+            request(
+                Method::POST,
+                "/api/sessions/project/abort?project_id=",
+                None
+            )
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    state.active_runs.lock().unwrap().remove("project");
+    let foreign_turn = store.try_turn_writer("project").unwrap();
+    assert_eq!(
+        send(
+            &router,
+            request(Method::DELETE, "/api/sessions/project", None)
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.load_events("project").unwrap().len(), 2);
+    drop(foreign_turn);
+    let history = send(
+        &router,
+        request(Method::GET, "/api/sessions/project/events", None),
+    )
+    .await;
+    assert_eq!(read_json(history).await["pending_approval_ids"], json!([]));
+    let fork = send(
+        &router,
+        request(Method::POST, "/api/sessions/project/fork", Some(json!({}))),
+    )
+    .await;
+    assert_eq!(fork.status(), StatusCode::OK);
+    let fork_id = read_json(fork).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        send(
+            &router,
+            request(
+                Method::GET,
+                &format!("/api/sessions/{fork_id}/events"),
+                None
+            )
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(send(&router, select(None)).await.status(), StatusCode::OK);
+    assert_eq!(
+        send(
+            &router,
+            request(
+                Method::GET,
+                &format!("/api/sessions/{fork_id}/events"),
+                None
+            )
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&router, select(Some(project_id.as_str())))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &router,
+            request(Method::DELETE, &format!("/api/sessions/{fork_id}"), None)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert!(store.load_events(&fork_id).is_err());
+}
+
+#[tokio::test]
+async fn project_registration_uses_directory_identity_and_preserves_legacy_traces() {
+    let temp = TestWorkspace::new();
+    let app_root = temp.0.join("app_root");
+    let project_a = temp.0.join("a");
+    let project_b = temp.0.join("b");
+    fs::create_dir_all(&project_a).unwrap();
+    fs::create_dir_all(&project_b).unwrap();
+    let store = EventStore::default_in_workspace(&app_root).unwrap();
+    let state = AppState::from_workspace(&app_root, store, "legacy-scope".into());
+    let router = build_router(state);
+    let add = |path: &std::path::Path| {
+        request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({"path":path,"name":"Same name"})),
+        )
+    };
+    let first = read_json(send(&router, add(&project_a)).await).await;
+    let alias = read_json(send(&router, add(&project_a.join("..").join("a"))).await).await;
+    assert_eq!(first["active_project_id"], alias["active_project_id"]);
+    let second = read_json(send(&router, add(&project_b)).await).await;
+    assert_ne!(first["active_project_id"], second["active_project_id"]);
+    assert_eq!(second["projects"].as_array().unwrap().len(), 2);
+
+    // Dedicated project stores can contain old traces lacking a workspace or
+    // traces whose old workspace has since been moved. No migration deletes them.
+    let project_store = EventStore::default_in_workspace(project_b).unwrap();
+    let old = temp.0.join("no-longer-there");
+    for (id, workspace) in [
+        ("relative-legacy", ".".to_owned()),
+        ("moved-legacy", old.to_string_lossy().into_owned()),
+    ] {
+        project_store
+            .append(&TraceEvent::new(
+                id,
+                None,
+                EventKind::SessionStarted {
+                    provider: "mock".into(),
+                    model: "demo".into(),
+                    workspace,
+                    forked_from: None,
+                },
+            ))
+            .unwrap();
+        fs::remove_file(project_store.meta_path(id)).unwrap();
+        assert_eq!(
+            send(
+                &router,
+                request(Method::GET, &format!("/api/sessions/{id}/events"), None)
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+    }
+    let listed = read_json(send(&router, request(Method::GET, "/api/sessions", None)).await).await;
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn legacy_internal_trace_without_metadata_cannot_be_opened_as_chat() {
+    let temp = TestWorkspace::new();
+    let app_root = temp.0.join("lizi_eval_legacy");
+    let store = EventStore::default_in_workspace(&app_root).unwrap();
+    let state = AppState::from_workspace(&app_root, store.clone(), "legacy-internal".into());
+    store
+        .append(&TraceEvent::new(
+            "legacy-internal",
+            None,
+            EventKind::SessionStarted {
+                provider: "mock".into(),
+                model: "demo".into(),
+                workspace: state.general_workspace.to_string_lossy().into_owned(),
+                forked_from: None,
+            },
+        ))
+        .unwrap();
+    fs::remove_file(store.meta_path("legacy-internal")).unwrap();
+    let router = build_router(state);
+    let denied = send(
+        &router,
+        request(Method::GET, "/api/sessions/legacy-internal/events", None),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(store.load_events("legacy-internal").unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1013,7 +1520,10 @@ async fn trusted_local_mode_persists_globally_across_saves_switches_and_restart(
     )
     .await;
     assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(read_json(res).await["config"]["sandbox_mode"], "trusted_local");
+    assert_eq!(
+        read_json(res).await["config"]["sandbox_mode"],
+        "trusted_local"
+    );
 
     // Survives switching to proj_a.
     let res = send(
@@ -1030,9 +1540,17 @@ async fn trusted_local_mode_persists_globally_across_saves_switches_and_restart(
     assert_eq!(read_json(res).await["mode"], "trusted_local");
 
     // Survives simulated app restart (brand new AppState from disk).
-    let restarted = AppState::from_workspace(&app_root, EventStore::default_in_workspace(&app_root).unwrap(), "restart".into());
+    let restarted = AppState::from_workspace(
+        &app_root,
+        EventStore::default_in_workspace(&app_root).unwrap(),
+        "restart".into(),
+    );
     let restarted_router = build_router(restarted);
-    let res = send(&restarted_router, request(Method::GET, "/api/execution", None)).await;
+    let res = send(
+        &restarted_router,
+        request(Method::GET, "/api/execution", None),
+    )
+    .await;
     assert_eq!(read_json(res).await["mode"], "trusted_local");
 
     // Can explicitly revert back to os_native.
@@ -1047,5 +1565,8 @@ async fn trusted_local_mode_persists_globally_across_saves_switches_and_restart(
     .await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(read_json(res).await["mode"], "os_native");
-    assert_eq!(root_store.load_config().sandbox_mode, lizi_protocol::SandboxMode::OsNative);
+    assert_eq!(
+        root_store.load_config().sandbox_mode,
+        lizi_protocol::SandboxMode::OsNative
+    );
 }

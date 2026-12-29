@@ -121,8 +121,8 @@ async function check() {
   await panel.locator('input[placeholder*="引用标识"]').fill(citation);
   await button('定位引用').click();
   await panel.locator('.lib-notice').filter({hasText: '已定位引用'}).waitFor();
-  page.once('dialog', dialog => dialog.accept());
   await button('移除索引').click();
+  await page.locator('.confirm-dialog [data-confirm="ok"]').click();
   await panel.locator('.lib-notice').filter({hasText: '已移除文档索引'}).waitFor();
   assert(fs.existsSync(path.join(project, '资料', '退货规则.md')));
   assert.deepEqual((await api('library?project_id=quick')).documents, []);

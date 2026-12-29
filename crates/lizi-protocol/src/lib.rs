@@ -523,6 +523,9 @@ pub enum EventKind {
         checkpoint_id: String,
         restored_files: usize,
     },
+    AuxiliaryRequestStarted {
+        source: String,
+    },
     AuxiliaryUsageRecorded {
         source: String,
         usage: Usage,
@@ -536,6 +539,9 @@ pub enum EventKind {
     },
     RunAborted {
         reason: String,
+    },
+    DeliveryReport {
+        report: Value,
     },
     TurnCompleted {
         #[serde(default)]

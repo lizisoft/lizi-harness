@@ -86,7 +86,13 @@ def check_external_revision(checks):
         (workspace / "fixture.json").write_text('{"manual":true}', encoding="utf-8")
         return DONE
 
-    events = local_run(checks, workspace, [tool("edit", "apply_patch", path="fixture.json", full_content='{"agent":false}'), change_on_disk])
+    events = local_run(checks, workspace, [tool("edit", "apply_patch", path="fixture.json", full_content='{"agent":false}'), change_on_disk],
+                       expected="partial", expected_exit=6)
+    delivery, = events_of(events, "delivery_report")
+    require(delivery["report"]["status"] == "partial" and
+            any(entry["path"] == "fixture.json" and entry["state"] == "stale"
+                for entry in delivery["report"]["files"]),
+            "delivery did not flag stale write evidence")
     result, = reports(events)
     require(result["status"] == "stale" and any(check["status"] == "stale" for check in result["checks"]),
             "external revision did not invalidate write evidence")

@@ -69,9 +69,9 @@ async function start(){
   for(const key of ['HOME','USERPROFILE','LOCALAPPDATA','APPDATA'])env[key]=root;
   app=spawn(bin,['--workspace',root,'ui','--port','0'],{env,cwd:root,stdio:'ignore',windowsHide:true});
   for(let i=0;i<140;i++){
-    try{const ep=JSON.parse(fs.readFileSync(path.join(root,'.lizi','studio-endpoint.json'),'utf8'));origin='http://127.0.0.1:'+ep.port;if((await api('health')).version==='2.3.0')break;}catch{}await delay(100);
+    try{const ep=JSON.parse(fs.readFileSync(path.join(root,'.lizi','studio-endpoint.json'),'utf8'));origin='http://127.0.0.1:'+ep.port;if((await api('health')).version==='3.0.0')break;}catch{}await delay(100);
   }
-  assert.equal((await api('health')).version,'2.3.0');
+  assert.equal((await api('health')).version,'3.0.0');
   browser=await chromium.launch({headless:true,executablePath:process.env.LIZI_TEST_BROWSER||undefined});
   page=await browser.newPage({viewport:{width:1360,height:900}});
   await page.route('**/*',r=>r.request().url().startsWith(origin+'/')?r.continue():r.abort());
@@ -130,7 +130,9 @@ async function start(){
   const receipt=await api('office/read',{project_id:'demo',path:'报价单修订.docx'});
   assert(receipt.document.paragraphs[2].text.includes('24'));
   await btn('#officeRoot','查看记录与恢复').click();await loc('#btnCheckpointsMenu').click();await loc('.recovery-open').click();
-  page.once('dialog',d=>d.accept());await loc('.recovery-confirm:enabled').click();await loc('.recovery-dialog').waitFor({state:'hidden'});
+  await loc('.recovery-confirm:enabled').click();
+  await loc('.confirm-dialog [data-confirm="ok"]').click();
+  await loc('.recovery-dialog').waitFor({state:'hidden'});
   assert(!fs.existsSync(revised));assert.deepEqual(fs.readFileSync(file),original);
   const preview=await api('office/preview',{project_id:'demo',operation:'office_compose',arguments:{sources:['报价单.docx'],path:'汇总.xlsx'}});
   const confirm={project_id:'demo',confirm:true,review_id:preview.review_id};

@@ -33,6 +33,7 @@ class Element {
   set innerHTML(value) { this.html = value; this.children = []; this.selectors.clear(); }
   setAttribute(name, value) { this.attributes.set(name, value); }
   appendChild(child) { this.children.push(child); }
+  append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
   contains(node) {
     return this === node || [...this.children, ...this.selectors.values()].some((child) => child.contains(node));
@@ -78,6 +79,7 @@ assert.notEqual(bootStart, -1);
 function loadApp(responses = {}) {
   const elements = new Map();
   const storage = new Map();
+  const tabStorage = new Map();
   const requests = [];
   const getElementById = (id) => {
     if (!elements.has(id)) elements.set(id, new Element('div'));
@@ -102,15 +104,20 @@ function loadApp(responses = {}) {
     };
   })();`;
   const context = {
-    document: { createElement: (tag) => new Element(tag), getElementById, querySelector: () => null, querySelectorAll: () => [] },
+    document: { createElement: (tag) => new Element(tag), getElementById, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {}, visibilityState: 'visible', hasFocus: () => true },
     fetch,
     TextDecoder,
     URL,
+    AbortController,
     AbortSignal,
-    localStorage: { setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) },
+    localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) },
+    sessionStorage: { getItem: (key) => tabStorage.get(key) ?? null, setItem: (key, value) => tabStorage.set(key, value), removeItem: (key) => tabStorage.delete(key) },
+    addEventListener() {},
+    removeEventListener() {},
     clearTimeout() {},
     setTimeout() {},
   };
+  context.window = context;
   const app = vm.runInNewContext(script.slice(0, bootStart) + expose, context);
   assert.equal('config' in context, false);
   return { app, getElementById, requests, storage };
@@ -181,6 +188,44 @@ test('approval distinguishes failed previews, empty new files and unchanged cont
   assert.match(error.innerHTML, /data-decision="deny"/);
 });
 
+test('restores only server-confirmed pending approvals as interactive cards', () => {
+  const { app, getElementById } = loadApp();
+  const request = request_id => ({ kind: { type: 'tool_approval_requested', request_id, call: { name: 'apply_patch', arguments: {} } } });
+  app.session.id='live';
+  app.session.events=[
+    { kind: { type: 'user_message', content: '调整文件' } },
+    request('resolved'),
+    { kind: { type: 'tool_approval_resolved', request_id: 'resolved', decision: 'deny' } },
+    request('expired'),
+    request('pending'),
+  ];
+  const readCards=()=>getElementById('timeline').querySelector('.timeline-inner').children.filter(card=>card.className==='approval-card');
+  app.timeline.renderTimeline(true,['pending']);
+  const [resolved,expired,pending]=readCards();
+  assert.equal(resolved.querySelector('.approval-status').textContent,'已拒绝');
+  assert.doesNotMatch(resolved.innerHTML,/data-decision=/);
+  assert.doesNotMatch(expired.innerHTML,/data-decision=/);
+  assert.match(expired.innerHTML,/审批已结束或失效/);
+  assert.match(pending.innerHTML,/data-decision="allow_once"/);
+  app.timeline.renderTimeline(false,['pending']);
+  assert(readCards().every(card=>!card.innerHTML.includes('data-decision=')));
+});
+
+test('reconciles a dropped approval response without repeating the approval POST', async () => {
+  const {app,requests}=loadApp({
+    '/api/sessions/live/approve':()=>{throw new Error('connection lost');},
+    '/api/sessions/live/events?project_id=':{session_id:'live',running:false,pending_approval_ids:[],events:[
+      {kind:{type:'tool_approval_resolved',request_id:'pending',decision:'allow_once'}},
+    ]},
+  });
+  app.session.id='live';
+  const card=app.timeline.createApprovalCard('pending',{name:'apply_patch',arguments:{}},true);
+  app.timeline.ensureInner().appendChild(card);
+  await card.querySelector('[data-decision="allow_once"]').listeners.get('click')();
+  assert.deepEqual(requests.map(request=>request.url),['/api/sessions/live/approve','/api/sessions/live/events?project_id=']);
+  assert.equal(card.querySelector('.approval-status').textContent,'已允许本次');
+});
+
 test('formats independently counted input tokens and both provider cache semantics', () => {
   const { app } = loadApp();
   assert.match(app.formatUsage(usage), /输入 1,000.*缓存命中 60%/);
@@ -233,8 +278,8 @@ test('reopens an archived chat with attachment names, usage and resolved approva
     { kind: { type: 'turn_completed', status: 'unverified' } },
   ];
   const { app, getElementById, requests } = loadApp({
-    '/api/sessions?archived=true': { sessions: [{ session_id: 'old chat', title: '相册对话', archived: true }] },
-    '/api/sessions/old%20chat/events': { events },
+    '/api/sessions?archived=true&project_id=': { sessions: [{ session_id: 'old chat', title: '相册对话', archived: true }] },
+    '/api/sessions/old%20chat/events?project_id=': { session_id: 'old chat', running: false, events },
   });
   app.session.showArchived = true;
   await app.sessions.loadSessions();
@@ -242,7 +287,7 @@ test('reopens an archived chat with attachment names, usage and resolved approva
   assert.equal(heading.textContent, '已归档');
   assert.match(row.innerHTML, /相册对话/);
   await row.querySelector('.session-title').listeners.get('click')();
-  assert.equal(requests[1].url, '/api/sessions/old%20chat/events');
+  assert.equal(requests[1].url, '/api/sessions/old%20chat/events?project_id=');
   assert.equal(getElementById('chatTitle').textContent, '相册对话');
   const [bubble, approval, reply, terminal, legacy] = getElementById('timeline').querySelector('.timeline-inner').children;
   const [list, text] = bubble.children;
@@ -364,8 +409,8 @@ test('concise live SSE submits an approval, reports failed steps and shows cumul
       },
       cancel: async () => {},
     }) } }),
-    '/api/sessions/live/approve': { ok: true },
-    '/api/sessions?archived=false': { sessions: [] },
+    '/api/sessions/live/approve': { ok: true, resolved: true },
+    '/api/sessions?archived=false&project_id=': { sessions: [] },
     '/api/git/diff': { files: [] },
   });
   app.setDetail('concise');
@@ -376,7 +421,7 @@ test('concise live SSE submits an approval, reports failed steps and shows cumul
   const approval = inner.children.find((el) => el.className === 'approval-card');
   assert.ok(approval);
   await approval.querySelector('[data-decision="allow_once"]').listeners.get('click')();
-  assert.deepEqual(JSON.parse(requests[1].options.body), { decision: 'allow_once', request_id: 'request' });
+  assert.deepEqual(JSON.parse(requests[1].options.body), { decision: 'allow_once', request_id: 'request', project_id: '' });
   release();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(app.conversation.isStreaming(), false);
@@ -406,7 +451,7 @@ test('changing detail during live SSE keeps the current render until the termina
       },
       cancel: async () => {},
     }) } }),
-    '/api/sessions?archived=false': { sessions: [] },
+    '/api/sessions?archived=false&project_id=': { sessions: [] },
   });
   app.setDetail('concise');
   getElementById('promptInput').value = '请验证项目';
@@ -720,7 +765,7 @@ test('streams reasoning and text deltas, wires copy buttons once, and skips git 
       },
       cancel: async () => {},
     }) } }),
-    '/api/sessions?archived=false': { sessions: [] },
+    '/api/sessions?archived=false&project_id=': { sessions: [] },
   });
   app.setDetail('balanced');
   const drawer = getElementById('gitDrawerBackdrop');
@@ -734,19 +779,19 @@ test('streams reasoning and text deltas, wires copy buttons once, and skips git 
   assert.equal(requests.some((req) => req.url === '/api/git/diff'), false);
 });
 
-test('clicking session row opens it, ignores ops clicks, and rolls back state on fetch error', async () => {
+test('clicking session row opens it, ignores ops clicks, and gives a safe retry on fetch error', async () => {
   let failSecond = false;
   const { app, getElementById, requests } = loadApp({
-    '/api/sessions?archived=false': {
+    '/api/sessions?archived=false&project_id=': {
       sessions: [
         { session_id: 's1', title: '会话一', archived: false },
         { session_id: 's2', title: '会话二', archived: false },
       ],
     },
-    '/api/sessions/s1/events': { events: [{ kind: { type: 'user_message', content: 'hi' } }] },
-    '/api/sessions/s2/events': () => {
-      if (failSecond) return { ok: false, json: async () => ({ error: '读取出错' }) };
-      return { ok: true, json: async () => ({ events: [] }) };
+    '/api/sessions/s1/events?project_id=': { session_id: 's1', running: false, events: [{ kind: { type: 'user_message', content: 'hi' } }] },
+    '/api/sessions/s2/events?project_id=': () => {
+      if (failSecond) return { ok: false, status: 503, json: async () => ({ error: '读取出错' }) };
+      return { ok: true, json: async () => ({ session_id: 's2', running: false, events: [] }) };
     },
   });
   await app.sessions.loadSessions();
@@ -763,14 +808,26 @@ test('clicking session row opens it, ignores ops clicks, and rolls back state on
   assert.equal(getElementById('chatTitle').textContent, '会话一');
   assert.equal(requests.length, 2);
 
-  // Failing s2 fetch restores s1 and shows error toast.
+  // Failing s2 fetch keeps the intended selection but removes stale s1 content.
   failSecond = true;
   await row2.listeners.get('click')({ target: { closest: () => null } });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(app.session.id, 's1');
-  assert.equal(app.session.title, '会话一');
-  assert.equal(getElementById('chatTitle').textContent, '会话一');
-  assert.equal(getElementById('toast').textContent, '读取出错');
+  assert.equal(app.session.id, 's2');
+  assert.equal(app.session.title, '会话二');
+  assert.equal(app.session.loading, true);
+  assert.equal(app.session.events.length, 0);
+  assert.equal(getElementById('chatTitle').textContent, '会话二');
+  const notice = getElementById('timeline').children[0].children[0];
+  assert.equal(notice.dataset.state, 'offline');
+  assert.match(notice.textContent, /读取出错/);
+  const retry = notice.children.find(element => element.tagName === 'button');
+  assert.equal(retry.textContent, '重新连接');
+  failSecond = false;
+  retry.listeners.get('click')();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.session.id, 's2');
+  assert.equal(app.session.loading, false);
+  assert.equal(requests.length,4);
 });
 
 test('buildReplyFooter includes SVG icons for copy, fork, and usage buttons', () => {
@@ -829,12 +886,13 @@ test('can switch to another session while a stream is running and reattach witho
         }),
       },
     }),
-    '/api/sessions/s2/events': {
+    '/api/sessions/s2/events?project_id=': {
+      session_id: 's2',
       events: [{ kind: { type: 'user_message', content: '会话二历史' } }],
       running: false,
       interruption: null,
     },
-    '/api/sessions?archived=false': { sessions: [] },
+    '/api/sessions?archived=false&project_id=': { sessions: [] },
     '/api/git/diff': { files: [] },
   });
 

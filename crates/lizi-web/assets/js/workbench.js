@@ -4,7 +4,7 @@ globalThis.LiziWorkbench = (() => {
     open: '打开页面', inspect: '查看页面', click: '点击元素', fill: '输入内容',
     wait_for: '等待出现', assert_text: '检查文字', assert_visible: '检查可见', screenshot: '保存截图',
   };
-  const observed = new Set(['browser_checked','worker_workspace_prepared','worker_merge_preview','worker_merge_completed','turn_resumed','command_directory_changed','inference_configured','autonomy_budget_extended','automatic_check_completed']);
+  const observed = new Set(['browser_checked','worker_workspace_prepared','worker_merge_preview','worker_merge_completed','turn_resumed','command_directory_changed','inference_configured','autonomy_budget_extended','automatic_check_completed','delivery_report']);
   const node = (tag, cls = '', text = '') => {
     const e = document.createElement(tag);
     if (cls) e.className = cls;
@@ -47,7 +47,7 @@ globalThis.LiziWorkbench = (() => {
 
   // Always display the original recorded result, never infer success from a screenshot alone.
   function checkCard(report, sid, automatic, quick) {
-    const box=node('div','lz-evidence lz-card');
+    const box=node('div','lz-evidence lz-card browser-evidence');
     const title=node('div','lz-topline');
     const hasAssertions=report.steps?.some(s=>s.action==='assert_visible'||s.action==='assert_text');
     const state=report.ok?(quick?'页面主体可见':hasAssertions?'检查通过':'已完成操作'):'未通过';
@@ -132,7 +132,131 @@ globalThis.LiziWorkbench = (() => {
     host.append(card);
     return card;
   }
+  function drawDeliveryReport(host, report, sid) {
+    const card=node('article','delivery-report');
+    card.setAttribute('aria-label','交付与验收');
+    const outcomes={verified:'验收通过',unverified:'尚未整体验收',partial:'部分完成',verification_failed:'验收失败',aborted:'执行已中断',budget_exhausted:'运行预算已用完',error:'执行出错'};
+    const checkLabels={passed:'通过',failed:'未通过',incomplete:'未确认',stale:'已失效'};
+    const fileLabels={write:'写入',delete:'删除',change:'变更'};
+    const stateLabels={current:'当时版本已核实',stale:'当时发现版本变化',unknown:'版本未确认'};
+    const validCount=n=>Number.isSafeInteger(n)&&n>0?n:0;
+    const files=Array.isArray(report?.files)?report.files.filter(f=>typeof f?.path==='string'&&f.path):[];
+    const checks=Array.isArray(report?.checks)?report.checks.filter(c=>typeof c?.label==='string'&&c.label):[];
+    const remaining=Array.isArray(report?.remaining)?report.remaining.filter(s=>typeof s==='string'&&s.trim()):[];
+    const omittedFiles=validCount(report?.omitted_files);
+    const omittedChecks=validCount(report?.omitted_checks);
+    const status=Object.hasOwn(outcomes,report?.status)?report.status:'unverified';
+    const projectId=activeProjectId;
+    const isCurrent=()=>session.id===sid&&activeProjectId===projectId&&card.isConnected;
+    card.dataset.status=status;
+    const header=node('header','delivery-header');
+    header.append(node('h3','','交付与验收'),node('span','delivery-badge',outcomes[status]));
+    card.append(header);
+    if(report?.version!==1){
+      card.append(node('p','delivery-note','此版本无法展示完整交付记录，请查看原始对话和操作过程。'));
+      host.append(card);
+      return;
+    }
+
+    const overview=node('p','delivery-overview');
+    const totals=[`${files.length+omittedFiles} 个文件记录`,`${checks.length+omittedChecks} 项检查`];
+    if(remaining.length)totals.push(`${remaining.length} 项待处理或待确认`);
+    overview.textContent=totals.join(' · ');
+    card.append(overview);
+    const prior=[];
+    for(const element of [...host.children].reverse()){
+      if(element.matches('.msg-user,.turn-status[data-outcome]'))break;
+      prior.unshift(element);
+    }
+    function revealEvidence(element) {
+      if(!isCurrent()||!element.isConnected)return;
+      if(element instanceof HTMLDetailsElement)element.open=true;
+      element.scrollIntoView({block:'center'});
+      element.querySelector('summary')?.focus({preventScroll:true});
+    }
+    if(remaining.length){
+      const block=node('section','delivery-remaining');
+      block.append(node('h4','','待处理或待确认'));
+      const list=node('ul','delivery-list');
+      for(const reason of remaining.slice(0,3))list.append(node('li','',reason));
+      block.append(list);
+      if(remaining.length>3){
+        const more=node('details','delivery-more');
+        const rest=node('ul','delivery-list');
+        for(const reason of remaining.slice(3))rest.append(node('li','',reason));
+        more.append(node('summary','',`展开剩余 ${remaining.length-3} 项`),rest);
+        block.append(more);
+      }
+      const proposal=prior.find(element=>element.matches('.worker-proposal'));
+      if(proposal)block.append(btn('查看原始子任务方案',()=>revealEvidence(proposal),'btn-outline btn-xs'));
+      card.append(block);
+    }
+
+    if(files.length||omittedFiles){
+      const section=node('details','delivery-section delivery-files');
+      section.open=files.length>0&&files.length<=3&&files.every(f=>f.path.length<=160);
+      section.append(node('summary','',`文件变更记录 · ${files.length+omittedFiles} 个`));
+      section.append(node('p','delivery-note','以下为本轮执行时留存的文件变更。核对与恢复会重新读取当前版本。'));
+      for(const file of files){
+        const row=node('div','delivery-file');
+        row.dataset.state=Object.hasOwn(stateLabels,file.state)?file.state:'unknown';
+        const path=node('div','delivery-path',file.path);
+        path.title=file.path;
+        row.append(path,node('p','delivery-file-meta',`${fileLabels[file.operation]||'变更'} · ${stateLabels[row.dataset.state]}`));
+        const actions=node('div','delivery-actions');
+        actions.append(btn('复制路径',async()=>{
+          try{await navigator.clipboard.writeText(file.path);showToast('文件路径已复制');}
+          catch{showToast('无法访问剪贴板，可选择文件路径并手动复制。');}
+        },'btn-outline btn-xs'));
+        if(typeof file.checkpoint_id==='string'&&file.checkpoint_id&&globalThis.LiziRecovery?.open){
+          actions.append(btn('核对与恢复',()=>{
+            if(isCurrent())globalThis.LiziRecovery.open(file.checkpoint_id);
+            else showToast('请回到对应项目和对话后核对文件版本。');
+          },'btn-outline btn-xs'));
+        }
+        row.append(actions);
+        section.append(row);
+      }
+      if(omittedFiles)section.append(node('p','delivery-note',`另有 ${omittedFiles} 个文件记录未列出，可从历史版本查看。`));
+      card.append(section);
+    }
+
+    const section=node('details','delivery-section delivery-checks');
+    const nonpassing=checks.filter(c=>c.status!=='passed').length;
+    const passed=checks.length-nonpassing;
+    section.open=nonpassing>0||!checks.length;
+    const checkSummary=[`检查证据 · ${checks.length+omittedChecks} 项`];
+    if(passed)checkSummary.push(`${passed} 项通过`);
+    if(nonpassing)checkSummary.push(`${nonpassing} 项需要核对`);
+    section.append(node('summary','',checkSummary.join(' · ')));
+    if(!checks.length&&!omittedChecks)section.append(node('p','delivery-note','没有可展示的验收检查记录。'));
+    for(const check of [...checks.filter(c=>c.status!=='passed'),...checks.filter(c=>c.status==='passed')]){
+      const item=node('div','delivery-check');
+      item.dataset.state=Object.hasOwn(checkLabels,check.status)?check.status:'incomplete';
+      const title=node('div','delivery-check-head');
+      title.append(node('strong','',check.label),node('span','delivery-check-state',checkLabels[item.dataset.state]));
+      item.append(title);
+      if(typeof check.detail==='string'&&check.detail.trim()){
+        const detail=node('p','delivery-check-detail',check.detail);
+        if(check.detail.length>200){
+          const more=node('details','delivery-more');
+          more.append(node('summary','','展开检查详情'),detail);
+          item.append(more);
+        }else item.append(detail);
+      }
+      section.append(item);
+    }
+    if(omittedChecks)section.append(node('p','delivery-note',`另有 ${omittedChecks} 项检查记录未列出，可查看原始操作过程。`));
+    const evidence=prior.find(element=>element.matches('.file-evidence,.browser-evidence'));
+    if(evidence)section.append(btn('查看原始检查记录',()=>revealEvidence(evidence),'btn-outline btn-xs'));
+    card.append(section);
+    host.append(card);
+  }
   function draw(host,k,sid) {
+    if(k.type==='delivery_report'){
+      drawDeliveryReport(host,k.report,sid);
+      return;
+    }
     if(k.type==='automatic_check_completed'){
       const report=k.report||{}, check=node('details','v2-runtime file-evidence');
       const labels={passed:'通过',failed:'发现问题',incomplete:'部分未确认',stale:'结果失效'};
@@ -166,7 +290,7 @@ globalThis.LiziWorkbench = (() => {
       return;
     }
     if(k.type==='worker_merge_preview'){
-      const open=node('details','lz-evidence lz-card'), count=(k.files||[]).length;
+      const open=node('details','lz-evidence lz-card worker-proposal'), count=(k.files||[]).length;
       const conflicts=k.conflicts||[];
       open.append(node('summary','', '查看子任务原始方案（'+count+' 个候选文件'+(conflicts.length?'，'+conflicts.length+' 项冲突':'')+'）'));
       const body=node('div','lz-stack');
@@ -537,22 +661,35 @@ globalThis.LiziContinuity = (() => {
     const tl=$('timeline'), inner=tl.querySelector('.timeline-inner');
     if(!inner)return;
     inner.querySelector('.lz-resume')?.remove();
-    if (!info || conversation.isStreaming()) return;
+    if (!info || !info.last_event_id || conversation.isStreaming()) return;
+    // Once the server supplied a recoverable checkpoint the generic missing
+    // result notice is redundant. Keep actual errors, stops and budget limits.
+    if (inner.lastElementChild?.matches('.turn-status[data-outcome="disconnected"]')) {
+      inner.lastElementChild.remove();
+    }
+    const projectId=activeProjectId;
     const panel=document.createElement('div');panel.className='lz-resume lz-card';
+    panel.setAttribute('role','status');
+    const current=()=>sid===session.id && projectId===activeProjectId &&
+      !session.loading && panel.isConnected && !conversation.isStreaming();
     const title=document.createElement('strong');title.textContent='可以从上次进度继续';
     const desc=document.createElement('span');desc.textContent=info.message;
     const resume=document.createElement('button');resume.type='button';resume.className='btn-solid';resume.id='resumeInterrupted';
     resume.textContent=info.read_only?'继续只读核对':'从断点继续';
     resume.onclick=async()=>{
-      if(sid!==session.id||conversation.isStreaming())return;
-      if(info.uncertain){
-        const ok = globalThis.LiziAsk
-          ? await globalThis.LiziAsk('上次操作缺少确认结果。继续时只会读取现状，不会重新执行那次写入或命令。', { title: '只读核查确认' })
-          : confirm('上次操作缺少确认结果。继续时只会读取现状，不会重新执行那次写入或命令。');
-        if(!ok)return;
-      }
+      if(resume.disabled||!current())return;
       resume.disabled=true;
-      try { await conversation.continueFrom(info.last_event_id); } finally {resume.disabled=false;}
+      try {
+        if(info.uncertain){
+          const message='上次操作缺少确认结果。继续时只会读取现状，不会重新执行那次写入或命令。';
+          const ok = globalThis.LiziAsk
+            ? await globalThis.LiziAsk(message, { title: '只读核查确认' }) : confirm(message);
+          if(!ok)return;
+        }
+        if (current()) await conversation.continueFrom(info.last_event_id);
+      } finally {
+        if (panel.isConnected) resume.disabled=false;
+      }
     };
     panel.append(title,desc,resume);inner.append(panel);
     tl.scrollTop=tl.scrollHeight;
@@ -562,9 +699,15 @@ globalThis.LiziContinuity = (() => {
     const last=session.events.findLast?.(e=>e.kind?.type==='turn_completed')?.kind;
     if(last && ['verified','unverified','verification_failed'].includes(last.status) &&
         session.events.at(-1)?.kind?.type==='turn_completed')return;
+    const projectId=activeProjectId, events=session.events, latest=events.at(-1)?.event_id;
     try {
-      const res=await fetch('/api/sessions/'+encodeURIComponent(sid)+'/events',{cache:'no-store'});
-      if(res.ok) render(sid,(await res.json()).interruption);
+      const res=await fetch('/api/sessions/'+encodeURIComponent(sid)+'/events?project_id='+encodeURIComponent(projectId||''),{cache:'no-store'});
+      if (!res.ok) return;
+      const data=await res.json();
+      if(data.session_id===sid && !data.running && sid===session.id && !session.loading &&
+          activeProjectId===projectId && session.events===events && latest===events.at(-1)?.event_id) {
+        render(sid,data.interruption);
+      }
     }catch{ /* Reopening history shows the last durable record. */ }
   }
   return {render,refresh};

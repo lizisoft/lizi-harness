@@ -1,3 +1,4 @@
+mod build_info;
 mod run_output;
 
 use anyhow::{anyhow, Result};
@@ -243,6 +244,10 @@ async fn build_provider(
 
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
+    if let Some(result) = build_info::requested() {
+        result?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let cli = Cli::parse();
     let workspace = cli
         .workspace

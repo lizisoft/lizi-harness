@@ -253,7 +253,7 @@ pub(super) async fn change_execution(
     Json(req): Json<ExecutionRequest>,
 ) -> Response {
     use lizi_protocol::SandboxMode;
-    let Ok(_scope) = state.project_lease.try_write() else {
+    let Ok(_scope) = state.change_scope().await else {
         return api_error(StatusCode::CONFLICT, "请等待当前任务结束后再修改命令权限。");
     };
     let project = state.current_project_workspace();

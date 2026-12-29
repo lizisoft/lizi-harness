@@ -9,6 +9,7 @@ axum.workspace = true
 base64 = "0.22"
 chrono.workspace = true
 ring = "0.17.14"
+same-file = "1"
 uuid.workspace = true
 lizi-context = { path = "../lizi-context" }
 lizi-llm = { path = "../lizi-llm" }

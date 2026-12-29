@@ -6,7 +6,8 @@ use anyhow::{Context, Result};
 use std::{
     fs,
     hash::{DefaultHasher, Hash, Hasher},
-    path::Path,
+    path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 pub(super) enum Action {
@@ -21,6 +22,7 @@ pub(super) struct Verification {
     command: Option<String>,
     browser: Option<lizi_tools::browser::BrowserRequest>,
     observed: Option<u64>,
+    observed_content: Option<ContentStamp>,
     dirty: bool,
     verified: bool,
     attempts: usize,
@@ -30,7 +32,10 @@ pub(super) struct Verification {
     automatic: Option<super::automatic_check::AutomaticCheck>,
 }
 
-fn fingerprint(root: &Path, excluded_store: Option<&Path>) -> Result<u64> {
+fn workspace_files(
+    root: &Path,
+    excluded_store: Option<&Path>,
+) -> Result<Vec<(PathBuf, u64, SystemTime)>> {
     let mut files = Vec::new();
     let mut directories = vec![root.to_path_buf()];
     while let Some(dir) = directories.pop() {
@@ -71,12 +76,72 @@ fn fingerprint(root: &Path, excluded_store: Option<&Path>) -> Result<u64> {
         }
     }
     files.sort_unstable();
+    Ok(files)
+}
+
+fn fingerprint(root: &Path, excluded_store: Option<&Path>) -> Result<u64> {
     let mut state = DefaultHasher::new();
-    files.hash(&mut state);
+    workspace_files(root, excluded_store)?.hash(&mut state);
     Ok(state.finish())
 }
 
-pub(super) async fn stamp(rt: &LiziRuntime) -> Result<u64> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ContentStamp {
+    digest: u64,
+    complete: bool,
+}
+
+/// A separate bounded content signature is used at the actual acceptance
+/// boundary. Metadata alone misses same-length writes with preserved mtimes.
+fn content_fingerprint(
+    root: &Path,
+    excluded_store: Option<&Path>,
+    policy: &lizi_sandbox::SandboxPolicy,
+) -> Result<ContentStamp> {
+    const MAX_CONTENT_BYTES: u64 = 128 * 1024 * 1024;
+    const MAX_SINGLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_CONTENT_FILES: usize = 4096;
+    let files = workspace_files(root, excluded_store)?;
+    let search = policy.workspace_search_policy()?;
+    let mut state = DefaultHasher::new();
+    files.hash(&mut state);
+    let mut remaining = MAX_CONTENT_BYTES;
+    let mut complete = true;
+    let mut seen = 0;
+    for (path, size, _) in &files {
+        if seen >= MAX_CONTENT_FILES {
+            complete = false;
+            break;
+        }
+        match search.verification_path(path) {
+            Ok(None) => continue, // A private alias is not a project deliverable.
+            Ok(Some(resolved)) if resolved == *path => {}
+            _ => {
+                complete = false;
+                continue;
+            }
+        }
+        seen += 1;
+        if *size > MAX_SINGLE_FILE_BYTES.min(remaining) {
+            complete = false;
+            continue;
+        }
+        match super::automatic_check::stable_read(path, MAX_SINGLE_FILE_BYTES.min(remaining)) {
+            Ok(bytes) => {
+                remaining -= bytes.len() as u64;
+                path.hash(&mut state);
+                lizi_sandbox::file_digest(&bytes).hash(&mut state);
+            }
+            Err(_) => complete = false,
+        }
+    }
+    Ok(ContentStamp {
+        digest: state.finish(),
+        complete,
+    })
+}
+
+fn stamp_inputs(rt: &LiziRuntime) -> (PathBuf, Option<PathBuf>) {
     let root = rt.sandbox.policy().workspace_root.clone();
     let store_root = rt
         .store
@@ -84,12 +149,30 @@ pub(super) async fn stamp(rt: &LiziRuntime) -> Result<u64> {
         .parent()
         .and_then(Path::parent)
         .map(Path::to_path_buf);
+    (root, store_root)
+}
+
+pub(super) async fn stamp(rt: &LiziRuntime) -> Result<u64> {
+    let (root, store_root) = stamp_inputs(rt);
     tokio::task::spawn_blocking(move || {
         let root = root.canonicalize()?;
         let store = store_root
             .and_then(|path| path.canonicalize().ok())
             .filter(|path| path != &root && path.starts_with(&root));
         fingerprint(&root, store.as_deref())
+    })
+    .await?
+}
+
+async fn content_stamp(rt: &LiziRuntime) -> Result<ContentStamp> {
+    let (root, store_root) = stamp_inputs(rt);
+    let policy = rt.sandbox.policy().clone();
+    tokio::task::spawn_blocking(move || {
+        let root = root.canonicalize()?;
+        let store = store_root
+            .and_then(|path| path.canonicalize().ok())
+            .filter(|path| path != &root && path.starts_with(&root));
+        content_fingerprint(&root, store.as_deref(), &policy)
     })
     .await?
 }
@@ -126,6 +209,9 @@ impl Verification {
             state.automatic = Some(Default::default());
         }
         state.observe(rt).await?;
+        if state.command.is_some() || state.browser.is_some() {
+            state.observed_content = Some(content_stamp(rt).await?);
+        }
         Ok(state)
     }
 
@@ -186,6 +272,15 @@ impl Verification {
             }
         }
         self.observe(rt).await?;
+        let before_content = content_stamp(rt).await?;
+        if self
+            .observed_content
+            .replace(before_content)
+            .is_some_and(|old| old != before_content)
+        {
+            self.dirty = true;
+            self.verified = false;
+        }
         if !self.dirty {
             if rt.tools.has_running_processes(root).await {
                 self.verified = false;
@@ -267,6 +362,12 @@ impl Verification {
             })?;
         }
         self.observe(rt).await?;
+        let after_content = content_stamp(rt).await?;
+        self.observed_content = Some(after_content);
+        if before_content != after_content {
+            self.dirty = true;
+            self.verified = false;
+        }
         if passed && self.dirty {
             passed = false;
             output.push_str("\n验证期间文件版本改变，结果已失效。");
@@ -280,6 +381,9 @@ impl Verification {
             passed = false;
             output.push_str("\n工作区仍有后台进程，不能确认最终文件版本。");
         }
+        if passed && !after_content.complete {
+            output.push_str("\n配置的检查已运行并通过。部分工作区文件未能完成内容指纹核对，最终版本的完整性未确认。");
+        }
         rt.emit(EventKind::VerifierCompleted {
             command: command.clone(),
             passed,
@@ -287,7 +391,7 @@ impl Verification {
             attempt,
         })?;
         if passed {
-            self.verified = true;
+            self.verified = after_content.complete;
             self.failure = None;
             rt.context.set_verification_feedback(None);
             return Ok(Action::Finish);
@@ -330,6 +434,56 @@ mod tests {
         assert_ne!(initial, fingerprint(&root, None).unwrap());
         fs::remove_file(file).unwrap();
         assert_eq!(initial, fingerprint(&root, None).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn control_links_are_out_of_scope_but_large_project_files_are_incomplete() {
+        let root = std::env::temp_dir().join(lizi_protocol::new_id("verification"));
+        fs::create_dir_all(root.join(".lizi")).unwrap();
+        let root = root.canonicalize().unwrap();
+        fs::write(root.join(".lizi").join("local"), b"private fixture").unwrap();
+        fs::hard_link(root.join(".lizi").join("local"), root.join("alias")).unwrap();
+        fs::write(root.join("result.txt"), b"verified").unwrap();
+        let policy = lizi_sandbox::SandboxPolicy::default_for_workspace(&root).unwrap();
+        assert!(policy
+            .workspace_search_policy()
+            .unwrap()
+            .verification_path(&root.join("alias"))
+            .unwrap()
+            .is_none());
+        assert!(content_fingerprint(&root, None, &policy).unwrap().complete);
+        fs::File::create(root.join("large.dat"))
+            .unwrap()
+            .set_len(17 * 1024 * 1024)
+            .unwrap();
+        assert!(!content_fingerprint(&root, None, &policy).unwrap().complete);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn acceptance_signature_catches_same_size_and_mtime_rewrite() {
+        let root = std::env::temp_dir().join(lizi_protocol::new_id("verification"));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let source = root.join("source.txt");
+        fs::write(&source, b"old").unwrap();
+        let modified = fs::metadata(&source).unwrap().modified().unwrap();
+        let policy = lizi_sandbox::SandboxPolicy::default_for_workspace(&root).unwrap();
+        let metadata_before = fingerprint(&root, None).unwrap();
+        let content_before = content_fingerprint(&root, None, &policy).unwrap();
+        assert!(content_before.complete);
+        fs::write(&source, b"new").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert_eq!(metadata_before, fingerprint(&root, None).unwrap());
+        let content_after = content_fingerprint(&root, None, &policy).unwrap();
+        assert!(content_after.complete);
+        assert!(content_before != content_after);
         fs::remove_dir_all(root).unwrap();
     }
 }

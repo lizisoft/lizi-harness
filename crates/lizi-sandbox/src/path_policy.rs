@@ -19,6 +19,16 @@ pub struct WorkspaceSearchPolicy {
 }
 
 impl WorkspaceSearchPolicy {
+    /// Private files (including aliases) are outside a verifier's scope.
+    /// Permission errors and paths we cannot classify must still be reported.
+    pub fn verification_path(&self, path: &Path) -> Result<Option<PathBuf>> {
+        match self.resolve_path(path) {
+            Ok(resolved) => Ok(Some(resolved)),
+            Err(error) if error.is::<PrivateWorkspacePath>() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn resolve_path(&self, path: &Path) -> Result<PathBuf> {
         self.resolve(path, true)
     }
@@ -379,8 +389,17 @@ fn workspace_escape(path: &Path) -> anyhow::Error {
     )
 }
 
+#[derive(Debug)]
+struct PrivateWorkspacePath;
+impl std::fmt::Display for PrivateWorkspacePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sandbox violation: workspace path is private")
+    }
+}
+impl std::error::Error for PrivateWorkspacePath {}
+
 fn private_path() -> anyhow::Error {
-    anyhow!("sandbox violation: workspace path is private")
+    anyhow::Error::new(PrivateWorkspacePath)
 }
 
 pub(super) fn deny_private_components(path: &Path, searching: bool) -> Result<()> {

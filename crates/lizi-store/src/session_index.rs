@@ -11,7 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 const DEFAULT_TITLE: &str = "新会话";
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,10 +67,10 @@ impl TraceStats {
             } => {
                 if self.first_provider.is_none() {
                     self.first_provider = Some(provider.clone());
+                    self.workspace.clone_from(workspace);
                 }
                 self.provider = Some(provider.clone());
                 self.model = Some(model.clone());
-                self.workspace.clone_from(workspace);
             }
             EventKind::UserMessage { content, .. } => {
                 self.status = None;
@@ -353,6 +353,16 @@ impl EventStore {
         self.delete_session_locked(session_id)
     }
 
+    /// Refuse to delete an active turn. Check under the trace-index lease so a
+    /// concurrent turn cannot append its first new operation during deletion.
+    pub fn delete_session_if_idle(&self, session_id: &str) -> Result<()> {
+        Self::validate_session_id(session_id)?;
+        let _lease = self.lock_session_index()?;
+        // Close our own turn.lock handle before removing its parent on Windows.
+        drop(self.try_turn_writer(session_id)?);
+        self.delete_session_locked(session_id)
+    }
+
     pub(super) fn delete_session_locked(&self, session_id: &str) -> Result<()> {
         let dir = self.session_dir(session_id);
         if dir.exists() {
@@ -419,6 +429,8 @@ impl EventStore {
                 | EventKind::ToolApprovalResolved { .. }
                 | EventKind::WorkerPlanStarted { .. }
                 | EventKind::WorkerMergeCompleted { .. }
+                | EventKind::DeliveryReport { .. }
+                | EventKind::AuxiliaryRequestStarted { .. }
                 | EventKind::TaskReview { .. }
                 | EventKind::AutomaticCheckStarted { .. }
                 | EventKind::AutomaticCheckCompleted { .. }

@@ -70,7 +70,9 @@ async function formSubmit(phrase) {
   await page.locator('#btnSend').click();
 }
 async function respondYes(btn) {
-  page.once('dialog',dlg=>dlg.accept());await btn.click();
+  await btn.click();
+  await page.locator('.confirm-dialog [data-confirm="ok"]').click();
+  await page.locator('.confirm-dialog').waitFor({state:'hidden'});
 }
 async function run(){
   fs.mkdirSync(project);fs.mkdirSync(path.join(root,'.lizi'));fs.writeFileSync(a,original);fs.writeFileSync(b,'保留');
@@ -79,7 +81,7 @@ async function run(){
   const port=await startServer(model);
   fs.writeFileSync(path.join(root,'.lizi','config.json'),JSON.stringify({
     active_profile_id:'local-fixture',profiles:[{id:'local-fixture',label:'本机测试模型',provider:'openai',model:'fixture',api_base:'http://127.0.0.1:'+port+'/v1',api_key:'local-fixture-value'}],
-    max_steps:12,execution_mode:'auto',sandbox_mode:'os_native',auto_verify_command:'exit 0',repo_map_enabled:false,
+    max_steps:12,execution_mode:'ask',sandbox_mode:'os_native',auto_verify_command:'exit 0',repo_map_enabled:false,
     projects:[{id:'fixture',name:'报价演示',path:project}],active_project_id:'fixture'
   }));
   const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>/^(Path|SystemRoot|SystemDrive|TEMP|TMP|HOME|UserProfile|ComSpec|WINDIR|ProgramFiles|ProgramFiles\(x86\)|ProgramW6432|PATHEXT|APPDATA|LOCALAPPDATA)$/i.test(k)));
@@ -94,7 +96,7 @@ async function run(){
     await nap(80);
   }
   const health=(await api('/api/health')).data;
-  assert(health.ok);assert.equal(health.version,'2.3.0');
+  assert(health.ok);assert.equal(health.version,'3.0.0');
   browser=await chromium.launch({headless:true,executablePath:process.env.LIZI_TEST_BROWSER||undefined});
   page=await browser.newPage({viewport:{width:1310,height:865}});
   page.setDefaultTimeout(20000);
@@ -174,33 +176,59 @@ async function run(){
   await byText('#projectToolsRoot','关闭自动验收').click();
   await page.locator('#projectToolsRoot .lz-ok').filter({hasText:'已关闭'}).waitFor();
   await page.setViewportSize({width:1310,height:865});
-  await byText('#projectToolsRoot','并行开发').click();
-  assert.equal(await page.locator('#parallelAdvanced').evaluate(e=>e.open),false);
-  await page.locator('#parallelAdvanced > summary').click();
-  const workers=page.locator('.lz-workers .lz-list>.lz-panel');
-  await workers.nth(0).locator('textarea').fill('分工测试甲 修改单价');
-  await workers.nth(0).locator('input[aria-label="可写文件或目录"]').fill('甲.txt');
-  await workers.nth(1).locator('textarea').fill('分工测试乙 修改备注');
-  await workers.nth(1).locator('input[aria-label="可写文件或目录"]').fill('乙.txt');
+  const fillWorkers=async()=>{
+    await byText('#projectToolsRoot','并行开发').click();
+    assert.equal(await page.locator('#parallelAdvanced').evaluate(e=>e.open),false);
+    await page.locator('#parallelAdvanced > summary').click();
+    const workers=page.locator('.lz-workers .lz-list>.lz-panel');
+    await workers.nth(0).locator('textarea').fill('分工测试甲 修改单价');
+    await workers.nth(0).locator('input[aria-label="可写文件或目录"]').fill('甲.txt');
+    await workers.nth(1).locator('textarea').fill('分工测试乙 修改备注');
+    await workers.nth(1).locator('input[aria-label="可写文件或目录"]').fill('乙.txt');
+  };
+  await fillWorkers();
+  assert.equal((await api('/api/config')).data.config.execution_mode,'ask');
   await shot('parallel-plan');
   await page.locator('#startParallel').click();
-  await activeApproval.waitFor();
-  assert.equal(barriers.size,2);
+  const pendingCards=page.locator('.approval-card:not(.resolved):not(.denied)');
+  const cardFor=(cards,file)=>cards.filter({has:page.locator('.approval-patch-path').filter({hasText:file})});
+  const copyApprovals=pendingCards.filter({has:page.locator('.approval-patch-resolved').filter({hasText:'lizi_worker_batch_'})});
+  for(const file of ['甲.txt','乙.txt']) {
+    const copy=cardFor(copyApprovals,file);
+    await copy.waitFor();
+    assert.equal(barriers.size,2);
+    assert.equal(fs.readFileSync(a,'utf8'),original);
+    assert.equal(fs.readFileSync(b,'utf8'),'保留');
+    await copy.locator('[data-decision="allow_once"]').click();
+  }
+  const mergeApprovals=pendingCards.filter({has:page.locator('.approval-patch-source').filter({hasText:'提交的合并内容'})});
+  const firstMerge=cardFor(mergeApprovals,'甲.txt');
+  await firstMerge.waitFor();
   assert.equal(fs.readFileSync(a,'utf8'),original);assert.equal(fs.readFileSync(b,'utf8'),'保留');
-  await page.locator('.approval-full summary').first().click();
-  assert((await page.locator('.approval-before').first().textContent()).includes('18'));
-  assert((await page.locator('.approval-after').first().textContent()).includes('24'));
-  assert.equal(await page.locator('.approval-actions [data-decision=allow_session]').count(),0);
+  await firstMerge.locator('.approval-full summary').click();
+  assert((await firstMerge.locator('.approval-before').textContent()).includes('18'));
+  assert((await firstMerge.locator('.approval-after').textContent()).includes('24'));
+  assert.equal(await firstMerge.locator('[data-decision=allow_session]').count(),0);
   if(await page.locator('#btnExpandSidebar').isVisible())await page.locator('#btnExpandSidebar').click();
-  await activeApproval.scrollIntoViewIfNeeded();
+  await firstMerge.scrollIntoViewIfNeeded();
   await shot('merge-review');
-  // Verify that a stale project picker cannot detach the approval UI.
+  // A stale project picker cannot switch scope while the suspended user task awaits approval.
   assert.equal((await api('/api/projects/select',{project_id:null})).status,409);
+  const pendingSession=page.locator('#sessionList .session-row.active');
+  await pendingSession.waitFor();
+  const pendingId=await pendingSession.getAttribute('data-sid');
+  assert(pendingId);
   await page.locator('#btnNewChat').click();
-  await activeApproval.click();
-  await page.locator('.approval-card').nth(1).waitFor();
+  await page.locator('#timeline .welcome').waitFor();
+  assert.equal(await activeApproval.count(),0);
+  await page.locator(`#sessionList .session-row[data-sid="${pendingId}"] .session-title`).click();
+  await firstMerge.locator('[data-decision="allow_once"]').click();
+  const secondMerge=cardFor(mergeApprovals,'乙.txt');
+  await secondMerge.waitFor();
   assert(fs.readFileSync(a,'utf8').includes('24'));
-  await page.locator('.approval-card').nth(1).locator('[data-decision=deny]').click();
+  assert.equal(fs.readFileSync(b,'utf8'),'保留');
+  assert.equal(await secondMerge.locator('[data-decision=allow_session]').count(),0);
+  await secondMerge.locator('[data-decision=deny]').click();
   await page.locator('.turn-status').filter({hasText:'有修改未合并'}).waitFor();
   await page.locator('#btnSend').waitFor();
   assert.equal(fs.readFileSync(b,'utf8'),'保留');assert.equal(fs.readFileSync(a,'utf8'),proposal);
@@ -221,6 +249,35 @@ async function run(){
   assert.equal(fs.readFileSync(a,'utf8'),original);
   assert.equal(fs.readFileSync(b,'utf8'),'保留');
   console.log('PASS complete change preview and selective restore from conversation');
+
+  // In Auto the same isolated workers must merge with durable receipts, without
+  // waiting for the per-file approval that is mandatory in Ask.
+  await page.locator('#btnNewChat').click();
+  await page.locator('#btnModeToggle').click();
+  await respondYes(page.locator('.pop-mode-item[data-mode="auto"]'));
+  await page.locator('#modeLabel').filter({hasText:'自动执行'}).waitFor();
+  assert.equal((await api('/api/config')).data.config.execution_mode,'auto');
+  barriers.clear();
+  await open();
+  await fillWorkers();
+  await page.locator('#startParallel').click();
+  await page.locator('.turn-status[data-outcome="verified"]').waitFor();
+  await page.locator('#btnSend').waitFor();
+  assert.equal(barriers.size,2);
+  assert.equal(fs.readFileSync(a,'utf8'),proposal);
+  assert.equal(fs.readFileSync(b,'utf8'),'乙的新内容');
+  assert.equal(await page.locator('.approval-card').count(),0);
+  const autoSession=page.locator('#sessionList .session-row.active');
+  await autoSession.waitFor();
+  const autoId=await autoSession.getAttribute('data-sid');
+  assert(autoId && autoId!==pendingId);
+  const autoEvents=(await api(`/api/sessions/${encodeURIComponent(autoId)}/events`)).data.events.map(e=>e.kind);
+  assert(autoEvents.some(e=>e.type==='turn_policy'&&e.mode==='auto'));
+  assert(!autoEvents.some(e=>e.type==='tool_approval_requested'));
+  assert.deepEqual(autoEvents.filter(e=>e.type==='worker_merge_completed').flatMap(e=>e.merged_files).sort(),['乙.txt','甲.txt'].sort());
+  await shot('parallel-auto');
+  console.log('PASS Auto merges both isolated proposals without approval and records both merges');
+
   await page.locator('#btnOpenSettings').click();await tab('security');
   await page.locator('#toggleSandbox').waitFor();
   assert.equal((await api('/api/execution')).data.mode,'os_native');

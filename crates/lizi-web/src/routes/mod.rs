@@ -71,7 +71,11 @@ const STYLES_CSS: &str = concat!(
     "\n",
     include_str!("../../assets/studio-v21.css"),
     "\n",
-    include_str!("../../assets/studio-v22.css")
+    include_str!("../../assets/studio-v22.css"),
+    "\n",
+    include_str!("../../assets/delivery.css"),
+    "\n",
+    include_str!("../../assets/reconnect.css")
 );
 const APP_JS: &str = concat!(
     "(() => {\n",
@@ -80,6 +84,8 @@ const APP_JS: &str = concat!(
     include_str!("../../assets/js/usage.js"),
     "\n",
     include_str!("../../assets/js/timeline.js"),
+    "\n",
+    include_str!("../../assets/js/reconnect.js"),
     "\n",
     include_str!("../../assets/js/sessions.js"),
     "\n",

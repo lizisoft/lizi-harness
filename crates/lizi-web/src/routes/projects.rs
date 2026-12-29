@@ -1,6 +1,6 @@
 use crate::{
     api_error, folder_picker,
-    state::{clean_display_path, AppState},
+    state::{clean_display_path, same_workspace, AppState},
 };
 use axum::{
     extract::{Path, State},
@@ -102,6 +102,7 @@ async fn build_projects_payload(state: &AppState, cfg: &HarnessConfig) -> (Value
 }
 
 pub(super) async fn list_projects(State(state): State<AppState>) -> Json<Value> {
+    let _scope = state.project_lease.read().await;
     let cfg = state.root_store.load_config();
     let has_project = state.current_project_workspace().is_some();
     let (projects, general_sessions) = build_projects_payload(&state, &cfg).await;
@@ -114,12 +115,12 @@ pub(super) async fn list_projects(State(state): State<AppState>) -> Json<Value> 
     }))
 }
 
-fn register_project_dir(
+async fn register_project_dir(
     state: &AppState,
     raw_path: &str,
     custom_name: Option<&str>,
 ) -> std::result::Result<(ProjectEntry, HarnessConfig), (StatusCode, String)> {
-    let _scope = state.project_lease.try_write().map_err(|_| {
+    let _scope = state.change_scope().await.map_err(|_| {
         (
             StatusCode::CONFLICT,
             "请等待任务结束后再切换项目。".to_owned(),
@@ -156,11 +157,12 @@ fn register_project_dir(
     let project = if let Some(existing) = cfg
         .projects
         .iter_mut()
-        .find(|p| p.path.eq_ignore_ascii_case(&norm_path))
+        .find(|p| same_workspace(std::path::Path::new(&p.path), &canon))
     {
         if let Some(name) = custom_name {
             existing.name = name;
         }
+        existing.path = norm_path;
         existing.clone()
     } else {
         let entry = ProjectEntry {
@@ -189,14 +191,14 @@ pub(super) async fn add_project(
     State(state): State<AppState>,
     Json(req): Json<AddProjectReq>,
 ) -> Response {
-    match register_project_dir(&state, &req.path, req.name.as_deref()) {
+    match register_project_dir(&state, &req.path, req.name.as_deref()).await {
         Ok((project, cfg)) => {
             let (projects, general_sessions) = build_projects_payload(&state, &cfg).await;
             Json(json!({
                 "ok": true,
                 "has_project": true,
                 "project": project,
-                "active_workspace": state.current_workspace_display(),
+                "active_workspace": clean_display_path(std::path::Path::new(&project.path)),
                 "active_project_id": cfg.active_project_id,
                 "projects": projects,
                 "general_sessions": general_sessions,
@@ -224,7 +226,7 @@ pub(super) async fn pick_project_folder(State(state): State<AppState>) -> Respon
     match picked {
         Ok(Ok(Some(dir))) => {
             let path_str = dir.to_string_lossy().to_string();
-            match register_project_dir(&state, &path_str, None) {
+            match register_project_dir(&state, &path_str, None).await {
                 Ok((project, cfg)) => {
                     let (projects, general_sessions) = build_projects_payload(&state, &cfg).await;
                     Json(json!({
@@ -232,7 +234,7 @@ pub(super) async fn pick_project_folder(State(state): State<AppState>) -> Respon
                         "cancelled": false,
                         "has_project": true,
                         "project": project,
-                        "active_workspace": state.current_workspace_display(),
+                        "active_workspace": clean_display_path(std::path::Path::new(&project.path)),
                         "active_project_id": cfg.active_project_id,
                         "projects": projects,
                         "general_sessions": general_sessions,
@@ -263,7 +265,7 @@ pub(super) async fn select_project(
     State(state): State<AppState>,
     Json(req): Json<SelectProjectReq>,
 ) -> Response {
-    let scope = match state.project_lease.try_write() {
+    let scope = match state.change_scope().await {
         Ok(scope) => scope,
         Err(_) => {
             return api_error(StatusCode::CONFLICT, "请先完成或停止当前任务，再切换项目。");
@@ -325,6 +327,7 @@ pub(super) async fn select_project(
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
 
+    let active_workspace = clean_display_path(&canon);
     state.clear_project_trust();
     if let Ok(mut guard) = state.active_workspace.write() {
         *guard = Some(canon);
@@ -336,7 +339,7 @@ pub(super) async fn select_project(
         "ok": true,
         "has_project": true,
         "project": project,
-        "active_workspace": state.current_workspace_display(),
+        "active_workspace": active_workspace,
         "active_project_id": cfg.active_project_id,
         "projects": projects,
         "general_sessions": general_sessions,
@@ -348,7 +351,7 @@ pub(super) async fn delete_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    let scope = match state.project_lease.try_write() {
+    let scope = match state.change_scope().await {
         Ok(scope) => scope,
         Err(_) => {
             return api_error(StatusCode::CONFLICT, "请先完成或停止当前任务，再移除项目。");
@@ -376,13 +379,15 @@ pub(super) async fn delete_project(
             *guard = None;
         }
     }
+    let has_project = state.current_project_workspace().is_some();
+    let active_workspace = state.current_workspace_display();
     drop(scope);
     let (projects, general_sessions) = build_projects_payload(&state, &cfg).await;
 
     Json(json!({
         "ok": true,
-        "has_project": state.current_project_workspace().is_some(),
-        "active_workspace": state.current_workspace_display(),
+        "has_project": has_project,
+        "active_workspace": active_workspace,
         "active_project_id": cfg.active_project_id,
         "projects": projects,
         "general_sessions": general_sessions,

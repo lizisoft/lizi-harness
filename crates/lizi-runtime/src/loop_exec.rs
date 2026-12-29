@@ -59,8 +59,9 @@ impl LiziRuntime {
         self.unresolved_merges = 0;
         self.refresh_knowledge(&prompt);
         let mut attempted = 0usize;
-        let outcome = match self
-            .execute_turn(prompt, opts, control, &mut attempted)
+        let mode = opts.execution_mode;
+        let mut outcome = match self
+            .execute_turn(prompt, opts, control.clone(), &mut attempted)
             .await
         {
             Ok(outcome) => outcome,
@@ -81,6 +82,8 @@ impl LiziRuntime {
                 }
             }
         };
+        control.close_input();
+        self.publish_delivery(mode, &mut outcome).await?;
         self.emit(EventKind::TurnCompleted {
             status: outcome.status,
             verification_failure: outcome.verification_failure.clone(),
@@ -425,7 +428,11 @@ impl LiziRuntime {
                     }
                     verifier::Action::Finish => {}
                 }
-                if control.steer_queue.lock().is_ok_and(|q| !q.is_empty()) {
+                if control
+                    .steer_queue
+                    .lock()
+                    .is_ok_and(|q| !q.items.is_empty())
+                {
                     continue;
                 }
                 if control.is_aborted() {
@@ -446,12 +453,18 @@ impl LiziRuntime {
                             continue;
                         }
                         review::Decision::Incomplete(reason) => {
+                            if !control.finish_if_idle() {
+                                continue;
+                            }
                             final_answer = format!("任务部分完成。\n{reason}");
                             outstanding = Some(reason);
                             break;
                         }
                         review::Decision::Finish => {}
                     }
+                }
+                if !control.finish_if_idle() {
+                    continue;
                 }
                 final_answer = match (&verification.failure, verification.automatic_summary()) {
                     (Some(reason), Some(_)) => format!("自动文件检查未通过。\n{reason}"),

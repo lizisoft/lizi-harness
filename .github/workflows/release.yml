@@ -14,6 +14,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: lizi-release
+  cancel-in-progress: false
+
 jobs:
   build-windows:
     name: Build Windows (x64)
@@ -33,45 +37,38 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Check workspace targets
-        run: cargo check --workspace --all-targets --locked
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
-
-      - name: Run browser module tests
-        run: node --test crates/lizi-web/tests/usage-history.test.cjs
-
-      - name: Build release binaries
-        run: cargo build --release -p lizi-cli --bins --locked
+      - name: Build and verify Windows release
+        shell: pwsh
+        run: ./scripts/build-release.ps1 -RequireInstaller
 
       - name: Verify Windows launcher
-        run: python scripts/verify-launcher.py --bin target/release/lizi-studio.exe
+        run: python scripts/verify-launcher.py --bin dist/lizi-studio.exe
 
-      - name: Stage binaries into dist
+      - name: Determine verified asset names
+        id: assets
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/lizi.exe dist/lizi.exe -Force
-          Copy-Item target/release/lizi-studio.exe dist/lizi-studio.exe -Force
-
-      - name: Package VS Code extension (.vsix)
-        shell: pwsh
-        run: |
-          $extension = Get-Content -Raw -Encoding UTF8 editors/vscode/package.json | ConvertFrom-Json
-          $vsix = "dist/release/$($extension.name)-$($extension.version).vsix"
-          python scripts/package-vsix.py --output $vsix
-          "VSIX_PATH=$vsix" >> $env:GITHUB_ENV
-
-      - name: Package Windows installer and portable zip
-        shell: pwsh
-        run: ./scripts/package-windows.ps1 -SkipBuild -RequireInstaller -VsixPath $env:VSIX_PATH
+          $version = python -I -B -X utf8 scripts/verify-distribution.py version
+          if ($LASTEXITCODE -ne 0) { throw 'Version verification failed' }
+          $vsix = python -I -B -X utf8 scripts/verify-distribution.py vsix-name
+          if ($LASTEXITCODE -ne 0) { throw 'VSIX verification failed' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "vsix=$vsix" >> $env:GITHUB_OUTPUT
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: windows-release
-          path: dist/release/*
+          path: |
+            dist/release/Lizi-Studio-v${{ steps.assets.outputs.version }}-windows-x64.zip
+            dist/release/Lizi-Studio-v${{ steps.assets.outputs.version }}-windows-x64-setup.exe
+            dist/release/${{ steps.assets.outputs.vsix }}
+            dist/release/SHA256SUMS-windows-x64.txt
           if-no-files-found: error
 
   build-macos:
@@ -94,23 +91,27 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Check workspace targets
-        run: cargo check --workspace --all-targets --locked
-
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
-
-      - name: Run browser module tests
-        run: node --test crates/lizi-web/tests/usage-history.test.cjs
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Build Universal app and DMG
-        run: bash scripts/package-macos.sh --universal --skip-tests
+        run: bash scripts/package-macos.sh --universal
+
+      - name: Determine verified asset name
+        id: assets
+        run: |
+          VERSION="$(python3 -I -B -X utf8 scripts/verify-distribution.py version)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
           name: macos-release
-          path: dist/release/*
+          path: |
+            dist/release/Lizi-Studio-v${{ steps.assets.outputs.version }}-macos-universal.dmg
+            dist/release/SHA256SUMS-macos-universal.txt
           if-no-files-found: error
 
   publish-release:
@@ -120,6 +121,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Download release artifacts
         uses: actions/download-artifact@v4
@@ -131,30 +137,29 @@ jobs:
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "$INPUT_TAG" ]]; then
+          VERSION="$(python3 -I -B -X utf8 scripts/verify-distribution.py version)"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_TAG" ]]; then
             TAG="$INPUT_TAG"
-          elif [[ "${{ github.ref_type }}" == "tag" ]]; then
-            TAG="${{ github.ref_name }}"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            TAG="$REF_NAME"
           else
-            VERSION="$(awk '
-              /^\[workspace\.package\]/ { in_section = 1; next }
-              /^\[/ { in_section = 0 }
-              in_section && /^version[[:space:]]*=/ {
-                split($0, fields, "\"")
-                print fields[2]
-                exit
-              }
-            ' Cargo.toml)"
             TAG="v${VERSION}"
+          fi
+          if [[ "$TAG" != "v${VERSION}" ]]; then
+            echo "Release tag $TAG does not match source version v${VERSION}" >&2
+            exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Generate SHA256SUMS.txt
+      - name: Verify both release manifests and generate SHA256SUMS.txt
         run: |
-          cd release-assets
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          python3 -I -B -X utf8 scripts/verify-distribution.py release --directory release-assets --write-combined
+          python3 -I -B -X utf8 scripts/verify-distribution.py release --directory release-assets
+          cat release-assets/SHA256SUMS.txt
 
       - name: Write release notes
         env:
@@ -193,14 +198,59 @@ jobs:
           下载后可使用 `SHA256SUMS.txt` 核对文件完整性。
           EOF
 
-      - name: Create or update GitHub Release
+      - name: Publish verified GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-            gh release edit "$TAG" --notes-file release-notes.md
+          python3 -I -B -X utf8 scripts/verify-distribution.py release --directory release-assets
+          verify_tag_commit() {
+            local refs commit
+            refs="$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
+            commit="$(printf '%s\n' "$refs" | awk '/\^\{\}$/ { peeled=$1; next } { plain=$1 } END { print peeled ? peeled : plain }')"
+            if [[ -n "$commit" && "$commit" != "$GITHUB_SHA" ]]; then
+              echo "Tag $TAG points to $commit, but the uploaded artifacts were built from $GITHUB_SHA" >&2
+              exit 1
+            fi
+          }
+          verify_tag_commit
+
+          if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft)"; then
+            if [[ "$draft" != "true" && "$draft" != "false" ]]; then
+              echo "Could not determine existing release status" >&2
+              exit 1
+            fi
           else
-            gh release create "$TAG" release-assets/* --title "栗子工作台 $TAG" --notes-file release-notes.md
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "栗子工作台 $TAG" --notes-file release-notes.md
+            draft=true
+          fi
+
+          if [[ "$draft" == "true" ]]; then
+            existing_assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+            while IFS= read -r name; do
+              if [[ -n "$name" && ! -f "release-assets/$name" ]]; then
+                echo "Draft contains an unexpected asset: $name" >&2
+                exit 1
+              fi
+            done <<< "$existing_assets"
+            gh release upload "$TAG" release-assets/* --clobber
+          fi
+
+          # Check the actual remote copies. A failed upload leaves the release in draft;
+          # an existing published release is never overwritten with different bytes.
+          remote_dir="$(mktemp -d)"
+          trap 'rm -rf "$remote_dir"' EXIT
+          gh release download "$TAG" --dir "$remote_dir"
+          python3 -I -B -X utf8 scripts/verify-distribution.py release --directory "$remote_dir"
+          if ! cmp -s release-assets/SHA256SUMS.txt "$remote_dir/SHA256SUMS.txt"; then
+            echo "Remote release assets differ from this build. Existing release preserved." >&2
+            exit 1
+          fi
+          verify_tag_commit
+          if [[ "$draft" == "true" ]]; then
+            gh release edit "$TAG" --notes-file release-notes.md --draft=false
+          fi
+          if [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != "false" ]]; then
+            echo "Release is still in draft after publication" >&2
+            exit 1
           fi

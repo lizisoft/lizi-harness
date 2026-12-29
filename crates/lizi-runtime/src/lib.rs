@@ -18,13 +18,14 @@ mod automatic_check;
 mod budget;
 mod command_review;
 mod compaction;
+mod delivery;
 mod loop_exec;
 mod memory;
 mod permissions;
 mod progress;
 mod resume;
 mod review;
-pub use resume::{inspect_interruption, Interruption};
+pub use resume::{inspect_interruption, AutoResume, AutoResumeReason, Interruption};
 mod subagent;
 mod verifier;
 use serde_json::json;
@@ -190,6 +191,12 @@ pub struct TurnOptions {
     pub verify_command: Option<String>,
 }
 
+#[derive(Default)]
+struct SteeringQueue {
+    items: VecDeque<String>,
+    closed: bool,
+}
+
 /// Live runtime control handle supporting instant Abort, Mid-Turn Steering (插话纠偏),
 /// and interactive Human-in-the-Loop Tool Approvals.
 #[derive(Clone, Default)]
@@ -198,8 +205,9 @@ pub struct RunControl {
     active_workers: Arc<Mutex<usize>>,
     cancelled: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
-    steer_queue: Arc<Mutex<VecDeque<String>>>,
+    steer_queue: Arc<Mutex<SteeringQueue>>,
     pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
+    last_observer: Arc<Mutex<Option<std::time::Instant>>>,
     session_allowed_tools: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -237,14 +245,53 @@ impl RunControl {
     }
 
     pub fn steer(&self, message: impl Into<String>) {
-        if let Ok(mut q) = self.steer_queue.lock() {
-            q.push_back(message.into());
+        self.try_steer(message);
+    }
+
+    pub fn try_steer(&self, message: impl Into<String>) -> bool {
+        let Ok(mut queue) = self.steer_queue.lock() else {
+            return false;
+        };
+        if queue.closed || self.is_aborted() {
+            return false;
+        }
+        queue.items.push_back(message.into());
+        true
+    }
+
+    pub fn try_abort(&self) -> bool {
+        let Ok(queue) = self.steer_queue.lock() else {
+            return false;
+        };
+        if queue.closed || self.is_aborted() {
+            return false;
+        }
+        self.abort();
+        true
+    }
+
+    /// A racing correction either wins a new model step or is rejected so
+    /// that the UI can keep the user's draft while delivery is being checked.
+    fn finish_if_idle(&self) -> bool {
+        let Ok(mut queue) = self.steer_queue.lock() else {
+            return true;
+        };
+        if !queue.items.is_empty() || self.is_aborted() {
+            return false;
+        }
+        queue.closed = true;
+        true
+    }
+
+    fn close_input(&self) {
+        if let Ok(mut queue) = self.steer_queue.lock() {
+            queue.closed = true;
         }
     }
 
     pub fn drain_steers(&self) -> Vec<String> {
         if let Ok(mut q) = self.steer_queue.lock() {
-            q.drain(..).collect()
+            q.items.drain(..).collect()
         } else {
             Vec::new()
         }
@@ -257,6 +304,29 @@ impl RunControl {
         if !self.is_aborted() {
             notified.await;
         }
+    }
+
+    /// Only the current run can vouch for an outstanding approval after a reload.
+    pub fn pending_approval_ids(&self) -> Vec<String> {
+        if let Ok(mut last) = self.last_observer.lock() {
+            *last = Some(std::time::Instant::now());
+        }
+        self.pending_approvals
+            .lock()
+            .map(|pending| {
+                pending
+                    .iter()
+                    .filter(|(_, tx)| !tx.is_closed())
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn observed_after(&self, since: std::time::Instant) -> bool {
+        self.last_observer
+            .lock()
+            .is_ok_and(|last| last.is_some_and(|t| t >= since))
     }
 
     pub fn register_approval(
@@ -349,6 +419,7 @@ pub struct LiziRuntime {
     model_selection: Option<serde_json::Value>,
     recovery_effort: Option<ReasoningEffort>,
     review: review::TurnReview,
+    delivery: delivery::Delivery,
     tools: Arc<ToolRegistry>,
     sandbox: Arc<dyn SandboxBackend>,
     versions: lizi_tools::FileVersionTracker,
@@ -454,6 +525,7 @@ impl LiziRuntime {
             model_selection: None,
             recovery_effort: None,
             review: review::TurnReview::default(),
+            delivery: delivery::Delivery::default(),
             tools,
             sandbox,
             versions,
@@ -543,9 +615,11 @@ impl LiziRuntime {
         let mut total_usage = Usage::default();
         let mut last_event_id = None;
         let mut review = review::TurnReview::default();
+        let mut delivery = delivery::Delivery::default();
 
         for ev in &history {
             review.observe(&ev.kind);
+            delivery.observe(&ev.kind);
             last_event_id = Some(ev.event_id.clone());
             match &ev.kind {
                 EventKind::ConstraintPinned { constraint } => context.pin_constraint(constraint),
@@ -642,6 +716,7 @@ impl LiziRuntime {
             model_selection: None,
             recovery_effort: None,
             review,
+            delivery,
             tools,
             sandbox,
             versions,
@@ -670,6 +745,10 @@ impl LiziRuntime {
             repo_map_enabled: false,
             repo_map_scanned: false,
         })
+    }
+
+    pub fn last_recorded_event(&self) -> Option<&str> {
+        self.last_event_id.as_deref()
     }
 
     pub fn with_autonomy(mut self, config: AutonomyConfig) -> Self {
@@ -810,6 +889,9 @@ impl LiziRuntime {
         }
         let ev = TraceEvent::new(&self.session_id, self.last_event_id.clone(), kind);
         self.store.append(&ev)?;
+        if self.depth == 0 && self.tools.is_project() {
+            self.delivery.observe(&ev.kind);
+        }
         if self.depth == 0 && (self.autonomy.adaptive() || self.continuing_turn) {
             self.review.observe(&ev.kind);
         }

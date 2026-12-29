@@ -116,6 +116,9 @@ impl LiziRuntime {
                 let mut noop_delta = |_: &str| {};
                 let mut noop_reason = |_: &str| {};
 
+                self.emit(EventKind::AuxiliaryRequestStarted {
+                    source: "compaction".into(),
+                })?;
                 let sum_res = tokio::select! {
                     _ = control.wait_abort() => {
                         return Ok(true);

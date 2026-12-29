@@ -35,7 +35,7 @@ async function main() {
       await new Promise(r=>setTimeout(r,100));
     }
     assert(ready,'local test server did not start');
-    assert.equal((await (await fetch(host+'/api/health')).json()).version,'2.3.0');
+    assert.equal((await (await fetch(host+'/api/health')).json()).version,'3.0.0');
     browser=await chromium.launch({headless:true,executablePath:process.env.LIZI_TEST_BROWSER||undefined});
     page=await browser.newPage({viewport:{width:1366,height:850}});
     page.setDefaultTimeout(12000);
@@ -61,8 +61,8 @@ async function main() {
     await review.waitFor();
     assert.equal(fs.readFileSync(bug,'utf8'),before.replace('BROKEN','FIXED'));
     const undo=page.waitForResponse(r=>r.url().endsWith('/recovery')&&r.request().method()==='POST');
-    page.once('dialog',dialog=>dialog.accept());
     await review.locator('.recovery-confirm').click();
+    await page.locator('.confirm-dialog [data-confirm="ok"]').click();
     assert((await undo).ok());
     await review.waitFor({state:'hidden'});
     assert.equal(fs.readFileSync(bug,'utf8'),before);

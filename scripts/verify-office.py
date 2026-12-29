@@ -77,8 +77,15 @@ def test_call(base, model, project, tool, args, accepted=True, deny=False, inter
     if deny:
         require(len(previews) == 1, "declined Office write must still request approval")
     if target is not None and accepted:
-        require(len(previews) == 1 and len(checkpoints) == 1, "write lacks approval or checkpoint receipt")
-        require(sha(target.read_bytes()) == previews[0]["after_sha256"], "Office candidate hash differs from file")
+        require(len(checkpoints) == 1 and checkpoints[0]["path"] == args["path"], "write lacks a matching checkpoint")
+        if mode == "auto":
+            require(not previews, "Auto mode unexpectedly asked for a second Office approval")
+            receipt = json.loads(results[0]["content"])
+            require(receipt["checkpoint"] == checkpoints[0]["checkpoint_id"], "Auto checkpoint not recorded")
+            require(sha(target.read_bytes()) == receipt["sha256"], "Auto output hash does not match its receipt")
+        else:
+            require(len(previews) == 1, "write lacks approval")
+            require(sha(target.read_bytes()) == previews[0]["after_sha256"], "Office candidate hash differs from file")
     elif target is not None:
         require((target.read_bytes() if target.exists() else None) == expected_rejected and not checkpoints, "rejected Office request caused a write")
     print(f"PASS {tool} {args.get('path', '')} accepted={accepted}", flush=True)
@@ -189,7 +196,8 @@ def exercise(base, model, project):
     summary_slides = Presentation(project / "summary.pptx")
     require(len(summary_slides.slides) == 2 and "Office PDF fixture" in summary_slides.slides[1].shapes[1].text, "cross-document PPTX content mismatch")
     test_call(base, model, project, "office_create", {"path": "denied.docx", "content": {"blocks": ["不要创建"]}}, accepted=False, deny=True)
-    test_call(base, model, project, "office_create", {"path": "denied-auto.docx", "content": {"blocks": ["自动模式仍须确认"]}}, accepted=False, deny=True, mode="auto")
+    test_call(base, model, project, "office_create", {"path": "auto.docx", "content": {"blocks": ["自动模式验收"]}}, mode="auto")
+    require("自动模式验收" in [p.text for p in Document(project / "auto.docx").paragraphs], "Auto Office content mismatch")
     test_call(base, model, project, "office_create", {"path": "unsafe.xlsx", "content": {"sheets": [{"name": "表", "rows": [[{"formula": "WEBSERVICE(\"http://invalid\")"}]]}]}}, accepted=False)
     test_call(base, model, project, "office_edit", {"source": "original.docx", "path": "original.docx", "edits": [{"target": "旧项目", "replacement": "拒绝"}]}, accepted=False)
 

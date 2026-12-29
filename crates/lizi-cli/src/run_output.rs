@@ -168,6 +168,11 @@ pub(crate) async fn print_events(
                     approval_unavailable = true;
                 }
             }
+            EventKind::DeliveryReport { report } => {
+                let count = report["files"].as_array().map_or(0, Vec::len);
+                let remaining = report["remaining"].as_array().map_or(0, Vec::len);
+                eprintln!("交付核对 · {count} 份文件 · {remaining} 项待确认");
+            }
             EventKind::TaskReview {
                 attempt,
                 state,

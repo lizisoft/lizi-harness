@@ -6,11 +6,61 @@ function createSessions({
   getRunningSessionIds = () => new Set(),
   onScopeChange = () => {},
   onSessionsChange = () => {},
+  getScopeKey = () => '',
+  onSnapshot = null,
+  onRunningSessions = () => {},
+  onSessionSelected = () => {},
   confirmDialog = ({ message }) => Promise.resolve(typeof confirm === 'function' ? confirm(message) : true),
 }) {
   let allSessions = [];
   let openSeq = 0;
   let openAbort = null;
+  let listSeq = 0;
+  let retryOpen = null;
+  let retryTimer = null;
+
+  let closeMenu = null;
+  const changing = new Set();
+
+  function toggleMenu(trigger, menu) {
+    const wasOpen = trigger.getAttribute('aria-expanded') === 'true';
+    closeMenu?.();
+    if (wasOpen) return;
+    const controller = new AbortController();
+    const options = { signal: controller.signal, capture: true };
+    const anchor = trigger.getBoundingClientRect();
+    // Keep the popover out of a scrolling or transformed sidebar.
+    document.body.appendChild(menu);
+    menu.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    const left = Math.max(6, Math.min(innerWidth - menu.offsetWidth - 6, anchor.right - menu.offsetWidth));
+    const top = anchor.bottom + menu.offsetHeight + 10 <= innerHeight
+      ? anchor.bottom + 4 : Math.max(6, anchor.top - menu.offsetHeight - 4);
+    Object.assign(menu.style, {left: left + 'px', top: top + 'px'});
+    closeMenu = (focus = false) => {
+      controller.abort();
+      trigger.setAttribute('aria-expanded', 'false');
+      menu.hidden = true;
+      trigger.parentElement?.appendChild(menu);
+      closeMenu = null;
+      if (focus) trigger.focus({preventScroll:true});
+    };
+    const dismiss = e => {
+      if (!menu.contains(e.target) && !trigger.contains(e.target)) closeMenu?.();
+    };
+    document.addEventListener('pointerdown', dismiss, options);
+    document.addEventListener('focusin', dismiss, options);
+    document.addEventListener('scroll', e => { if (e.target !== menu) closeMenu?.(); }, options);
+    window.addEventListener('resize', () => closeMenu?.(), options);
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenu?.(true);
+      }
+    }, options);
+    menu.querySelector('button').focus({preventScroll:true});
+  }
 
   function syncActiveSessionRow(activeId, loading = false) {
     const el = $('sessionList');
@@ -25,15 +75,23 @@ function createSessions({
 
   // ==================== CLEAN SESSIONS SIDEBAR (Pinned / Recent / Archived) ====================
   async function loadSessions() {
-    const res = await fetch(`/api/sessions?archived=${session.showArchived}`);
+    const seq = ++listSeq;
+    const projectId = getScopeKey();
+    const archived = session.showArchived;
+    const res = await fetch(`/api/sessions?archived=${archived}&project_id=${encodeURIComponent(projectId)}`, { cache: 'no-store' });
     const data = await res.json();
+    if (seq !== listSeq || projectId !== getScopeKey() || archived !== session.showArchived) return null;
+    if (!res.ok) throw new Error(data.error || '读取会话列表失败');
     allSessions = data.sessions || [];
+    onRunningSessions(data.running_session_ids || [], projectId, allSessions);
     renderSessionList();
     onSessionsChange(allSessions, session.showArchived);
     return allSessions.reduce((latest,item)=>!latest||Date.parse(item.updated_at)>Date.parse(latest.updated_at)?item:latest,null);
   }
 
   function renderSessionList() {
+    closeMenu?.();
+    const scope = getScopeKey();
     const el = $('sessionList');
     el.innerHTML = '';
 
@@ -68,14 +126,27 @@ function createSessions({
         row.dataset.sid = s.session_id;
         row.innerHTML = `
           <span class="session-running-dot" aria-label="运行中" title="运行中"></span>
-          <div class="session-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</div>
+          <button type="button" class="session-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</button>
           <div class="session-ops">
+            <button type="button" class="op-btn session-more" aria-label="对话操作" aria-expanded="false" title="对话操作">···</button>
+            <div class="session-menu" hidden>
             <button class="op-btn${s.pinned ? ' is-pinned' : ''}" data-op="pin" title="${s.pinned ? '取消置顶' : '置顶'}">${ICONS.pin}</button>
             <button class="op-btn" data-op="rename" title="重命名">${ICONS.rename}</button>
             <button class="op-btn" data-op="archive" title="${s.archived ? '移出归档' : '归档'}">${ICONS.archive}</button>
             <button class="op-btn danger" data-op="delete" title="删除">${ICONS.trash}</button>
+            </div>
           </div>
         `;
+        const trigger = row.querySelector('.session-more');
+        const menu = row.querySelector('.session-menu');
+        trigger.addEventListener('click', e => {
+          e.stopPropagation();
+          if (scope === getScopeKey()) toggleMenu(trigger, menu);
+        });
+        for (const item of menu.querySelectorAll('button')) {
+          item.type = 'button';
+          item.append(item.title);
+        }
         row.addEventListener('click', (e) => {
           if (e?.target?.closest?.('.session-ops, .session-rename-input')) return;
           return openSession(s.session_id, s.title);
@@ -86,45 +157,59 @@ function createSessions({
         });
         row.querySelector('[data-op="pin"]').addEventListener('click', async (e) => {
           e.stopPropagation();
-          await patchSession(s.session_id, { pinned: !s.pinned });
+          closeMenu?.(true);
+          await changeSession(s.session_id, scope, { pinned: !s.pinned });
         });
         row.querySelector('[data-op="rename"]').addEventListener('click', (e) => {
           e.stopPropagation();
+          closeMenu?.();
+          if (scope !== getScopeKey()) return;
           const titleEl = row.querySelector('.session-title');
           row.classList.add('is-renaming');
           const inp = document.createElement('input');
           inp.type = 'text';
           inp.className = 'session-rename-input';
           inp.value = s.title;
+          inp.setAttribute('aria-label', '对话名称');
           titleEl.replaceWith(inp);
           inp.focus();
           inp.select();
-          const commit = async () => {
+          const restore = () => {
+            inp.replaceWith(titleEl);
             row.classList.remove('is-renaming');
+          };
+          const commit = async () => {
             const val = inp.value.trim();
-            if (val && val !== s.title) {
-              await patchSession(s.session_id, { title: val });
-              if (session.id === s.session_id) {
-                session.title = val;
-                $('chatTitle').textContent = val;
-              }
-            } else {
-              loadSessions();
+            restore();
+            if (!val || val === s.title || scope !== getScopeKey()) return;
+            if (await changeSession(s.session_id, scope, {title:val}) && session.id === s.session_id && scope === getScopeKey()) {
+              session.title = val;
+              $('chatTitle').textContent = val;
             }
           };
-          inp.addEventListener('blur', commit);
+          inp.addEventListener('blur', commit, {once:true});
           inp.addEventListener('keydown', (ev) => {
+            if (ev.isComposing || ev.keyCode === 229) return;
             if (ev.key === 'Enter') { ev.preventDefault(); inp.blur(); }
-            if (ev.key === 'Escape') { inp.removeEventListener('blur', commit); row.classList.remove('is-renaming'); loadSessions(); }
+            if (ev.key === 'Escape') {
+              ev.preventDefault();
+              ev.stopPropagation();
+              inp.removeEventListener('blur', commit);
+              restore();
+              titleEl.focus({preventScroll:true});
+            }
           });
         });
         row.querySelector('[data-op="archive"]').addEventListener('click', async (e) => {
           e.stopPropagation();
-          await patchSession(s.session_id, { archived: !s.archived });
-          showToast(s.archived ? '已恢复到最近对话' : '已归档');
+          closeMenu?.(true);
+          if (await changeSession(s.session_id, scope, { archived: !s.archived })) {
+            showToast(s.archived ? '已恢复到最近对话' : '已归档');
+          }
         });
         row.querySelector('[data-op="delete"]').addEventListener('click', async (e) => {
           e.stopPropagation();
+          closeMenu?.(true);
           if (getRunningSessionIds().has(s.session_id)) return showToast('请先停止该对话的运行任务。');
           const ok = await confirmDialog({
             title: '删除对话',
@@ -133,13 +218,12 @@ function createSessions({
             cancelText: '取消',
             danger: true,
           });
-          if (!ok) return;
-          const r = await fetch(`/api/sessions/${encodeURIComponent(s.session_id)}`, { method: 'DELETE' });
-          if (r.ok) {
+          if (!ok || scope !== getScopeKey()) return;
+          if (getRunningSessionIds().has(s.session_id)) return showToast('请先停止该对话的运行任务。');
+          if (await changeSession(s.session_id, scope, null)) {
             if (session.id === s.session_id) resetToNewChat();
             showToast('已删除');
-            loadSessions();
-          } else { const data = await r.json().catch(() => ({})); showToast(data.error || '未删除该会话，请稍后重试。'); }
+          }
         });
         el.appendChild(row);
       }
@@ -153,13 +237,28 @@ function createSessions({
     }
   }
 
-  async function patchSession(sid, body) {
-    const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    if (r.ok) loadSessions();
+  async function changeSession(sid, scope, body) {
+    if (scope !== getScopeKey() || changing.has(sid)) return false;
+    changing.add(sid);
+    try {
+      const url = `/api/sessions/${encodeURIComponent(sid)}?project_id=${encodeURIComponent(scope)}`;
+      const r = await fetch(url, body === null ? { method:'DELETE' } : {
+        method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body),
+      });
+      if (scope !== getScopeKey()) return false;
+      if (!r.ok) {
+        const data = await r.json().catch(() => ({}));
+        showToast(data.error || '未能修改对话，请稍后重试。');
+        return false;
+      }
+      await loadSessions().catch(() => showToast('已更新对话，列表暂未刷新。'));
+      return scope === getScopeKey();
+    } catch {
+      if (scope === getScopeKey()) showToast('连接中断，请刷新列表核对操作结果。');
+      return false;
+    } finally {
+      changing.delete(sid);
+    }
   }
 
   function upsertRunningSession(sid, title) {
@@ -187,64 +286,114 @@ function createSessions({
   }
 
   function resetToNewChat() {
+    invalidateOpen();
     onScopeChange();
     session.id = null;
     session.title = '新对话';
     session.events = [];
+    session.loading = false;
+    onSessionSelected(null);
     $('chatTitle').textContent = '新对话';
     renderTimeline();
     syncCheckpointsHeader();
     onViewChanged();
   }
 
-  async function openSession(sid, title) {
-    if (sid === session.id && isStreaming()) return;
-    const reqSeq = ++openSeq;
-    openAbort?.abort?.();
+  function invalidateOpen() {
+    closeMenu?.();
+    ++openSeq;
+    openAbort?.abort();
     openAbort = null;
-    const prevId = session.id;
-    const prevTitle = session.title;
-    const prevEvents = session.events;
+    clearTimeout(retryTimer);
+    retryOpen = null;
+  }
+
+  function showLoading(message, retry) {
+    const tl = $('timeline');
+    $('mainPane')?.classList.remove('is-empty');
+    tl.replaceChildren();
+    const inner = document.createElement('div');
+    inner.className = 'timeline-inner';
+    const notice = document.createElement('div');
+    notice.className = 'reconnect-state';
+    notice.dataset.state = retry ? 'offline' : 'loading';
+    notice.setAttribute('role', 'status');
+    notice.textContent = message;
+    if (retry) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn-outline';
+      button.textContent = '重新连接';
+      button.addEventListener('click', retry);
+      notice.appendChild(button);
+    }
+    inner.appendChild(notice);
+    tl.appendChild(inner);
+  }
+
+  if (typeof window !== 'undefined') window.addEventListener('online', () => retryOpen?.());
+
+  async function openSession(sid, title) {
+    if (sid === session.id && !session.loading && isStreaming()) return;
+    title = allSessions.find(item => item.session_id === sid)?.title || title;
+    invalidateOpen();
+    const reqSeq = openSeq;
+    const projectId = getScopeKey();
+    const current = () => reqSeq === openSeq && projectId === getScopeKey() && sid === session.id;
     if (session.id !== sid) onScopeChange();
     $('cpPopover')?.classList?.add('hidden');
     $('modelPopover')?.classList?.add('hidden');
     $('modePopover')?.classList?.add('hidden');
     if (attachRunningSession(sid)) {
+      session.loading = false;
+      onSessionSelected(sid);
       $('chatTitle').textContent = session.title || title || '对话';
       syncActiveSessionRow(sid, false);
       syncCheckpointsHeader();
+      onViewChanged();
       return;
     }
     session.id = sid;
     session.title = title || '对话';
+    session.events = [];
+    session.loading = true;
+    onSessionSelected(sid);
     $('chatTitle').textContent = session.title;
     syncActiveSessionRow(sid, true);
+    // The previous conversation must not stay actionable under the new ID
+    // while its history is being loaded.
+    showLoading('正在读取对话与任务状态…');
+    syncCheckpointsHeader();
+    onViewChanged();
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     openAbort = ctrl;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), 15000) : null;
     try {
-      const res = await fetch(
-        `/api/sessions/${encodeURIComponent(sid)}/events`,
-        ctrl ? { signal: ctrl.signal, cache: 'no-store' } : undefined,
-      );
-      const data = await res.json().catch(() => ({}));
-      if (reqSeq !== openSeq) return;
-      if (!res.ok) throw new Error(data.error || '读取会话失败');
-      session.events = data.events || [];
-      renderTimeline(data.running);
-      globalThis.LiziContinuity?.render(sid, data.interruption);
+      const data = await globalThis.LiziReconnect.read(sid, projectId, ctrl?.signal);
+      if (!current()) return;
+      session.loading = false;
+      onSessionSelected(sid);
+      if (onSnapshot) onSnapshot(sid, data);
+      else {
+        session.events = data.events;
+        renderTimeline(data.running, data.pending_approval_ids || []);
+        globalThis.LiziContinuity?.render(sid, data.interruption);
+      }
       syncCheckpointsHeader();
       syncActiveSessionRow(sid, false);
       onViewChanged();
     } catch (err) {
-      if (reqSeq !== openSeq) return;
-      session.id = prevId;
-      session.title = prevTitle;
-      session.events = prevEvents;
-      $('chatTitle').textContent = prevTitle;
-      syncActiveSessionRow(prevId, false);
+      if (!current()) return;
+      session.loading = true;
+      retryOpen = () => { if (current()) void openSession(sid, title); };
+      const retry = () => retryOpen?.();
+      const message = err?.status
+        ? `${err.message} 请核对当前项目或重新打开对话。`
+        : '暂时无法连接，正在重新读取这条对话。';
+      showLoading(message, retry);
+      syncActiveSessionRow(sid, true);
       onViewChanged();
-      showToast(err?.name === 'AbortError' ? '读取会话超时，请重试' : (err?.message || '读取会话失败'));
+      if (!err?.status || err.status >= 500) retryTimer = setTimeout(retry, 1800);
     } finally {
       if (timer !== null) clearTimeout(timer);
       if (openAbort === ctrl) openAbort = null;
@@ -587,5 +736,5 @@ function createSessions({
     loadSessions();
   }
 
-  return { loadSessions, openSession, renderSessionList, resetToNewChat, syncCheckpointsHeader, forkCurrentSession, upsertRunningSession, syncRunningDots };
+  return { loadSessions, openSession, renderSessionList, resetToNewChat, syncCheckpointsHeader, forkCurrentSession, upsertRunningSession, syncRunningDots, openRecovery };
 }

@@ -1,4 +1,4 @@
-# 2.2 模型能力与原生接口
+# 3.0 模型能力与原生接口
 
 栗子支持已有的 OpenAI 兼容 Chat Completions、Anthropic Messages 和离线 Mock。2.0 增加可单独选择的 OpenAI Responses API。模型协议的选择与本地工具执行策略相互独立。模型可通过函数调用自主管理任务，栗子的本地工具权限、审批、并行读写约束和结果回执继续生效。
 

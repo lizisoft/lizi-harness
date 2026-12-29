@@ -1,4 +1,6 @@
-use super::{json, EventKind, LiziRuntime, ToolCall, ToolResult, ToolSpec, TraceEvent};
+use super::{
+    json, review::TurnReview, EventKind, LiziRuntime, ToolCall, ToolResult, ToolSpec, TraceEvent,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -155,8 +157,7 @@ impl StepProgress {
 
     pub fn begin_calls(&mut self, calls: &[ToolCall]) {
         self.calls.clear();
-        let has_work_call = calls.iter().any(|call| call.name != "update_task_plan");
-        if has_work_call && self.direct {
+        if !calls.is_empty() && self.direct {
             if !self.step_had_progress {
                 self.stale_steps = self.stale_steps.saturating_add(1);
             }
@@ -311,7 +312,7 @@ fn plan_from_call(call: &ToolCall) -> anyhow::Result<TaskPlan> {
 pub(super) fn plan_spec() -> ToolSpec {
     ToolSpec {
         name: "update_task_plan".into(),
-        description: "Optionally record or revise a working plan for this turn when useful for complex work or resumption. Supply the complete current plan after changes. Stable step IDs aid continuity. A plan is an editable model hypothesis; mark actual results with concise evidence. For multi-step work, reconcile pending steps before delivery. Optionally declare files you actually need to write in outputs. Receipt checks never substitute for testing.".into(),
+        description: "Optionally record or revise a working plan for complex work or resumption. Supply the complete current plan after changes. Keep stable IDs for unfinished steps even if the approach changes. Mark actual results with concise evidence. Declare files you actually need to write in outputs. Rewriting the plan does not erase outstanding work or failed receipts. Explain a no-op output revision after directly reading that file. Receipt checks never substitute for testing.".into(),
         input_schema: json!({
             "type":"object",
             "properties":{
@@ -325,28 +326,61 @@ pub(super) fn plan_spec() -> ToolSpec {
                     },"required":["id","task","status"],"additionalProperties":false
                 }},
                 "outputs":{"type":"array","maxItems":24,"items":{"type":"string","maxLength":512},"description":"Optional project-relative files that must be written in this turn. Omit reads, no-op checks and deletions. Revise if the goal changes."},
-                "revision_reason":{"type":"string","maxLength":400,"description":"Explain a change of approach or removal of a previously committed output"}
+                "revision_reason":{"type":"string","maxLength":400,"description":"Explain a change of approach or a no-op supported by a fresh complete read of the retired output"}
             },"required":["goal","steps"],"additionalProperties":false
         }),
     }
 }
 
-/// Updating step labels alone does not erase the files the model committed to.
-/// The model may explain a revised scope, and user steering always takes priority.
-fn reconcile_plan(mut next: TaskPlan, old: Option<&TaskPlan>) -> anyhow::Result<TaskPlan> {
-    if next.revision_reason.trim().is_empty() {
-        if let Some(old) = old {
-            let mut seen = next
-                .outputs
+/// A revision changes the working approach. It cannot erase a concrete
+/// commitment by changing labels or claiming completion without new work.
+/// A later user instruction resets the plan; a no-op file revision needs a
+/// complete successful read of that file and a reason.
+fn reconcile_plan(
+    mut next: TaskPlan,
+    old: Option<&TaskPlan>,
+    evidence: &TurnReview,
+) -> anyhow::Result<TaskPlan> {
+    if let Some(old) = old {
+        let multi_part = old.steps.len() >= 2 || !old.outputs.is_empty();
+        let requires_receipt =
+            !old.outputs.is_empty() || evidence.has_work_receipts() || evidence.has_reviewed();
+        if multi_part {
+            for previous in old
+                .steps
                 .iter()
-                .filter_map(|s| super::review::output_key(s))
-                .collect::<HashSet<_>>();
-            for path in &old.outputs {
-                if let Some(key) = super::review::output_key(path) {
-                    if seen.insert(key) {
-                        anyhow::ensure!(next.outputs.len()<24,"Combined output list exceeds 24 files. Reconcile the scope and provide a revision reason.");
-                        next.outputs.push(path.clone());
+                .filter(|step| step.status != PlanStatus::Done)
+            {
+                if let Some(step) = next.steps.iter_mut().find(|step| step.id == previous.id) {
+                    if step.status == PlanStatus::Done
+                        && requires_receipt
+                        && !evidence.work_since_plan()
+                    {
+                        *step = previous.clone();
                     }
+                } else {
+                    anyhow::ensure!(
+                        next.steps.len() < 24,
+                        "Combined plan exceeds 24 steps. Keep stable IDs for unfinished work."
+                    );
+                    next.steps.push(previous.clone());
+                }
+            }
+        }
+        let mut seen = next
+            .outputs
+            .iter()
+            .filter_map(|s| super::review::output_key(s))
+            .collect::<HashSet<_>>();
+        for path in &old.outputs {
+            if !next.revision_reason.trim().is_empty() && evidence.inspected_since_plan(path) {
+                continue;
+            }
+            if let Some(key) = super::review::output_key(path) {
+                if seen.insert(key) {
+                    anyhow::ensure!(next.outputs.len() < 24,
+                        "Combined output list exceeds 24 files. Retain outstanding commitments, or inspect a legitimately unnecessary output before revising.");
+                    next.outputs.push(path.clone());
                 }
             }
         }
@@ -363,6 +397,7 @@ fn reconcile_plan(mut next: TaskPlan, old: Option<&TaskPlan>) -> anyhow::Result<
 pub(super) fn recover_plan(events: &[TraceEvent]) -> Option<TaskPlan> {
     let mut plan = None;
     let mut pending = HashMap::new();
+    let mut evidence = TurnReview::default();
     for event in events {
         match &event.kind {
             EventKind::UserMessage { .. } | EventKind::UserSteered { .. } => {
@@ -377,7 +412,7 @@ pub(super) fn recover_plan(events: &[TraceEvent]) -> Option<TaskPlan> {
             EventKind::ToolCallCompleted { result } if result.tool_name == "update_task_plan" => {
                 if let Some(proposed) = pending.remove(&result.call_id) {
                     if result.ok {
-                        if let Ok(merged) = reconcile_plan(proposed, plan.as_ref()) {
+                        if let Ok(merged) = reconcile_plan(proposed, plan.as_ref(), &evidence) {
                             plan = Some(merged);
                         }
                     }
@@ -385,6 +420,7 @@ pub(super) fn recover_plan(events: &[TraceEvent]) -> Option<TaskPlan> {
             }
             _ => {}
         }
+        evidence.observe(&event.kind);
     }
     plan
 }
@@ -413,11 +449,11 @@ impl LiziRuntime {
             )
         } else {
             match plan_from_call(call)
-                .and_then(|plan| reconcile_plan(plan, self.task_plan.as_ref()))
+                .and_then(|plan| reconcile_plan(plan, self.task_plan.as_ref(), &self.review))
             {
                 Ok(plan) => {
                     self.set_task_plan(Some(plan));
-                    (true, "Working plan recorded. Plan status is model-reported and does not replace actual receipts or verification.".to_string())
+                    (true, "Working plan recorded. Unfinished commitments are retained until supported by actual receipts or a justified revision. Plan status is model-reported and does not replace verification.".to_string())
                 }
                 Err(error) => (false, format!("Invalid task plan: {error}")),
             }
@@ -460,6 +496,7 @@ mod tests {
 
     #[test]
     fn output_commitments_survive_status_only_updates_but_accept_revisions() {
+        let mut evidence = TurnReview::default();
         let mut call = ToolCall {
             id: "p".into(),
             name: "update_task_plan".into(),
@@ -469,14 +506,41 @@ mod tests {
         };
         let initial = plan_from_call(&call).unwrap();
         call.arguments = json!({"goal":"write files","steps":[]});
-        let update = reconcile_plan(plan_from_call(&call).unwrap(), Some(&initial)).unwrap();
+        let update =
+            reconcile_plan(plan_from_call(&call).unwrap(), Some(&initial), &evidence).unwrap();
         assert_eq!(update.outputs, initial.outputs);
         let mut large = update.clone();
         large.outputs = (0..24).map(|i| format!("new-{i}.txt")).collect();
-        assert!(reconcile_plan(large, Some(&initial)).is_err());
+        assert!(reconcile_plan(large, Some(&initial), &evidence).is_err());
         call.arguments["revision_reason"] = json!("The requested document already matches.");
+        assert_eq!(
+            reconcile_plan(plan_from_call(&call).unwrap(), Some(&initial), &evidence)
+                .unwrap()
+                .outputs,
+            initial.outputs
+        );
+        evidence.observe(&EventKind::ToolCallStarted {
+            call: ToolCall {
+                id: "read".into(),
+                name: "read_file".into(),
+                arguments: json!({"path":"docs/api.md"}),
+            },
+        });
+        let content = "File: docs/api.md (lines 1-1 of 1)\n    1 | Already matches".to_string();
+        evidence.observe(&EventKind::ToolCallCompleted {
+            result: ToolResult {
+                call_id: "read".into(),
+                tool_name: "read_file".into(),
+                ok: true,
+                total_bytes: content.len(),
+                content,
+                truncated: false,
+                artifact_id: None,
+                duration_ms: 0,
+            },
+        });
         assert!(
-            reconcile_plan(plan_from_call(&call).unwrap(), Some(&initial))
+            reconcile_plan(plan_from_call(&call).unwrap(), Some(&initial), &evidence)
                 .unwrap()
                 .outputs
                 .is_empty()
@@ -494,6 +558,37 @@ mod tests {
         }
         call.arguments["outputs"] = json!(["./a", "a"]);
         assert!(plan_from_call(&call).is_err());
+    }
+
+    #[test]
+    fn a_plan_rewrite_cannot_erase_unfinished_steps_or_declare_them_done_without_work() {
+        let mut call = ToolCall {
+            id: "plan".into(),
+            name: "update_task_plan".into(),
+            arguments: json!({
+                "goal":"Update both records",
+                "steps":[
+                    {"id":"a","task":"Update A","status":"pending"},
+                    {"id":"b","task":"Update B","status":"in_progress"}
+                ],
+                "outputs":["a.txt","b.txt"]
+            }),
+        };
+        let initial = plan_from_call(&call).unwrap();
+        call.arguments = json!({
+            "goal":"Update one record",
+            "steps":[{"id":"a","task":"Update A","status":"done","evidence":"All done"}],
+            "outputs":["a.txt"],
+            "revision_reason":"Changed scope"
+        });
+        let revision = reconcile_plan(
+            plan_from_call(&call).unwrap(),
+            Some(&initial),
+            &TurnReview::default(),
+        )
+        .unwrap();
+        assert_eq!(revision.steps, initial.steps);
+        assert_eq!(revision.outputs, initial.outputs);
     }
 
     #[test]

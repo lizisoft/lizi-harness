@@ -82,6 +82,8 @@ def inspect_page(target, connect, screenshot):
                 return {url: location.href, title: document.title,
                     ready: document.readyState === 'complete',
                     studio: visible('btnNewChat') && visible('btnGeneralMode'),
+                    version: document.querySelector('.modal-nav-foot')?.textContent?.trim(),
+                    settings: [...document.querySelectorAll('.modal-nav .mnav-btn[data-stab]')].map(el => el.dataset.stab),
                     width: innerWidth, height: innerHeight};
             })()""",
             "returnByValue": True,
@@ -95,7 +97,7 @@ def inspect_page(target, connect, screenshot):
         return result
 
 
-def check(binary, screenshot):
+def check(binary, screenshot, entry=None):
     from websockets.sync.client import connect
 
     user = windows_api()
@@ -125,10 +127,13 @@ def check(binary, screenshot):
             return find_window(user, process, window_class)
 
         def show_existing():
-            assert subprocess.run(command, cwd=workspace, env=env, timeout=12).returncode == 0
+            # Use the portable entry on reactivation to catch a launcher pointing to an old build.
+            secondary = [str(entry), *command[1:]] if entry else command
+            assert subprocess.run(secondary, cwd=workspace, env=env, timeout=12).returncode == 0
 
         try:
             url, state = wait_for(health, "service health")
+            assert state["version"] == "3.0.0", "wrong service version"
             tray = wait_for(lambda: window("LiziStudioTrayWindow"), "tray window")
             assert not window("LiziStudioAppWindow"), "--no-open displayed the desktop window"
             show_existing()
@@ -151,6 +156,9 @@ def check(binary, screenshot):
                 return None
 
             page = wait_for(rendered_page, "WebView2 DOM and rendered workbench controls", 40)
+            assert page["version"] == "栗子工作台 v3.0", page["version"]
+            assert page["settings"] == ["general", "models", "memories", "extensions", "security", "advanced"], page["settings"]
+            print("PASS matching desktop UI and service version 3.0, six settings categories")
             print(f"PASS native window and rendered workbench {page['width']}×{page['height']} ({page['title']})")
             assert user.PostMessageW(app, 0x10, 0, 0)  # WM_CLOSE
             wait_for(lambda: not user.IsWindowVisible(app), "close-to-tray")
@@ -182,7 +190,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, required=True)
     parser.add_argument("--screenshot", type=Path)
+    parser.add_argument("--entry", type=Path, help="Also exercise the portable start-lizi.bat entry point")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("This check requires an interactive Windows session.")
-    check(args.bin.resolve(strict=True), args.screenshot)
+    check(args.bin.resolve(strict=True), args.screenshot, args.entry.resolve(strict=True) if args.entry else None)
