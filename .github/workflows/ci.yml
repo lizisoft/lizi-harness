@@ -15,7 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        # Use the standard Intel pool for native tests when hosted arm64 capacity
+        # is constrained. The signed DMG still includes both Apple architectures.
+        os: [windows-latest, macos-26-intel]
 
     steps:
       - name: Checkout repository
