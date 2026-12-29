@@ -93,9 +93,14 @@ try {
             $installer = Get-Item -LiteralPath $installerPath
             if ($installer.Length -eq 0) { throw 'Installer is empty' }
             $info = $installer.VersionInfo
-            if ($info.FileVersion -ne "$version.0" -or $info.ProductVersion -notin @($version, "$version.0")) {
-                throw "Unexpected installer version: FileVersion=$($info.FileVersion), ProductVersion=$($info.ProductVersion)"
+            # Inno Setup pads its fixed-width version resources with trailing spaces.
+            # Check both version strings after removing only the padding.
+            $fileVersion = ([string]$info.FileVersion).TrimEnd([char]' ')
+            $productVersion = ([string]$info.ProductVersion).TrimEnd([char]' ')
+            if ($fileVersion -ne "$version.0" -or $productVersion -notin @($version, "$version.0")) {
+                throw "Unexpected installer version: FileVersion=$fileVersion, ProductVersion=$productVersion"
             }
+            Write-Host "[Verified] Installer versions: $fileVersion / $productVersion"
             $assets += $installerName
         } else {
             Write-Warning 'Inno Setup is unavailable. This build produces the portable ZIP and VSIX only. The SHA256 manifest will list only the files generated in this run.'
