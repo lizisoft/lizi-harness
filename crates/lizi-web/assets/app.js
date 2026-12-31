@@ -417,39 +417,62 @@
 
   const MODEL_ONBOARDING = Object.freeze({
     deepseek: {
-      label: 'DeepSeek', provider: 'openai',
+      label: 'DeepSeek', provider: 'openai', group: 0,
       endpoint: 'https://api.deepseek.com/v1', preferred: ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat'],
     },
+    dashscope: {
+      label: '阿里云百炼', provider: 'openai', group: 0,
+      endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1', preferred: ['qwen-plus', 'qwen-turbo'],
+    },
+    volcengine: {
+      label: '火山引擎（豆包 / 方舟）', provider: 'openai', group: 0,
+      endpoint: 'https://ark.cn-beijing.volces.com/api/v3', preferred: [],
+    },
+    siliconflow: {
+      label: '硅基流动（SiliconFlow）', provider: 'openai', group: 0,
+      endpoint: 'https://api.siliconflow.cn/v1', preferred: [],
+    },
+    moonshot: {
+      label: '月之暗面（Kimi）', provider: 'openai', group: 0,
+      endpoint: 'https://api.moonshot.cn/v1', preferred: [],
+    },
+    zhipu: {
+      label: '智谱 AI（GLM）', provider: 'openai', group: 0,
+      endpoint: 'https://open.bigmodel.cn/api/paas/v4', preferred: [],
+    },
     openai: {
-      label: 'OpenAI', provider: 'openai',
+      label: 'OpenAI', provider: 'openai', group: 1,
       endpoint: 'https://api.openai.com/v1', preferred: ['gpt-5-mini', 'gpt-4.1-mini', 'gpt-4o-mini'],
     },
     anthropic: {
-      label: 'Claude', provider: 'anthropic',
+      label: 'Claude', provider: 'anthropic', group: 1,
       endpoint: 'https://api.anthropic.com', preferred: [],
     },
     gemini: {
-      label: 'Gemini', provider: 'openai',
+      label: 'Gemini', provider: 'openai', group: 1,
       endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai',
       preferred: ['gemini-2.5-flash', 'gemini-2.5-flash-lite'],
     },
-    dashscope: {
-      label: '阿里云百炼', provider: 'openai',
-      endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1', preferred: ['qwen-plus', 'qwen-turbo'],
-    },
     openrouter: {
-      label: 'OpenRouter', provider: 'openai',
+      label: 'OpenRouter', provider: 'openai', group: 1,
       endpoint: 'https://openrouter.ai/api/v1', preferred: [],
     },
     ollama: {
-      label: '本地 Ollama', provider: 'openai',
+      label: '本地 Ollama', provider: 'openai', group: 2,
       endpoint: 'http://127.0.0.1:11434/v1', preferred: [],
+    },
+    custom: {
+      label: '自定义兼容接口', provider: 'openai', group: 2,
+      endpoint: '', preferred: [],
     },
   });
 
-  function onboardingService(id) {
+  function onboardingService(id, customBase = '', stored = config.profiles.find((profile) => profile.id === id)) {
     const preset = MODEL_ONBOARDING[id];
-    const stored = config.profiles.find((profile) => profile.id === id);
+    if (id === 'custom') {
+      return { local: isLocalModelEndpoint(customBase), preset, stored: null,
+        apiBase: customBase, canUse: true };
+    }
     const local = id === 'ollama';
     const enteredBase = String(stored?.api_base || '').trim().replace(/\/+$/, '');
     const apiBase = enteredBase || preset.endpoint;
@@ -460,6 +483,33 @@
       local, preset, stored, apiBase,
       canUse: expectedProvider && matchesEndpoint && (!stored?.api_key || Boolean(enteredBase)),
     };
+  }
+
+  function normalizeOnboardingBase(value) {
+    try {
+      const url = new URL(value.trim());
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password
+          || url.search || url.hash) return '';
+      return url.href.replace(/\/+$/, '');
+    } catch {
+      return '';
+    }
+  }
+
+  function newCustomProfileId() {
+    let id;
+    do {
+      id = 'custom_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+    } while (config.profiles.some((profile) => profile.id === id));
+    return id;
+  }
+
+  function profileGroup(profile) {
+    if (isMockProfile(profile)) return 3;
+    const preset = MODEL_ONBOARDING[profile.id];
+    if (!preset || profile.id === 'custom') return 2;
+    const service = onboardingService(profile.id, '', profile);
+    return service.canUse ? preset.group : 2;
   }
 
   function isOnboardingChatModel(model) {
@@ -520,14 +570,19 @@
     const card = $('modelOnboardingTemplate').content.firstElementChild.cloneNode(true);
     const provider = card.querySelector('#onboardingProvider');
     const key = card.querySelector('#onboardingKey');
+    const base = card.querySelector('#onboardingBaseUrl');
+    const baseField = card.querySelector('[data-field="base"]');
     const hint = card.querySelector('#onboardingHint');
     const model = card.querySelector('#onboardingModel');
     const modelField = card.querySelector('[data-field="model"]');
+    const manual = card.querySelector('#onboardingModelId');
+    const manualField = card.querySelector('[data-field="manual-model"]');
+    const manualToggle = card.querySelector('#onboardingManualToggle');
     const status = card.querySelector('#onboardingStatus');
     const submit = card.querySelector('.model-onboarding-submit');
     const offline = card.querySelector('.model-onboarding-offline');
     const settings = card.querySelector('.model-onboarding-settings');
-    let available = [], discovered = null;
+    let available = [], discovered = null, customId = null, manualEntry = false;
 
     function setStatus(message = '', error = false) {
       status.textContent = message;
@@ -536,29 +591,37 @@
     }
 
     function setBusy(busy) {
-      [provider, key, model, offline, settings, submit].forEach((control) => {
+      [provider, key, base, model, manual, manualToggle, offline, settings, submit].forEach((control) => {
         control.disabled = busy;
       });
     }
 
     function resetModels() {
-      available = []; discovered=null;
+      available = []; discovered = null; customId = null; manualEntry = false;
       model.replaceChildren();
+      manual.value = '';
       modelField.classList.add('hidden');
+      manualField.classList.add('hidden');
+      manualToggle.classList.add('hidden');
       setStatus();
     }
 
     function updateProvider() {
       key.value = '';
+      base.value = '';
       resetModels();
+      const custom = provider.value === 'custom';
       const service = onboardingService(provider.value);
-      card.querySelector('[data-field="key"]').classList.toggle('hidden', service.local || !service.canUse);
+      baseField.classList.toggle('hidden', !custom);
+      card.querySelector('[data-field="key"]').classList.toggle('hidden', !custom && (service.local || !service.canUse));
       submit.classList.toggle('hidden', !service.canUse);
       settings.classList.toggle('hidden', service.canUse);
       if (!service.canUse) {
         hint.textContent = '这项服务使用自定义配置，可在模型管理中测试并启用。';
+      } else if (custom) {
+        hint.textContent = '填写兼容 OpenAI 的服务地址，可包含网关子路径。本机服务可留空密钥。';
       } else if (service.local) {
-        hint.textContent = '请先启动本机 Ollama，并下载至少一个模型。连接本机无需填写密钥。';
+        hint.textContent = '请先启动本机 Ollama，并准备至少一个模型。连接本机无需填写密钥。';
       } else if (service.stored?.api_key) {
         hint.textContent = '留空可使用已保存的密钥，也可以粘贴一个新密钥。';
       } else {
@@ -569,6 +632,26 @@
 
     provider.addEventListener('change', updateProvider);
     key.addEventListener('input', resetModels);
+    base.addEventListener('input', () => {
+      key.value = '';
+      resetModels();
+    });
+    function showManualModel() {
+      manualEntry = true;
+      manualField.classList.remove('hidden');
+      modelField.classList.add('hidden');
+      manualToggle.classList.toggle('hidden', available.length === 0);
+      manualToggle.textContent = '返回模型列表';
+      manual.focus();
+    }
+    manualToggle.addEventListener('click', () => {
+      if (!manualEntry) return showManualModel();
+      manualEntry = false;
+      manualField.classList.add('hidden');
+      modelField.classList.remove('hidden');
+      manualToggle.textContent = '手动填写模型 ID';
+      model.focus();
+    });
     settings.addEventListener('click', () => openSettingsModal('connections',provider.value));
     offline.addEventListener('click', async () => {
       setBusy(true);
@@ -590,8 +673,15 @@
     card.querySelector('form').addEventListener('submit', async (event) => {
       event.preventDefault();
       if (submit.disabled) return;
-      const id = provider.value;
-      const { local, preset, stored, apiBase, canUse } = onboardingService(id);
+      const serviceId = provider.value;
+      const isCustom = serviceId === 'custom';
+      const customBase = isCustom ? normalizeOnboardingBase(base.value) : '';
+      if (isCustom && !customBase) {
+        setStatus('请填入有效的 HTTP 或 HTTPS 服务地址。', true);
+        base.focus();
+        return;
+      }
+      const { local, preset, stored, apiBase, canUse } = onboardingService(serviceId, customBase);
       if (!canUse) return;
       const enteredKey = key.value.trim();
       const apiKey = enteredKey || stored?.api_key || '';
@@ -601,16 +691,31 @@
         return;
       }
 
+      if (manualEntry && !manual.value.trim()) {
+        setStatus('请填写服务商提供的模型 ID。', true);
+        manual.focus();
+        return;
+      }
+      if (isCustom && !customId) customId = newCustomProfileId();
+      const id = isCustom ? customId : serviceId;
       setBusy(true);
       let failureNote = local
         ? '未找到本机模型。请确认 Ollama 已启动并下载了模型。'
         : '获取模型失败，请检查密钥、服务权限与网络后重试。';
       try {
-        if (available.length === 0) {
+        if (!manualEntry && available.length === 0) {
           setStatus('正在获取可用模型…');
-          const discovery = await onboardingRequest('/api/config/models', {
-            profile_id: id, provider: preset.provider, api_base: apiBase, api_key: apiKey,
-          }, failureNote);
+          let discovery;
+          try {
+            discovery = await onboardingRequest('/api/config/models', {
+              profile_id: id, provider: preset.provider, api_base: apiBase, api_key: apiKey,
+            }, failureNote);
+          } catch (error) {
+            showManualModel();
+            const authError = error.message === '访问密钥未通过验证，请检查后重试。';
+            setStatus(authError ? error.message : '无法获取模型列表，请填写服务商提供的模型 ID 后测试。', authError);
+            return;
+          }
           discovered=discovery.capabilities||null;
           available = Array.isArray(discovery.models)
             ? [...new Set(discovery.models
@@ -619,8 +724,9 @@
               .filter((value) => value && isOnboardingChatModel(value)))]
             : [];
           if (available.length === 0) {
-            failureNote = '服务已连接，但没有找到可对话的模型。请在模型管理中检查可用型号。';
-            throw new Error(failureNote);
+            showManualModel();
+            setStatus('没有找到可对话的模型，请填写服务商提供的模型 ID 后测试。');
+            return;
           }
           for (const name of available) {
             const option = document.createElement('option');
@@ -629,12 +735,23 @@
             model.appendChild(option);
           }
           model.value = selectOnboardingModel(available, preset.preferred, stored?.model);
+          manualToggle.textContent = '手动填写模型 ID';
+          manualToggle.classList.remove('hidden');
+          if (isCustom || serviceId === 'volcengine') {
+            modelField.classList.remove('hidden');
+            setStatus(`已找到 ${available.length} 个模型，选好后点击「测试并开始」。`);
+            return;
+          }
         }
 
         if (!card.isConnected) return;
+        const selectedModel = manualEntry ? manual.value.trim() : model.value;
+        const models = [...new Set([selectedModel, ...available])];
         const profile = {
-          id, label: stored?.label || preset.label, provider: preset.provider, api_base: apiBase,
-          api_key: apiKey, model: model.value, available_models: available,
+          ...stored,
+          id, label: stored?.label || (isCustom ? `${preset.label} · ${new URL(apiBase).host}` : preset.label),
+          provider: preset.provider, api_base: apiBase, api_key: apiKey,
+          model: selectedModel, available_models: available.includes(selectedModel) ? available : models,
         };
         setStatus(`正在测试 ${profile.model}…`);
         failureNote = local
@@ -645,7 +762,12 @@
         if (!card.isConnected) return;
         setStatus('连接成功，正在保存…');
         failureNote = '模型连接成功，但保存失败。请重试。';
-        const profiles = config.profiles.some((item) => item.id === id)
+        const current = config.profiles.find((item) => item.id === id);
+        if (current && (isCustom || !stored || current.provider !== stored.provider
+            || current.api_base !== stored.api_base || current.api_key !== stored.api_key)) {
+          throw new Error(failureNote);
+        }
+        const profiles = current
           ? config.profiles.map((item) => item.id === id ? profile : item)
           : [...config.profiles, profile];
         try {
@@ -662,7 +784,7 @@
       } catch (error) {
         const known = error.message === failureNote || error.message === '访问密钥未通过验证，请检查后重试。';
         setStatus(known ? error.message : failureNote, true);
-        modelField.classList.toggle('hidden', available.length < 2);
+        modelField.classList.toggle('hidden', manualEntry || available.length === 0);
       } finally {
         setBusy(false);
       }
@@ -767,10 +889,16 @@
 
     // Strictly show ONLY the active provider's models!
     const ap = activeProfile();
-    $('popProviderTitle').textContent = ap ? `${ap.label} 模型` : '模型';
+    $('popProviderTitle').textContent = isMockProfile(ap) ? '离线体验' : (ap ? `${ap.label} 模型` : '模型');
+    $('btnPopOpenSettings').classList.toggle('is-connection-needed', isMockProfile(ap) || !profileReady(ap));
 
     if (!ap) {
-      list.innerHTML = '<div style="padding:8px;font-size:12px;color:var(--text-3)">尚未配置模型，请点击右上角「切换平台 / Key」。</div>';
+      list.innerHTML = '<div style="padding:8px;font-size:12px;color:var(--text-3)">尚未配置模型，请点击「管理模型」连接服务商。</div>';
+      return;
+    }
+
+    if (isMockProfile(ap)) {
+      list.innerHTML = '<div style="padding:8px;font-size:12px;color:var(--text-3)">连接真实模型，开始日常对话。</div>';
       return;
     }
 
@@ -784,7 +912,7 @@
       : rawModels;
 
     if (models.length === 0) {
-      list.innerHTML = '<div style="padding:8px;font-size:12px;color:var(--text-3)">暂无模型，请在设置中同步最新模型列表。</div>';
+      list.innerHTML = '<div style="padding:8px;font-size:12px;color:var(--text-3)">暂无模型，请点击「管理模型」同步模型列表。</div>';
       return;
     }
 
@@ -1463,7 +1591,13 @@
     panel.scrollTop=0;
     if(tab==='general'||tab==='security')studioPreferences.sync();
     if(tab==='security')window.LiziWorkbench?.guard();
-    if(tab==='models')studioPreferences.models();
+    if(tab==='models'){
+      studioPreferences.models();
+      const needsModel = isMockProfile(activeProfile()) || !profileReady(activeProfile());
+      $('manageConnections').textContent = needsModel ? '连接真实模型' : '管理模型';
+      $('manageConnections').classList.toggle('btn-solid', needsModel);
+      $('manageConnections').classList.toggle('btn-outline', !needsModel);
+    }
     if(tab==='connections')renderProfileEditor();
     if(tab==='runtime')syncGeneralFields();
     if(tab==='mcp')renderMcpList();
@@ -1497,7 +1631,7 @@
     editorCapabilities=new Map();
     if (preferredProfileId && config.profiles.some((p) => p.id === preferredProfileId)) {
       editingProfileId = preferredProfileId;
-    } else if (config.active_profile_id === 'mock') {
+    } else if (isMockProfile(activeProfile())) {
       const firstReal = config.profiles.find((p) => p.provider !== 'mock');
       editingProfileId = firstReal ? firstReal.id : config.active_profile_id;
     } else {
@@ -1595,13 +1729,23 @@
   function renderProfileEditor() {
     const list = $('profileList');
     list.innerHTML = '';
-    // Put real AI providers first and place offline demo mode cleanly at the bottom
-    const ordered = [...editorProfiles].sort((a,b)=>{
-      const aMock = a.provider === 'mock' ? 1 : 0;
-      const bMock = b.provider === 'mock' ? 1 : 0;
-      return aMock - bMock;
-    });
+    const presetOrder = Object.keys(MODEL_ONBOARDING);
+    const groupNames = ['国内直连', '海外主力', '自定义 / 本地', '离线体验'];
+    const rank = (profile) => {
+      const index = presetOrder.indexOf(profile.id);
+      return index < 0 ? presetOrder.length : index;
+    };
+    const ordered = [...editorProfiles].sort((a,b)=>profileGroup(a)-profileGroup(b)||rank(a)-rank(b));
+    let lastGroup = -1;
     for (const p of ordered) {
+      const group = profileGroup(p);
+      if (group !== lastGroup) {
+        const heading = document.createElement('div');
+        heading.className = 'provider-group-heading';
+        heading.textContent = groupNames[group];
+        list.appendChild(heading);
+        lastGroup = group;
+      }
       const btn = document.createElement('button');
       btn.className = 'provider-item' + (p.id === editingProfileId ? ' active' : '');
       const ok = profileReady(p);
@@ -1839,7 +1983,20 @@
   }
 
   // ==================== WIRING ====================
+  function openRevision(file, instruction = '', onPreviewConfirmed) {
+    const profile = activeProfile();
+    const useModel = profileReady(profile) && !isMockProfile(profile);
+    return globalThis.LiziRevision.open({
+      file, instruction, onPreviewConfirmed,
+      projectId: activeProjectId || '', getProjectId: () => activeProjectId || '',
+      modelLabel: useModel ? [profile.label, profile.model].filter(Boolean).join(' · ') : '',
+      profileId: profile?.id, getProfileId: () => activeProfile()?.id,
+      binding: modelBinding || '', getBinding: () => modelBinding || '',
+    });
+  }
+
   function bindEvents() {
+    $('btnOpenRevision')?.addEventListener('click', () => openRevision());
     $('btnCollapseSidebar').addEventListener('click', () => {
       $('sidebar').classList.add('collapsed');
       $('btnExpandSidebar').classList.remove('hidden');
@@ -2138,12 +2295,15 @@
     });
 
     const dz = $('composerDropZone');
-    dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('drag-over'); });
+    dz.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      if (!$('revisionDialog')?.open) dz.classList.add('drag-over');
+    });
     dz.addEventListener('dragleave', () => dz.classList.remove('drag-over'));
     dz.addEventListener('drop', async (e) => {
       e.preventDefault();
       dz.classList.remove('drag-over');
-      if (e.dataTransfer?.files?.length) await handleFilesSelected(e.dataTransfer.files);
+      if (!$('revisionDialog')?.open && e.dataTransfer?.files?.length) await handleFilesSelected(e.dataTransfer.files);
     });
 
     const syncSendDraftState = () => {
@@ -2429,6 +2589,7 @@
   const conversation = createConversation({
     $, session, ICONS, timeline, showToast, escapeHtml, renderMarkdown, wireCopyButtons,
     activeProfile, profileReady, openSettingsModal, loadSessions, loadGitDiff, syncCheckpointsHeader,
+    openRevision,
     getModelDestinationKey:studioPreferences.destination,
     getScopeKey:()=>activeProjectId||'',
     onRunsChange: (ids) => {

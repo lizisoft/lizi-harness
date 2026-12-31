@@ -50,6 +50,7 @@ impl TestWorkspace {
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             processes: Arc::new(ProcessManager::new()),
             mcp_pool: Arc::new(AsyncMutex::new(McpPool::default())),
+            revision_transport: Arc::default(),
         }
     }
 }
@@ -1568,5 +1569,217 @@ async fn trusted_local_mode_persists_globally_across_saves_switches_and_restart(
     assert_eq!(
         root_store.load_config().sandbox_mode,
         lizi_protocol::SandboxMode::OsNative
+    );
+}
+
+#[test]
+fn revision_cold_transport_keeps_model_effort_and_binding() {
+    use lizi_llm::ModelApi;
+    use lizi_protocol::ReasoningEffort;
+    let mut cfg = HarnessConfig::default();
+    let mut profile = cfg
+        .profiles
+        .iter()
+        .find(|profile| profile.id == "openai")
+        .unwrap()
+        .clone();
+    profile.api_key = "synthetic-secret".into();
+    cfg.active_profile_id = profile.id.clone();
+    for (model, effort) in [
+        ("gpt-5.2", ReasoningEffort::XHigh),
+        ("gpt-6", ReasoningEffort::Max),
+        ("gpt-5", ReasoningEffort::Off),
+        ("o3", ReasoningEffort::High),
+    ] {
+        profile.model = model.into();
+        cfg.profiles = vec![profile.clone()];
+        cfg.reasoning_effort = effort;
+        cfg.model_policies
+            .entry(profile.id.clone())
+            .or_default()
+            .chat_fallback = true;
+        let saved = serde_json::to_value(&cfg).unwrap();
+        let binding = policy::binding(&cfg, &profile);
+        let selected = policy::doc_transport(&cfg, &profile).unwrap();
+        assert_eq!(selected.api, ModelApi::Responses, "{model}");
+        assert_eq!(selected.reason, "official_tool_reasoning");
+        assert_eq!(selected.effort, effort, "{model}");
+        assert_eq!(
+            crate::document_transport(&cfg).unwrap(),
+            json!({"api":"responses","reason":"official_tool_reasoning","effort":effort})
+        );
+        assert_eq!(serde_json::to_value(&cfg).unwrap(), saved);
+        assert_eq!(policy::binding(&cfg, &profile), binding);
+    }
+}
+
+#[test]
+fn revision_transport_never_infers_official_address_from_compatible_endpoints() {
+    use lizi_llm::ModelApi;
+    let cfg = HarnessConfig::default();
+    let mut profile = cfg
+        .profiles
+        .iter()
+        .find(|profile| profile.id == "openai")
+        .unwrap()
+        .clone();
+    profile.model = "gpt-5.2".into();
+    for base in [
+        "https://api.openai.com/v1",
+        "https://API.OPENAI.COM:443/v1/",
+        "", // configured_provider's default is exactly the official base
+    ] {
+        profile.api_base = base.into();
+        assert_eq!(
+            policy::doc_transport(&cfg, &profile).unwrap().api,
+            ModelApi::Responses,
+            "{base}"
+        );
+    }
+    profile.provider = "openai_compat".into();
+    for base in [
+        "https://api.deepseek.com/v1",
+        "http://127.0.0.1:9999/v1",
+        "https://gateway.invalid/v1",
+        "https://api.openai.com.evil.invalid/v1",
+        "https://api.openai.com@evil.invalid/v1",
+        "https://evil.invalid/api.openai.com/v1",
+        "https://api.openai.com:444/v1",
+        "http://api.openai.com/v1",
+        "https://api.openai.com/v2",
+        "https://api.openai.com/v1?other=1",
+        "https://api.openai.com/v1#other",
+        "https://name:pass@api.openai.com/v1",
+    ] {
+        profile.api_base = base.into();
+        let selected = policy::doc_transport(&cfg, &profile).unwrap();
+        assert_eq!(selected.api, ModelApi::ChatCompletions, "{base}");
+        assert_eq!(selected.reason, "configured_api", "{base}");
+    }
+    profile.api_base = "https://api.openai.com/v1".into();
+    assert_eq!(
+        policy::doc_transport(&cfg, &profile).unwrap().api,
+        ModelApi::Responses
+    );
+    profile.provider = "openrouter".into();
+    assert_eq!(
+        policy::doc_transport(&cfg, &profile).unwrap().api,
+        ModelApi::ChatCompletions
+    );
+}
+
+#[test]
+fn revision_transport_respects_explicit_protocol_and_model_limits() {
+    use lizi_llm::ModelApi;
+    let mut cfg = HarnessConfig::default();
+    let mut profile = cfg
+        .profiles
+        .iter()
+        .find(|profile| profile.id == "openai")
+        .unwrap()
+        .clone();
+    for model in [
+        "gpt-4o",
+        "gpt-4.5-preview",
+        "gpt-50-unknown",
+        "gpt-5-chat-latest",
+        "gpt-5-realtime-preview",
+        "gpt-5-audio-preview",
+        "o1-preview",
+        "o1-mini",
+        "unknown-alias",
+        "vendor/gpt-5.2",
+        "deepseek-reasoner",
+    ] {
+        profile.model = model.into();
+        assert_eq!(
+            policy::doc_transport(&cfg, &profile).unwrap().api,
+            ModelApi::ChatCompletions,
+            "{model}"
+        );
+    }
+    profile.model = "gpt-5.2".into();
+    cfg.model_policies
+        .entry(profile.id.clone())
+        .or_default()
+        .overrides
+        .insert(profile.model.clone(), json!({"tools":false}));
+    assert_eq!(
+        policy::doc_transport(&cfg, &profile).unwrap().api,
+        ModelApi::ChatCompletions
+    );
+    profile.provider = "openai_responses".into();
+    profile.api_base = "https://gateway.invalid/v1".into();
+    let selected = policy::doc_transport(&cfg, &profile).unwrap();
+    assert_eq!(selected.api, ModelApi::Responses);
+    assert_eq!(selected.reason, "configured_api");
+    profile.provider = "anthropic".into();
+    assert_eq!(
+        policy::doc_transport(&cfg, &profile).unwrap().api,
+        ModelApi::AnthropicMessages
+    );
+}
+
+#[test]
+fn revision_responses_off_requires_the_reasoning_levels_declaration() {
+    use lizi_llm::CapabilitySource;
+    use lizi_protocol::ReasoningEffort;
+    let mut cfg = HarnessConfig::default();
+    let mut profile = cfg
+        .profiles
+        .iter()
+        .find(|profile| profile.id == "openai")
+        .unwrap()
+        .clone();
+    profile.provider = "openai_responses".into();
+    profile.model = "gpt-5".into();
+    let id = profile.id.clone();
+    let model = profile.model.clone();
+    assert!(!policy::declared_off_support(&cfg, &profile, &model).unwrap());
+    cfg.model_policies
+        .entry(id.clone())
+        .or_default()
+        .discovered
+        .insert(model.clone(), json!({"context_window":200000}));
+    let caps = policy::capabilities(&cfg, &profile, &model).unwrap();
+    assert_eq!(caps.provenance, CapabilitySource::ProviderMetadata);
+    assert!(caps
+        .reasoning_levels
+        .unwrap()
+        .contains(&ReasoningEffort::Off));
+    assert!(!policy::declared_off_support(&cfg, &profile, &model).unwrap());
+
+    cfg.model_policies
+        .get_mut(&id)
+        .unwrap()
+        .discovered
+        .insert(model.clone(), json!({"reasoning_levels":["off","high"]}));
+    assert!(policy::declared_off_support(&cfg, &profile, &model).unwrap());
+    cfg.model_policies
+        .get_mut(&id)
+        .unwrap()
+        .overrides
+        .insert(model.clone(), json!({"context_window":160000}));
+    assert!(policy::declared_off_support(&cfg, &profile, &model).unwrap());
+    for levels in [json!(["high"]), json!([])] {
+        cfg.model_policies
+            .get_mut(&id)
+            .unwrap()
+            .overrides
+            .insert(model.clone(), json!({"reasoning_levels":levels}));
+        assert!(!policy::declared_off_support(&cfg, &profile, &model).unwrap());
+    }
+    cfg.model_policies.get_mut(&id).unwrap().discovered.clear();
+    cfg.model_policies
+        .get_mut(&id)
+        .unwrap()
+        .overrides
+        .insert(model.clone(), json!({"reasoning_levels":["off","high"]}));
+    assert!(policy::declared_off_support(&cfg, &profile, &model).unwrap());
+    assert_eq!(
+        policy::capabilities(&cfg, &profile, &model)
+            .unwrap()
+            .provenance,
+        CapabilitySource::LegacyCompatibility
     );
 }

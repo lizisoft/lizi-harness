@@ -4,6 +4,10 @@
 .sb-tools .nav-item {gap:7px;padding:7px 9px;font-size:13px;min-width:0;}
 .sb-tools .nav-item svg {width:15px;height:15px;flex:none;color:var(--text-2);transition:color 0.14s ease;}
 .sb-tools .nav-item:hover svg {color:var(--text);}
+.sb-tools #btnOpenRevision {grid-column:1/-1;}
+.attach-chip button.attachment-revise {padding:3px 8px;color:var(--blue);font-weight:600;white-space:nowrap;border:1px solid var(--border);border-radius:5px;}
+.attach-chip button.attachment-revise:hover {background:var(--bg-hover);text-decoration:underline;}
+.attach-chip button.attachment-revise:focus-visible {outline:2px solid var(--blue);outline-offset:2px;}
 #settingsModal.tool-view .modal-nav {display:none;}
 #settingsModal.tool-view .modal {grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);}
 .modal .modal-top {gap:10px;}
@@ -94,3 +98,7 @@ html[data-detail=balanced] .turn-status[data-outcome=unverified]:not([data-conve
   .sb-tools {margin-block:1px;}
   .sb-tools .nav-item {padding-block:4px;}
 }
+
+/* Keep the connection entry and provider groups easy to scan. */
+#btnPopOpenSettings.is-connection-needed {font-size:13px;font-weight:600;padding:5px 8px;border:1px solid var(--border-strong);border-radius:6px;color:var(--blue);}
+.provider-group-heading {padding:8px 8px 2px;font-size:12px;font-weight:600;color:var(--text-2);}

@@ -271,7 +271,9 @@ globalThis.LiziWorkbench = (() => {
     if(k.type==='inference_configured'){
       const model=node('details','v2-runtime'),mode=k.mode==='Adaptive'?'自适应执行':'基础执行';
       const s=k.selection, method={auto:'自动',deep:'深入',fast:'快速',manual:'手动'};
-      model.append(node('summary','',(method[s?.preference]||mode)+' · '+k.model));
+      const offline=k.api==='Mock'||(!k.api&&k.model==='demo-mock');
+      model.append(node('summary','',(method[s?.preference]||mode)+' · '+(offline?'离线体验':k.model)));
+      if(offline){model.append(info('尚未连接真实模型'));host.append(model);return;}
       if(s){
         model.append(info([s.route,s.effort_reason,s.tuning_reason].filter(Boolean).join(' · ')));
         if(s.effort && s.effort!=='off')model.append(info('思考强度 · '+(EFFORT_DISPLAY[s.effort]||s.effort)));

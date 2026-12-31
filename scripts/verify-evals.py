@@ -1,4 +1,4 @@
-"""Run Lizi Harness 3.0 paired evaluations from a checkout, including with Python isolated mode."""
+"""Run Lizi Harness 3.1 paired evaluations from a checkout, including with Python isolated mode."""
 from pathlib import Path
 import runpy
 

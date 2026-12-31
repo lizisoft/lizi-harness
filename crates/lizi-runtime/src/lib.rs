@@ -25,6 +25,7 @@ mod permissions;
 mod progress;
 mod resume;
 mod review;
+pub mod revision;
 pub use resume::{inspect_interruption, AutoResume, AutoResumeReason, Interruption};
 mod subagent;
 mod verifier;
@@ -447,6 +448,7 @@ pub struct LiziRuntime {
     unresolved_merges: usize,
     repo_map_enabled: bool,
     repo_map_scanned: bool,
+    revision: Option<revision::RevisionGate>,
 }
 
 impl LiziRuntime {
@@ -553,6 +555,7 @@ impl LiziRuntime {
             unresolved_merges: 0,
             repo_map_enabled: false,
             repo_map_scanned: false,
+            revision: None,
         };
 
         rt.emit(EventKind::SessionStarted {
@@ -744,6 +747,7 @@ impl LiziRuntime {
             unresolved_merges: 0,
             repo_map_enabled: false,
             repo_map_scanned: false,
+            revision: None,
         })
     }
 
@@ -889,6 +893,9 @@ impl LiziRuntime {
         }
         let ev = TraceEvent::new(&self.session_id, self.last_event_id.clone(), kind);
         self.store.append(&ev)?;
+        if let Some(revision) = &mut self.revision {
+            revision.observe(&ev.kind);
+        }
         if self.depth == 0 && self.tools.is_project() {
             self.delivery.observe(&ev.kind);
         }

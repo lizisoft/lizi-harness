@@ -1,4 +1,4 @@
-"""Paired, isolated Lizi Harness 3.0 evaluation runner. Uses only the Python standard library."""
+"""Paired, isolated Lizi Harness 3.1 evaluation runner. Uses only the Python standard library."""
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
@@ -571,8 +571,8 @@ def write_html(path, report):
     kind = "本机合成确定性模型 · 评测机制验证" if report["kind"] == "synthetic" else "用户显式选择的真实模型 · 受限文件任务"
     created = datetime.fromisoformat(report["created_at"]).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     html = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>栗子 Harness 3.0 配对评测</title><style>body{{font:10.5pt/1.65 SimSun,"宋体",serif;color:#24272b;background:#f6f7f9;margin:0}}main{{max-width:1250px;margin:auto;padding:28px}}h1{{margin:0;font-size:21pt;color:#163858}}h2{{font-size:14pt;margin:23px 0 10px;color:#163858}}p{{color:#525965}}table{{font-family:inherit;font-size:inherit;border-collapse:collapse;width:100%;background:white}}th,td{{font-family:inherit;font-size:inherit;border:1px solid #dce0e5;padding:9px;text-align:left;word-break:break-word}}thead{{background:#e9eef6}}.scroll{{overflow:auto}}code{{word-break:break-all;font:inherit}}thead{{background:#203e5e;color:#fff}}tbody tr:nth-child(even){{background:#f1f5f9}}tbody tr:hover{{background:#e2f2ee}}.scroll table{{min-width:1110px}}@media(max-width:600px){{main{{padding:15px}}h1{{font-size:17pt}}}}</style>
-<main><h1>栗子 Harness 3.0 配对评测</h1><p>{kind} · {cell(created)}</p>
+<title>栗子 Harness 3.1 配对评测</title><style>body{{font:10.5pt/1.65 SimSun,"宋体",serif;color:#24272b;background:#f6f7f9;margin:0}}main{{max-width:1250px;margin:auto;padding:28px}}h1{{margin:0;font-size:21pt;color:#163858}}h2{{font-size:14pt;margin:23px 0 10px;color:#163858}}p{{color:#525965}}table{{font-family:inherit;font-size:inherit;border-collapse:collapse;width:100%;background:white}}th,td{{font-family:inherit;font-size:inherit;border:1px solid #dce0e5;padding:9px;text-align:left;word-break:break-word}}thead{{background:#e9eef6}}.scroll{{overflow:auto}}code{{word-break:break-all;font:inherit}}thead{{background:#203e5e;color:#fff}}tbody tr:nth-child(even){{background:#f1f5f9}}tbody tr:hover{{background:#e2f2ee}}.scroll table{{min-width:1110px}}@media(max-width:600px){{main{{padding:15px}}h1{{font-size:17pt}}}}</style>
+<main><h1>栗子 Harness 3.1 配对评测</h1><p>{kind} · {cell(created)}</p>
 <p>模型 {cell(report['model'])} · 每轮最多 {cell(report['budget']['max_steps'])} 步及模型请求 · 配对数 {len(report['pairs'])} · 配对有效 {'是' if report['comparable'] else '否'}</p>
 <p>脚本结果仅代表指定任务与证据。耗时和估算用量只供对照，实际费用请查看服务商账单。各轮失败均纳入汇总。</p>
 <p>两组共享相同的三种文件工具。计费变更任务额外允许框架原生的可选计划工具（若可用），其定义与调用单独保存在模型请求凭证中。</p>

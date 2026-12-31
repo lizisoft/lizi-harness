@@ -196,6 +196,9 @@ pub(crate) struct AppState {
     pub(crate) active_runs: Arc<Mutex<HashMap<String, RunControl>>>,
     pub(crate) processes: Arc<ProcessManager>,
     pub(crate) mcp_pool: Arc<AsyncMutex<McpPool>>,
+    /// Last successful document protocol negotiation, scoped to one Studio.
+    /// No credentials, model client, messages or document state are cached.
+    pub(crate) revision_transport: Arc<Mutex<Option<(String, std::time::Instant)>>>,
     pub(crate) jobs: Arc<crate::jobs::JobStore>,
     pub(crate) channels: crate::channels::ChannelStore,
 }
@@ -269,6 +272,7 @@ impl AppState {
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             processes: Arc::new(ProcessManager::new()),
             mcp_pool: Arc::new(AsyncMutex::new(McpPool::default())),
+            revision_transport: Arc::default(),
         }
     }
 

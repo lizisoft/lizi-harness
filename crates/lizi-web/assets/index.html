@@ -49,6 +49,7 @@
         </button>
         <section class="sb-tools" aria-label="我的工具">
           <div class="sb-section-head">我的工具</div>
+          <button type="button" id="btnOpenRevision" class="nav-item" title="改一份 Word，保留原件并核对修改"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M8 8h4M8 12h2M8 16h1"/><path d="M12 16l1-4 7-7a2 2 0 0 0-3-3l-7 7" transform="translate(2 1) scale(.9)"/></svg><span>Word 改稿</span></button>
           <button type="button" id="btnOpenLibrary" class="nav-item"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H9a3 3 0 0 1 3 3v14a2.5 2.5 0 0 0-2.5-2.5H4.5A2.5 2.5 0 0 1 2 15V5.5Z"/><path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H15a3 3 0 0 0-3 3v14a2.5 2.5 0 0 1 2.5-2.5h5A2.5 2.5 0 0 0 22 15V5.5Z"/></svg><span>知识库</span></button>
           <button type="button" id="btnOpenOffice" class="nav-item"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2.5H7a2.5 2.5 0 0 0-2.5 2.5v14A2.5 2.5 0 0 0 7 21.5h10a2.5 2.5 0 0 0 2.5-2.5V7.5L14.5 2.5Z"/><path d="M14 2.5V8h5.5"/><path d="M8.5 13h7"/><path d="M8.5 17h4.5"/></svg><span>办公文档</span></button>
           <button type="button" id="btnOpenJobs" class="nav-item"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2"/><path d="M9.5 2.5h5"/><path d="M12 2.5V5"/><path d="m18.2 6.8 1.3-1.3"/></svg><span>定时任务</span></button>
@@ -168,14 +169,29 @@
               <div class="model-onboarding-field">
                 <label for="onboardingProvider">服务商</label>
                 <select id="onboardingProvider">
-                  <option value="deepseek">DeepSeek</option>
-                  <option value="openai">OpenAI</option>
-                  <option value="anthropic">Claude</option>
-                  <option value="gemini">Gemini</option>
-                  <option value="dashscope">阿里云百炼</option>
-                  <option value="openrouter">OpenRouter</option>
-                  <option value="ollama">本地 Ollama</option>
+                  <optgroup label="国内直连">
+                    <option value="deepseek">DeepSeek</option>
+                    <option value="dashscope">阿里云百炼</option>
+                    <option value="volcengine">火山引擎（豆包 / 方舟）</option>
+                    <option value="siliconflow">硅基流动（SiliconFlow）</option>
+                    <option value="moonshot">月之暗面（Kimi）</option>
+                    <option value="zhipu">智谱 AI（GLM）</option>
+                  </optgroup>
+                  <optgroup label="海外主力">
+                    <option value="openai">OpenAI</option>
+                    <option value="anthropic">Claude</option>
+                    <option value="gemini">Gemini</option>
+                    <option value="openrouter">OpenRouter</option>
+                  </optgroup>
+                  <optgroup label="自定义 / 本地">
+                    <option value="ollama">本地 Ollama</option>
+                    <option value="custom">自定义兼容接口</option>
+                  </optgroup>
                 </select>
+              </div>
+              <div class="model-onboarding-field hidden" data-field="base">
+                <label for="onboardingBaseUrl">服务地址（Base URL）</label>
+                <input type="text" id="onboardingBaseUrl" placeholder="https://example.com/gateway/v1" autocomplete="off" spellcheck="false" aria-describedby="onboardingHint" />
               </div>
               <div class="model-onboarding-field" data-field="key">
                 <label for="onboardingKey">访问密钥</label>
@@ -185,6 +201,11 @@
                 <label for="onboardingModel">使用模型</label>
                 <select id="onboardingModel"></select>
               </div>
+              <div class="model-onboarding-field hidden" data-field="manual-model">
+                <label for="onboardingModelId">模型 ID</label>
+                <input type="text" id="onboardingModelId" placeholder="填写服务商提供的模型 ID" autocomplete="off" spellcheck="false" />
+              </div>
+              <button type="button" id="onboardingManualToggle" class="link-action hidden">手动填写模型 ID</button>
             </div>
             <div id="onboardingHint" class="model-onboarding-hint"></div>
             <div id="onboardingStatus" class="model-onboarding-status hidden" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -214,7 +235,7 @@
             <textarea
               id="promptInput"
               rows="1"
-              placeholder="说说想做什么，也可以拖入文档或图片…"
+              placeholder="说说想做什么，也可以拖入文档或图片（Word 支持改稿）…"
             ></textarea>
 
             <div class="composer-bar">
@@ -277,7 +298,7 @@
                     <div class="pop-section">
                       <div class="pop-label">
                         <span id="popProviderTitle">模型</span>
-                        <button id="btnPopOpenSettings" class="pop-link">管理服务商</button>
+                        <button id="btnPopOpenSettings" class="pop-link">管理模型</button>
                       </div>
                       <div id="popModelList" class="pop-model-list"></div>
                       <div id="popModelFooter" class="pop-model-footer hidden"></div>
@@ -351,7 +372,7 @@
         <button type="button" class="mnav-btn" data-stab="extensions"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><path d="M17 14v6"/><path d="M14 17h6"/></svg><span>扩展中心</span></button>
         <button type="button" class="mnav-btn" data-stab="security"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3 4 6v5q0 7 8 11 8-4 8-11V6z"/><path d="m8.5 12 2.4 2.4 4.6-5"/></svg><span>安全与权限</span></button>
         <button type="button" class="mnav-btn" data-stab="advanced"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 17h16M8 4v6M16 14v6"/></svg><span>高级设置</span></button>
-        <div class="modal-nav-foot">栗子工作台 v3.0</div>
+        <div class="modal-nav-foot">栗子工作台 v3.1</div>
       </div>
 
       <div class="modal-content">
@@ -579,7 +600,7 @@
           <div id="stab-models" class="stab-panel hidden easy-panel">
             <div class="easy-current">
               <div><span class="sr-desc" id="easyProfile"></span><b id="easyModel"></b></div>
-              <button type="button" data-stab="connections" id="manageConnections" class="btn-outline">连接或更换模型</button>
+              <button type="button" data-stab="connections" id="manageConnections" class="btn-outline">管理模型</button>
             </div>
             <div class="setting-row setting-row-stack">
               <div class="sr-title">思考方式</div>

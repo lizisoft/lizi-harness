@@ -4,6 +4,9 @@ mod package;
 mod pdf;
 mod slides;
 mod word;
+pub mod revision_doc;
+pub mod revision_state;
+pub mod revision_tools;
 
 use crate::{edit::Snapshot, Tool, ToolContext, ToolRegistry};
 use anyhow::{bail, ensure, Context, Result};

@@ -161,6 +161,7 @@ impl LiziRuntime {
         let mut steps = 0usize;
         let mut next_effort = None;
         let mut outstanding = None;
+        let mut revision_status = None;
         let final_answer: String;
         let mut budget_stopped = false;
         let mut aborted = false;
@@ -224,6 +225,9 @@ impl LiziRuntime {
                 self.context.set_active_steer(message.clone());
                 self.context.push_message(message);
                 self.emit(EventKind::UserSteered { content: steer_msg })?;
+                if self.revision.is_some() {
+                    self.context.set_verification_feedback(None);
+                }
                 next_effort = None;
                 self.step_progress.mark_progress();
                 self.context.set_runtime_guidance(None);
@@ -259,9 +263,12 @@ impl LiziRuntime {
                     })?;
                 }
                 autonomy::StepDecision::Reconsider => {
-                    self.context.set_runtime_guidance(Some(
-                        "The recent work window produced no new tool receipts. Reconsider the approach, choose a materially different diagnostic or summarize the concrete blocker. Avoid repeating identical calls.".into(),
-                    ));
+                    let guidance = if self.revision.is_some() {
+                        "近期重复操作没有取得新的文档证据。必要的分页、不同查询及新版本回读仍可使用；请根据已读证据和当前验收状态推进修复。若用户要求确已满足，直接提交候选进行独立复核。"
+                    } else {
+                        "The recent work window produced no new tool receipts. Reconsider the approach, choose a materially different diagnostic or summarize the concrete blocker. Avoid repeating identical calls."
+                    };
+                    self.context.set_runtime_guidance(Some(guidance.into()));
                     self.emit(EventKind::AutonomyBudgetExtended {
                         previous_limit: steps,
                         new_limit: steps.saturating_add(1),
@@ -281,7 +288,15 @@ impl LiziRuntime {
                 }
             }
 
-            if self.maybe_compact(&tool_specs, &control).await? {
+            // A scoped revision can request a single independent audit of its
+            // validated snapshot. This uses the same request, limits and abort
+            // controls as every agent step, with an independent read-only prompt.
+            let review_context = self
+                .revision
+                .as_mut()
+                .and_then(revision::RevisionGate::take_review_context);
+            let reviewing_revision = review_context.is_some();
+            if !reviewing_revision && self.maybe_compact(&tool_specs, &control).await? {
                 aborted = true;
                 self.emit(EventKind::RunAborted {
                     reason: "用户手动中断上下文压缩".into(),
@@ -296,7 +311,32 @@ impl LiziRuntime {
             }
             steps += 1;
             *attempted = steps;
-            let compiled = self.context.compile(&tool_specs);
+            let request_tools = if reviewing_revision {
+                &[][..]
+            } else {
+                tool_specs.as_slice()
+            };
+            let resolution_hint = if reviewing_revision {
+                None
+            } else {
+                self.revision
+                    .as_mut()
+                    .and_then(revision::RevisionGate::take_resolution_hint)
+            };
+            let one_shot_hint = resolution_hint.is_some();
+            if let Some(hint) = resolution_hint {
+                self.context.set_runtime_guidance(Some(hint));
+            }
+            let compiled = review_context.unwrap_or_else(|| {
+                let mut compiled = self.context.compile(request_tools);
+                if let Some(revision) = &self.revision {
+                    revision.project_context(&mut compiled, self.budget.max_context_tokens);
+                }
+                compiled
+            });
+            if one_shot_hint {
+                self.context.set_runtime_guidance(None);
+            }
             if capabilities.vision == Some(false)
                 && compiled
                     .messages
@@ -315,26 +355,30 @@ impl LiziRuntime {
             let sid_text = self.session_id.clone();
             let parent_text = self.last_event_id.clone();
             let mut on_delta = move |chunk: &str| {
-                let _ = tx_text.send(TraceEvent::new(
-                    &sid_text,
-                    parent_text.clone(),
-                    EventKind::LlmTextDelta {
-                        delta: chunk.to_string(),
-                    },
-                ));
+                if !reviewing_revision {
+                    let _ = tx_text.send(TraceEvent::new(
+                        &sid_text,
+                        parent_text.clone(),
+                        EventKind::LlmTextDelta {
+                            delta: chunk.to_string(),
+                        },
+                    ));
+                }
             };
 
             let tx_reason = self.events_tx.clone();
             let sid_reason = self.session_id.clone();
             let parent_reason = self.last_event_id.clone();
             let mut on_reasoning = move |chunk: &str| {
-                let _ = tx_reason.send(TraceEvent::new(
-                    &sid_reason,
-                    parent_reason.clone(),
-                    EventKind::LlmReasoningDelta {
-                        delta: chunk.to_string(),
-                    },
-                ));
+                if !reviewing_revision {
+                    let _ = tx_reason.send(TraceEvent::new(
+                        &sid_reason,
+                        parent_reason.clone(),
+                        EventKind::LlmReasoningDelta {
+                            delta: chunk.to_string(),
+                        },
+                    ));
+                }
             };
 
             let llm_opts = CompletionOptions {
@@ -348,7 +392,7 @@ impl LiziRuntime {
                     final_answer = "[已由用户中断]".into();
                     break;
                 }
-                res = self.provider.complete(&compiled, &tool_specs, &llm_opts, &mut on_delta, &mut on_reasoning) => res,
+                res = self.provider.complete(&compiled, request_tools, &llm_opts, &mut on_delta, &mut on_reasoning) => res,
             };
 
             let mut completion = match completion_res {
@@ -367,19 +411,28 @@ impl LiziRuntime {
             control
                 .shared_budget
                 .charge(completion.usage.estimated_cost_usd);
-            self.total_usage.add(&completion.usage);
-            self.context.push_message(Message::assistant(
-                &completion.content,
-                completion.tool_calls.clone(),
-            ));
-            self.emit(EventKind::LlmResponse {
-                step: steps,
-                content: completion.content.clone(),
-                reasoning: completion.reasoning.clone(),
-                tool_calls: completion.tool_calls.clone(),
-                usage: completion.usage.clone(),
-                latency_ms: completion.latency_ms,
-            })?;
+            if reviewing_revision {
+                // Record real spending without making the auditor's interim
+                // verdict or reasoning an assistant message in the work history.
+                self.record_auxiliary_usage(
+                    "revision_semantic_review".into(),
+                    completion.usage.clone(),
+                )?;
+            } else {
+                self.total_usage.add(&completion.usage);
+                self.context.push_message(Message::assistant(
+                    &completion.content,
+                    completion.tool_calls.clone(),
+                ));
+                self.emit(EventKind::LlmResponse {
+                    step: steps,
+                    content: completion.content.clone(),
+                    reasoning: completion.reasoning.clone(),
+                    tool_calls: completion.tool_calls.clone(),
+                    usage: completion.usage.clone(),
+                    latency_ms: completion.latency_ms,
+                })?;
+            }
 
             if control.shared_budget.exhausted() && completion.usage.estimated_cost_usd > 0.0 {
                 budget_stopped = true;
@@ -390,7 +443,7 @@ impl LiziRuntime {
                 final_answer = reason;
                 break;
             }
-            if completion.tool_calls.is_empty() {
+            if reviewing_revision || completion.tool_calls.is_empty() {
                 // Check if user steered right while the final text was streaming!
                 let late_steers = control.drain_steers();
                 if !late_steers.is_empty() {
@@ -403,10 +456,69 @@ impl LiziRuntime {
                         self.context.set_active_steer(message.clone());
                         self.context.push_message(message);
                         self.emit(EventKind::UserSteered { content: s })?;
+                        if self.revision.is_some() {
+                            self.context.set_verification_feedback(None);
+                        }
                         self.step_progress.mark_progress();
                         self.context.set_runtime_guidance(None);
                     }
                     continue;
+                }
+
+                if let Some(revision) = &mut self.revision {
+                    let repeat_limit = self.autonomy.repeated_failures();
+                    let decision = if reviewing_revision {
+                        revision.finish_review(
+                            &completion.content,
+                            completion.tool_calls.is_empty(),
+                            repeat_limit,
+                        )
+                    } else {
+                        revision.check(
+                            repeat_limit,
+                            self.budget.max_context_tokens,
+                            &completion.content,
+                        )
+                    };
+                    match decision {
+                        revision::Decision::Retry { report, changed } => {
+                            self.context
+                                .set_verification_feedback(Some(revision::feedback_text(&report)));
+                            if changed {
+                                self.step_progress.mark_progress();
+                            }
+                            continue;
+                        }
+                        revision::Decision::Review => {
+                            self.step_progress.mark_progress();
+                            continue;
+                        }
+                        revision::Decision::Accepted(answer) => {
+                            if !control.finish_if_idle() {
+                                continue;
+                            }
+                            revision_status = Some(TurnStatus::Verified);
+                            final_answer = answer;
+                            break;
+                        }
+                        revision::Decision::Question(question) => {
+                            if !control.finish_if_idle() {
+                                continue;
+                            }
+                            revision_status = Some(TurnStatus::Partial);
+                            final_answer = question;
+                            break;
+                        }
+                        revision::Decision::Stalled(reason) => {
+                            if !control.finish_if_idle() {
+                                continue;
+                            }
+                            verification.failure = Some(reason.clone());
+                            revision_status = Some(TurnStatus::VerificationFailed);
+                            final_answer = reason;
+                            break;
+                        }
+                    }
                 }
 
                 match verification.finish(self, &control).await? {
@@ -535,7 +647,8 @@ impl LiziRuntime {
                     .iter()
                     .all(|c| c.name == "spawn_subagent");
 
-            let all_read_only = completion.tool_calls.len() > 1
+            let all_read_only = self.revision.is_none()
+                && completion.tool_calls.len() > 1
                 && capabilities.parallel_tools != Some(false)
                 && completion.tool_calls.iter().all(|c| {
                     declared_tools.contains(c.name.as_str())
@@ -746,7 +859,43 @@ impl LiziRuntime {
                         verification.observe(self).await?;
                     }
 
-                    progress.record(self, call, result).await?;
+                    if self.revision.is_some() {
+                        // These tools operate on the in-memory document. Their own
+                        // structured receipts are the recovery evidence; filesystem
+                        // heuristics would be unrelated to the candidate.
+                        self.record_tool_result(result)?;
+                        if self
+                            .revision
+                            .as_mut()
+                            .is_some_and(|revision| revision.observe_read_progress(call))
+                        {
+                            self.step_progress.mark_progress();
+                            self.context.set_runtime_guidance(None);
+                        }
+                    } else {
+                        progress.record(self, call, result).await?;
+                    }
+                }
+            }
+
+            if !aborted && !control.is_aborted() {
+                if let Some((update, changed)) = self
+                    .revision
+                    .as_mut()
+                    .and_then(revision::RevisionGate::refresh_feedback)
+                {
+                    match update {
+                        revision::FeedbackUpdate::Replace(report) => self
+                            .context
+                            .set_verification_feedback(Some(revision::feedback_text(&report))),
+                        revision::FeedbackUpdate::Clear => {
+                            self.context.set_verification_feedback(None)
+                        }
+                    }
+                    if changed {
+                        self.step_progress.mark_progress();
+                        self.context.set_runtime_guidance(None);
+                    }
                 }
             }
 
@@ -775,7 +924,7 @@ impl LiziRuntime {
             verification.failure = Some(message);
             TurnStatus::Partial
         } else {
-            verification.status()
+            revision_status.unwrap_or_else(|| verification.status())
         };
         Ok(TurnOutcome {
             status,

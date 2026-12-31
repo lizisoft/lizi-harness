@@ -1,7 +1,9 @@
 param(
     [switch]$SkipBuild,
     [switch]$RequireInstaller,
-    [string]$VsixPath
+    [string]$VsixPath,
+    [string]$DistDir,
+    [switch]$PortableOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -9,8 +11,9 @@ $root = Split-Path -Parent $PSScriptRoot
 $verify = Join-Path $PSScriptRoot 'verify-distribution.py'
 Push-Location -LiteralPath $root
 try {
+    if ($PortableOnly -and $RequireInstaller) { throw 'Choose either -PortableOnly or -RequireInstaller.' }
     if (-not $SkipBuild) {
-        & (Join-Path $PSScriptRoot 'build-release.ps1') -RequireInstaller:$RequireInstaller -VsixPath $VsixPath
+        & (Join-Path $PSScriptRoot 'build-release.ps1') -RequireInstaller:$RequireInstaller -VsixPath $VsixPath -DistDir $DistDir -PortableOnly:$PortableOnly
         return
     }
 
@@ -20,17 +23,19 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'VS Code extension version does not match the release' }
 
     $iscc = $null
-    $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
-    if ($isccCmd) {
-        $iscc = $isccCmd.Source
-    } else {
-        foreach ($candidate in @(
-            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
-            'C:\Program Files\Inno Setup 6\ISCC.exe'
-        )) {
-            if (Test-Path -LiteralPath $candidate) {
-                $iscc = $candidate
-                break
+    if (-not $PortableOnly) {
+        $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+        if ($isccCmd) {
+            $iscc = $isccCmd.Source
+        } else {
+            foreach ($candidate in @(
+                'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+                'C:\Program Files\Inno Setup 6\ISCC.exe'
+            )) {
+                if (Test-Path -LiteralPath $candidate) {
+                    $iscc = $candidate
+                    break
+                }
             }
         }
     }
@@ -38,11 +43,15 @@ try {
         throw 'Inno Setup (iscc.exe) not found, and -RequireInstaller was specified.'
     }
 
-    $distDir = Join-Path $root 'dist'
+    $distDir = if ($DistDir) {
+        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DistDir)
+    } else {
+        Join-Path $root 'dist'
+    }
     $releaseDir = Join-Path $distDir 'release'
     $packageName = "Lizi-Studio-v$version-windows-x64"
     if (-not $iscc -and (Test-Path -LiteralPath (Join-Path $releaseDir "$packageName-setup.exe"))) {
-        throw 'Inno Setup is unavailable. The existing same-version installer and portable release were preserved to avoid a mixed release.'
+        throw 'Packaging without an installer would mix release versions. Use a separate -DistDir; the existing same-version installer and portable release were preserved.'
     }
     $stageRoot = Join-Path $distDir ('.stage-package-' + [Guid]::NewGuid().ToString('N'))
     $stageDir = Join-Path $stageRoot $packageName
@@ -81,7 +90,8 @@ try {
         Compress-Archive -LiteralPath $stageDir -DestinationPath $zipPath -CompressionLevel Optimal
         python -I -B -X utf8 $verify windows-zip --path $zipPath --stage $stageDir
         if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP verification failed' }
-        $assets = @($zipName, $extName)
+        $assets = @($zipName)
+        if (-not $PortableOnly) { $assets += $extName }
 
         if ($iscc) {
             $issPath = Join-Path $root 'packaging\windows-installer.iss'
@@ -102,6 +112,8 @@ try {
             }
             Write-Host "[Verified] Installer versions: $fileVersion / $productVersion"
             $assets += $installerName
+        } elseif ($PortableOnly) {
+            Write-Host '[Portable only] Verified ZIP includes the VSIX. No standalone VSIX or installer will be produced.'
         } else {
             Write-Warning 'Inno Setup is unavailable. This build produces the portable ZIP and VSIX only. The SHA256 manifest will list only the files generated in this run.'
         }

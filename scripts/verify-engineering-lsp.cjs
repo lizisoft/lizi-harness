@@ -208,10 +208,16 @@ async function main() {
     extension.deactivate();
   } finally {
     try { await lsp.request('shutdown',null,3000); lsp.notify('exit'); } catch (_) {}
-    if(child.exitCode===null) { child.kill(); await once(child,'exit').catch(()=>{}); }
+    // Wait for the LSP's own shutdown sequence to release its tsserver
+    // children and their working-directory handles before removing the fixture.
+    if(child.exitCode===null && child.signalCode===null) {
+      const closed=once(child,'close').catch(()=>{});
+      const deadline=setTimeout(()=>child.kill(),4000);
+      try { await closed; } finally { clearTimeout(deadline); }
+    }
     if(studio) await new Promise(resolve=>studio.close(resolve));
     assert(path.basename(root).startsWith('lizi-real-lsp-')&&path.dirname(root)===path.resolve(os.tmpdir()));
-    fs.rmSync(root,{recursive:true,force:true,maxRetries:5,retryDelay:100});
+    await fs.promises.rm(root,{recursive:true,force:true,maxRetries:8,retryDelay:125});
   }
 }
 

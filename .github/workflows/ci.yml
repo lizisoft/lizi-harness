@@ -89,6 +89,12 @@ jobs:
           python -I -B -X utf8 scripts/verify-sensible-checks.py --bin "$binary"
           python -I -B -X utf8 scripts/verify-evals.py --self-test
 
+      - name: Check ordinary chat request count
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I -B -X utf8 scripts/verify-quick-chat.py --bin "$LIZI_TEST_CLI" --out "$RUNNER_TEMP/quick-chat.json"
+
       - name: Verify delivery and reconnect in a real browser
         shell: bash
         run: |

@@ -1,7 +1,9 @@
 param(
     [switch]$RequireInstaller,
     [switch]$SkipPackage,
-    [string]$VsixPath
+    [string]$VsixPath,
+    [string]$DistDir,
+    [switch]$PortableOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,6 +15,7 @@ $preserveStage = $false
 $installed = $false
 Push-Location -LiteralPath $root
 try {
+    if ($PortableOnly -and $RequireInstaller) { throw 'Choose either -PortableOnly or -RequireInstaller.' }
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
     }
@@ -59,7 +62,11 @@ try {
         }
     }
 
-    $distDir = Join-Path $root 'dist'
+    $distDir = if ($DistDir) {
+        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DistDir)
+    } else {
+        Join-Path $root 'dist'
+    }
     [void](New-Item -ItemType Directory -Force -Path $distDir)
     $bins = @('lizi.exe', 'lizi-studio.exe')
     $running = Get-Process -Name lizi,lizi-studio -ErrorAction SilentlyContinue |
@@ -101,7 +108,7 @@ try {
         }
 
         if (-not $SkipPackage) {
-            & (Join-Path $PSScriptRoot 'package-windows.ps1') -SkipBuild -RequireInstaller:$RequireInstaller -VsixPath $VsixPath
+            & (Join-Path $PSScriptRoot 'package-windows.ps1') -SkipBuild -RequireInstaller:$RequireInstaller -VsixPath $VsixPath -DistDir $distDir -PortableOnly:$PortableOnly
         }
     } catch {
         # Roll back the complete binary pair if packaging or either replacement fails.
@@ -134,7 +141,7 @@ try {
         }
     }
     $installed = $true
-    Write-Host 'Release ready. Double-click dist\lizi-studio.exe.'
+    Write-Host "Release ready. Double-click $(Join-Path $distDir 'lizi-studio.exe')."
 } finally {
     if (-not $preserveStage -and $stageRoot -and (Test-Path -LiteralPath $stageRoot)) {
         $actualStage = (Resolve-Path -LiteralPath $stageRoot).Path

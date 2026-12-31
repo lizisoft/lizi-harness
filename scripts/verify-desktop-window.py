@@ -128,12 +128,22 @@ def check(binary, screenshot, entry=None):
 
         def show_existing():
             # Use the portable entry on reactivation to catch a launcher pointing to an old build.
-            secondary = [str(entry), *command[1:]] if entry else command
-            assert subprocess.run(secondary, cwd=workspace, env=env, timeout=12).returncode == 0
+            secondary, cwd = command, workspace
+            if entry:
+                if entry.name.casefold() != "start-lizi.bat" or not entry.is_file():
+                    raise ValueError("--entry must identify start-lizi.bat")
+                # Run a literal relative batch name through the system command
+                # interpreter. The parent path may contain cmd metacharacters.
+                if not workspace.is_absolute() or any(ch in str(workspace) for ch in '%!^&|<>()"\r\n\0'):
+                    raise ValueError("The temporary workspace contains cmd metacharacters")
+                cmd = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
+                secondary = [str(cmd), "/d", "/v:off", "/c", r".\start-lizi.bat", *command[1:]]
+                cwd = entry.parent
+            assert subprocess.run(secondary, cwd=cwd, env=env, timeout=12).returncode == 0
 
         try:
             url, state = wait_for(health, "service health")
-            assert state["version"] == "3.0.0", "wrong service version"
+            assert state["version"] == "3.1.0", "wrong service version"
             tray = wait_for(lambda: window("LiziStudioTrayWindow"), "tray window")
             assert not window("LiziStudioAppWindow"), "--no-open displayed the desktop window"
             show_existing()
@@ -156,9 +166,9 @@ def check(binary, screenshot, entry=None):
                 return None
 
             page = wait_for(rendered_page, "WebView2 DOM and rendered workbench controls", 40)
-            assert page["version"] == "栗子工作台 v3.0", page["version"]
+            assert page["version"] == "栗子工作台 v3.1", page["version"]
             assert page["settings"] == ["general", "models", "memories", "extensions", "security", "advanced"], page["settings"]
-            print("PASS matching desktop UI and service version 3.0, six settings categories")
+            print("PASS matching desktop UI and service version 3.1, six settings categories")
             print(f"PASS native window and rendered workbench {page['width']}×{page['height']} ({page['title']})")
             assert user.PostMessageW(app, 0x10, 0, 0)  # WM_CLOSE
             wait_for(lambda: not user.IsWindowVisible(app), "close-to-tray")

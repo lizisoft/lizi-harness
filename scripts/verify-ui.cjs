@@ -35,7 +35,7 @@ async function main() {
       await new Promise(r=>setTimeout(r,100));
     }
     assert(ready,'local test server did not start');
-    assert.equal((await (await fetch(host+'/api/health')).json()).version,'3.0.0');
+    assert.equal((await (await fetch(host+'/api/health')).json()).version,'3.1.0');
     browser=await chromium.launch({headless:true,executablePath:process.env.LIZI_TEST_BROWSER||undefined});
     page=await browser.newPage({viewport:{width:1366,height:850}});
     page.setDefaultTimeout(12000);

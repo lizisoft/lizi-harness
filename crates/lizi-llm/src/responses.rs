@@ -25,6 +25,7 @@ pub struct OpenAiResponsesProvider {
     api_key: String,
     model: String,
     capabilities: ModelCapabilities,
+    declared_off_support: Option<bool>,
     chat_fallback: bool,
     history: NativeOutputCache,
 }
@@ -44,6 +45,7 @@ impl OpenAiResponsesProvider {
             api_key: api_key.into(),
             model,
             capabilities,
+            declared_off_support: None,
             chat_fallback: false,
             history: NativeOutputCache::default(),
         }
@@ -52,6 +54,14 @@ impl OpenAiResponsesProvider {
     pub fn with_capabilities(mut self, mut capabilities: ModelCapabilities) -> Self {
         capabilities.api = ModelApi::Responses;
         self.capabilities = capabilities;
+        self
+    }
+
+    /// The merged Web capabilities may contain inherited reasoning levels even
+    /// when only unrelated metadata was declared. Use the actual declaration.
+    #[doc(hidden)]
+    pub fn with_declared_off_support(mut self, supported: bool) -> Self {
+        self.declared_off_support = Some(supported);
         self
     }
 
@@ -112,10 +122,11 @@ impl OpenAiResponsesProvider {
             .as_deref()
             .unwrap_or_default();
         if let Some(effort) = clamp_reasoning_effort(opts.reasoning_effort, levels) {
-            if effort != lizi_protocol::ReasoningEffort::Off
-                || (self.capabilities.provenance == CapabilitySource::ProviderMetadata
-                    && levels.contains(&lizi_protocol::ReasoningEffort::Off))
-            {
+            let declared_off_support = self.declared_off_support.unwrap_or(
+                self.capabilities.provenance == CapabilitySource::ProviderMetadata
+                    && levels.contains(&lizi_protocol::ReasoningEffort::Off),
+            );
+            if effort != lizi_protocol::ReasoningEffort::Off || declared_off_support {
                 body["reasoning"] = json!({"effort":reasoning_wire_str(effort)});
                 // Encrypted reasoning content is included by default on current native APIs. Also
                 // request it explicitly for earlier implementations of the Responses protocol.
@@ -873,6 +884,58 @@ mod tests {
         assert!(cache.get(&extended, 1, &assistant).is_some());
         extended.messages[0].content.push_str(" changed");
         assert!(cache.get(&extended, 1, &assistant).is_none());
+    }
+
+    #[test]
+    fn web_declaration_controls_only_the_explicit_off_parameter() {
+        let ctx = context();
+        let tools = [tool()];
+        let off = CompletionOptions {
+            reasoning_effort: ReasoningEffort::Off,
+        };
+        let high = CompletionOptions {
+            reasoning_effort: ReasoningEffort::High,
+        };
+        let mut caps = ModelCapabilities {
+            reasoning_levels: Some(vec![ReasoningEffort::Off, ReasoningEffort::High]),
+            provenance: CapabilitySource::ProviderMetadata,
+            context_window: Some(100_000),
+            ..Default::default()
+        };
+        let provider = OpenAiResponsesProvider::new(
+            "http://127.0.0.1:9999/v1",
+            "synthetic-placeholder",
+            "gpt-5",
+        )
+        .with_capabilities(caps.clone());
+        // Non-Web callers keep the pre-existing behaviour.
+        assert_eq!(
+            provider.build_body(&ctx, &tools, &off)["reasoning"]["effort"],
+            "none"
+        );
+        let inferred = provider.with_declared_off_support(false);
+        let body = inferred.build_body(&ctx, &tools, &off);
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("include").is_none());
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        let body = inferred.build_body(&ctx, &tools, &high);
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+
+        // A user override can explicitly declare Off without discovery metadata.
+        caps.provenance = CapabilitySource::LegacyCompatibility;
+        let declared = inferred
+            .with_capabilities(caps.clone())
+            .with_declared_off_support(true);
+        let body = declared.build_body(&ctx, &tools, &off);
+        assert_eq!(body["reasoning"]["effort"], "none");
+        assert!(body.get("include").is_none());
+        caps.reasoning_levels = Some(vec![ReasoningEffort::High]);
+        let fixed = declared.with_capabilities(caps);
+        assert_eq!(
+            fixed.build_body(&ctx, &tools, &off)["reasoning"]["effort"],
+            "high"
+        );
     }
 
     #[tokio::test]

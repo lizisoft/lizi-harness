@@ -111,9 +111,11 @@ pub(crate) fn configured_provider(
                     .model_policies
                     .get(&p.id)
                     .is_some_and(|s| s.chat_fallback);
+                let declared_off_support = super::policy::declared_off_support(cfg, p, model)?;
                 Ok(Arc::new(
                     OpenAiResponsesProvider::new(base, key, model)
                         .with_capabilities(caps)
+                        .with_declared_off_support(declared_off_support)
                         .with_chat_fallback(fallback),
                 ))
             } else {

@@ -1,7 +1,7 @@
 function createConversation({
   $, session, ICONS, timeline, showToast, escapeHtml, renderMarkdown, wireCopyButtons,
   activeProfile, profileReady, openSettingsModal, runSettings, loadSessions, loadGitDiff, syncCheckpointsHeader,
-  getModelDestinationKey,
+  getModelDestinationKey, openRevision,
   getScopeKey = () => runSettings().project_id || '',
   onRunsChange = () => {},
   onSessionStarted = () => {},
@@ -12,6 +12,8 @@ function createConversation({
     createVerifierCard, updateVerifierCard, createMemorySavedNote, renderTurnStatus, turnStatusSignal, markReviewDraft, finalizeTaskReview,
     friendlyToolLabel, friendlyToolSummary,
   } = timeline;
+  // The original file never enters chat JSON or persisted history.
+  const revisionFiles = new WeakMap();
   let pendingAttachments = [];
   let pendingImages = [];
   let pendingReads = [];
@@ -344,6 +346,38 @@ function createConversation({
     });
   }
 
+  function isWordFile(file) {
+    return /\.docx$/i.test(file?.name || '');
+  }
+
+  function appendRevisionAction(chip, file) {
+    if (!isWordFile(file) || !openRevision) return;
+    const revise = document.createElement('button');
+    revise.className = 'attachment-revise';
+    revise.type = 'button';
+    revise.textContent = '按要求改稿';
+    revise.title = '用这份 Word 生成修订副本并核对修改内容';
+    revise.addEventListener('click', () => {
+      const epoch = draftEpoch;
+      const prompt = $('promptInput');
+      const instruction = prompt.value;
+      openRevision(file, instruction, (confirmedFile) => {
+        if (confirmedFile !== file || epoch !== draftEpoch) return;
+        const isSource = att => revisionFiles.get(att) === file;
+        const hasSource = pendingAttachments.some(isSource) || pendingReads.some(read => read.file === file);
+        if (!hasSource) return;
+        pendingAttachments = pendingAttachments.filter(att => !isSource(att));
+        pendingReads = pendingReads.filter(read => read.file !== file);
+        if (prompt.value === instruction) {
+          prompt.value = '';
+          prompt.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        renderAttachments();
+      });
+    });
+    chip.insertBefore(revise, chip.querySelector('[data-remove]'));
+  }
+
   function renderAttachments() {
     const tray = $('attachTray');
     const total = pendingImages.length + pendingAttachments.length + pendingReads.length;
@@ -354,7 +388,10 @@ function createConversation({
       const summary = document.createElement('div');
       summary.className = 'attachment-summary';
       summary.setAttribute('role', 'status');
-      summary.textContent = '可预览已提取的附件资料或移除文件，发送后才交给本轮模型处理。';
+      const hasWord = pendingAttachments.some(att => revisionFiles.has(att)) || pendingReads.some(read => isWordFile(read.file));
+      summary.textContent = hasWord
+        ? 'Word 改稿请点“按要求改稿”，普通阅读、分析与问答仍可通过对话发送。'
+        : '可预览已提取的附件资料或移除文件，发送后才交给本轮模型处理。';
       tray.appendChild(summary);
     }
 
@@ -380,6 +417,7 @@ function createConversation({
       const readyLabel = att.content !== null ? '本机读取完成' : '本地文件副本';
       chip.innerHTML = `${ICONS.file}<span class="attachment-name" title="${escapeHtml(att.name)}">${escapeHtml(att.name)}</span><span class="att-size">${formatBytes(att.size)}</span><span class="attachment-state">${readyLabel}</span>${att.content !== null ? '<button type="button" class="attachment-preview">预览</button>' : ''}<button type="button" data-remove title="移除附件" aria-label="移除附件">${ICONS.x}</button>`;
       chip.querySelector('.attachment-preview')?.addEventListener('click', () => showAttachmentPreview(att));
+      appendRevisionAction(chip, revisionFiles.get(att));
       chip.querySelector('[data-remove]').addEventListener('click', () => {
         pendingAttachments.splice(idx, 1);
         renderAttachments();
@@ -391,6 +429,7 @@ function createConversation({
       const chip = document.createElement('span');
       chip.className = `attach-chip document-chip ${read.error ? 'attachment-error' : 'attachment-reading'}`;
       chip.innerHTML = `${ICONS.file}<span class="attachment-name" title="${escapeHtml(read.file.name)}">${escapeHtml(read.file.name)}</span><span class="att-size">${formatBytes(read.file.size)}</span><span class="attachment-state">${read.error ? '读取失败' : '正在本机读取…'}</span><button type="button" data-remove title="${read.error ? '移除失败附件' : '取消读取'}" aria-label="${read.error ? '移除失败附件' : '取消读取'}">${ICONS.x}</button>`;
+      appendRevisionAction(chip, read.file);
       if (read.error) {
         const reason = document.createElement('span');
         reason.className = 'attachment-error-detail';
@@ -533,7 +572,9 @@ function createConversation({
         if (!res.ok) throw new Error(data.error || `本机解析失败 (${res.status})，请重新选择文件。`);
         if (!current()) return;
         if (typeof data.content !== 'string') throw new Error('本机解析未返回附件内容，请重新选择文件。');
-        addAttachment({ name: file.name, size: file.size, content: data.content, saved_path: null, format: data.format, warnings: data.warnings });
+        const attachment = { name: file.name, size: file.size, content: data.content, saved_path: null, format: data.format, warnings: data.warnings };
+        if (officeFormat === 'docx') revisionFiles.set(attachment, file);
+        addAttachment(attachment);
       } else if (file.size <= 256 * 1024 && (
         file.type.startsWith('text/') ||
         /\.(txt|md|json|toml|yaml|yml|rs|ts|tsx|js|jsx|py|go|java|c|cpp|h|css|html|xml|sql|sh|ps1|csv|log|env|ini|cfg)$/i.test(file.name)
@@ -566,7 +607,7 @@ function createConversation({
 
   async function handleFilesSelected(fileList) {
     const files = Array.from(fileList || []);
-    const projectId = runSettings().project_id || '';
+    const projectId = scopeKey();
     for (const file of files) {
       const read = { file, projectId, epoch: draftEpoch, error: null };
       pendingReads.push(read);
@@ -589,6 +630,7 @@ function createConversation({
   }
 
   function ensureDraftReady() {
+    if ($('revisionDialog')?.open) return false;
     if (pendingReads.length > 0) {
       showToast(pendingReads.some(read => read.error) ? '请先处理读取失败的附件，移除后可继续发送。' : '附件正在本机读取，请稍后发送。');
       return false;
@@ -726,6 +768,8 @@ function createConversation({
     const rawText = $('promptInput').value.trim();
     const text = rawText || (pendingAttachments.length ? '请分析附带的文件。' : pendingImages.length ? '请分析附带的图片。' : '');
     if (!text) return;
+    // Intent belongs to the Agent. The explicit attachment action opens a
+    // scoped document task without trying to classify the user's language.
     if (isSessionStreaming(session.id)) {
       queueMessage(text);
     } else {

@@ -1,10 +1,19 @@
-<h1 align="center">🌰 Lizi Harness 3.0</h1>
+<h1 align="center">🌰 Lizi Harness 3.1</h1>
 
 <p align="center"><strong>Ask a question, edit a file, and review the change in one window.</strong></p>
 <p align="center"><a href="README.md">简体中文</a> · English</p>
 <p align="center"><a href="https://github.com/lizisoft/lizi-harness/releases">Published versions</a> · <a href="LICENSE">MIT license</a></p>
 
-This branch contains **3.0.0**. Check the version on the Releases page before downloading. You can also download the temporary packages from a passing [CI run](https://github.com/lizisoft/lizi-harness/actions/workflows/ci.yml) or follow the build instructions below. Earlier screenshots show the 1.1 offline example.
+This branch contains **3.1.0**. Check the version on the Releases page before downloading. You can also download the temporary packages from a passing [CI run](https://github.com/lizisoft/lizi-harness/actions/workflows/ci.yml) or follow the build instructions below. Earlier screenshots show the 1.1 offline example.
+
+## 3.1 Word editing · personal edition seed trial
+
+1. Extract the entire portable Windows package and open `start-lizi.bat` (or `dist/lizi-studio.exe`). Connect a model that supports tool calls.
+2. Click Word 改稿 (Word editing) and choose a DOCX, or drag in a DOCX and click 按要求改稿 (Edit as requested).
+3. Describe your edits in plain language, for example, “Move the delivery date to next Friday and preserve the quotation and payment terms.” Confirm that the current model may receive the document content and your instructions. Model usage may incur charges.
+4. Review the actual differences and the status of protected content, then download the revised copy. Continue editing or undo changes as needed. The original is kept intact. If you edit the document outside Lizi, drop in the latest version before editing again.
+
+See the [document editing guide](docs/office.md) (in Chinese).
 
 ## What's new in 3.0
 
@@ -46,7 +55,7 @@ Adaptive runs check recorded file changes locally where possible. Format and int
 
 - **Model policy** (模型策略) lets you use native Responses, compatible Chat Completions and Anthropic Messages, inspect provider metadata and set per-model overrides. Optional routing stays within the configured provider. Adaptive execution lets the model plan and delegate when helpful. Step limits and estimated spending limits still apply.
 - **Project tools** (项目工具) include isolated parallel edits and browser checks for local HTML or approved loopback previews. **Engineering** (工程分析) shows syntax-based definitions, references, calls and possible impact. The [VS Code extension](editors/vscode/README.md) uses the editor's language services.
-- **Office documents** (办公文档) supports local DOCX, XLSX and PPTX creation, review, copy editing and aggregation. Text extraction from PDFs is limited. Office writes require separate confirmation. Spreadsheet formulas are stored without evaluation.
+- **Office documents** (办公文档) supports natural-language Word editing with copy review alongside local DOCX, XLSX and PPTX creation, review, copy editing and aggregation. Text extraction from PDFs is limited. Office writes require separate confirmation. Spreadsheet formulas are stored without evaluation.
 - **Knowledge** (知识库) supports explicit per-document access, source citations, local search, optional local embeddings and reviewed skill revisions. **Extensions** (插件与角色) accepts versioned manifests and project role presets. Existing MCP controls remain available.
 - **Remote tasks** (远程任务) uses an optional self-hosted relay for approved, read-only jobs and messages. Free-form instructions require local review. Remote access starts disabled. **Paired evaluations** (对照评测) displays imported Basic and Adaptive results. Local scripted cases test harness behavior. They cannot establish the quality of a live model.
 - The portable ZIP includes the core desktop app. The optional evaluation and relay scripts use Python 3.10 or later. See [the 2.2 guide](README.md) for detailed module references.

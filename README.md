@@ -1,11 +1,20 @@
-<h1 align="center">🌰 栗子 Harness 3.0</h1>
+<h1 align="center">🌰 栗子 Harness 3.1</h1>
 
 <p align="center">本机项目开发、文档处理和模型对照评测</p>
 <p align="center">简体中文 · <a href="README.en.md">English</a> · <a href="https://github.com/lizisoft/lizi-harness/releases">已发布版本</a> · <a href="LICENSE">MIT 许可</a></p>
 
 **直接说你要的结果，栗子按任务决定怎么做。** 可以提问、拖入文档、修改本地项目。模型按需调用工具、查找已授权资料、调整计划或并行分工。你随时可以查看依据、拒绝改动或恢复文件。
 
-本分支源码版本为 **3.0.0**。下载前请核对 [Releases](https://github.com/lizisoft/lizi-harness/releases) 中的版本号和系统。也可以从 [通过检查的构建](https://github.com/lizisoft/lizi-harness/actions/workflows/ci.yml) 下载相应的临时附件，或按下方说明自行构建。Windows 便携版完整解压后双击 `start-lizi.bat`，不用为桌面程序安装 Rust、Python 或 Node.js。
+本分支源码版本为 **3.1.0**。下载前请核对 [Releases](https://github.com/lizisoft/lizi-harness/releases) 中的版本号和系统。也可以从 [通过检查的构建](https://github.com/lizisoft/lizi-harness/actions/workflows/ci.yml) 下载相应的临时附件，或按下方说明自行构建。Windows 便携版完整解压后双击 `start-lizi.bat`，不用为桌面程序安装 Rust、Python 或 Node.js。
+
+## 3.1 Word 改稿 · 个人版种子试用
+
+1. 完整解压 Windows 便携包，双击 `start-lizi.bat`（或运行 `dist/lizi-studio.exe`），连接支持工具调用的模型。
+2. 点左侧「Word 改稿」，选择 DOCX 文件。也可以拖入 DOCX 后点「按要求改稿」。
+3. 直接交代修改要求，例如“把交货日期改为下周五，保留原报价和付款条件”。确认将文档原文和修改要求交给当前模型处理，模型调用可能产生费用。
+4. 查看实际差异和保护项状态，下载修订副本。可以接着改稿或撤销。原稿不会被覆盖；如果在外部修改了文档，请重新拖入最新版再改。
+
+详见[文档处理范围](docs/office.md)。
 
 ## 3.0 会先核对，再交付
 
@@ -72,7 +81,7 @@
 | [模型管理与任务策略](docs/models-v2.md) | 选择 Chat Completions、Responses 或 Anthropic Messages。读取服务商声明的能力，按需校正上下文和输出上限。可为图片、长输入、项目、简短新对话和子任务指定同一接口下的不同模型。 |
 | [自适应执行](docs/autonomy.md) | 模型按需登记计划、纠偏、重新分工。框架根据新的工具回执追加可用步数，保留本轮任务与用户补充要求，并遵守总预算。可切换至基础模式做对照。 |
 | [工程分析与 VS Code](docs/engineering.md) | 通过语法树查找定义、引用、调用关系和潜在影响范围。VS Code 扩展还可调用编辑器语言服务，将选区送到工作台核对。 |
-| [办公文档](docs/office.md) | 在本机查看和筛选文档，创建 Word、Excel、PowerPoint，定点修改副本，汇总多个文件。支持提取部分 PDF 的文字。 |
+| [办公文档](docs/office.md) | 按自然语言要求修改 Word 并核对副本，在本机查看、筛选和创建文档，定点修改副本，汇总多个文件。支持提取部分 PDF 的文字。 |
 | [知识库与经验](docs/library.md) | 重复导入只更新有变化的资料。可核对命中片段和来源，单独控制模型检索授权，审阅技能候选并回退版本。 |
 | [插件与角色](docs/extensions.md) | 查看声明式插件清单，确认后安装、启用、升级或回滚。可为项目设置只读角色。MCP 可在「扩展中心 → 外部工具」中管理。 |
 | [远程任务](docs/remote.md)与[消息渠道](docs/channels.md) | 中继配对默认关闭。可用自托管中继触发指定的只读任务、查询结果与收发消息。补充要求需本机批准。 |
@@ -263,4 +272,4 @@ open "/Applications/Lizi Studio.app"
   rustup target add aarch64-apple-darwin x86_64-apple-darwin
   bash scripts/package-macos.sh --universal
   ```
-- **GitHub 构建**　推送到主分支会测试并打包 Windows 与 macOS 版本。CI 附件保存 14 天。正式发布需另行推送与源码版本对应的标签（例如 `v3.0.0`），或手动运行 `Release` 工作流。
+- **GitHub 构建**　推送到主分支会测试并打包 Windows 与 macOS 版本。CI 附件保存 14 天。正式发布需另行推送与源码版本对应的标签（例如 `v3.1.0`），或手动运行 `Release` 工作流。

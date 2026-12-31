@@ -223,19 +223,32 @@ async fn model_discovery_does_not_forward_credentials_or_echo_error_bodies() {
     task.abort();
 }
 
+fn reasoning_tool_conflict() -> String {
+    response(
+        "400 Bad Request",
+        "application/json",
+        "",
+        r#"{"error":{"message":"On this model, function tools conflict with the requested 'reasoning_effort' in Chat Completions. For reasoning across tool turns, check whether /v1/responses supports your model and settings.","type":"invalid_request_error","param":"reasoning_effort","code":null}}"#,
+    )
+}
+
 #[tokio::test]
 async fn chat_completions_upgrades_to_responses_on_reasoning_tool_conflict() {
+    assert_reasoning_tool_conflict_upgrades(ReasoningEffort::Low).await;
+}
+
+#[tokio::test]
+async fn chat_completions_upgrades_when_server_applies_implicit_reasoning() {
+    assert_reasoning_tool_conflict_upgrades(ReasoningEffort::Off).await;
+}
+
+async fn assert_reasoning_tool_conflict_upgrades(effort: ReasoningEffort) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let paths = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
     let paths_task = paths.clone();
     let task = tokio::spawn(async move {
-        let conflict = response(
-            "400 Bad Request",
-            "application/json",
-            "",
-            r#"{"error":{"message":"On this model, function tools conflict with the requested 'reasoning_effort' in Chat Completions. For reasoning across tool turns, check whether /v1/responses supports your model and settings.","type":"invalid_request_error","param":"reasoning_effort","code":null}}"#,
-        );
+        let conflict = reasoning_tool_conflict();
         let ok_sse = openai_sse(concat!(
             "event: response.output_text.delta\n",
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"upgraded\"}\n\n",
@@ -261,6 +274,16 @@ async fn chat_completions_upgrades_to_responses_on_reasoning_tool_conflict() {
                         .unwrap_or(0);
                     if request.len() >= index + 4 + body_len {
                         let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                        if path == "/chat/completions" {
+                            let body: Value = serde_json::from_slice(
+                                &request[index + 4..index + 4 + body_len],
+                            ).unwrap();
+                            assert_eq!(
+                                body.get("reasoning_effort").is_some(),
+                                effort != ReasoningEffort::Off
+                            );
+                            assert!(body["tools"].is_array());
+                        }
                         paths_task.lock().await.push(path);
                         break;
                     }
@@ -280,8 +303,9 @@ async fn chat_completions_upgrades_to_responses_on_reasoning_tool_conflict() {
         input_schema: json!({"type": "object"}),
     }];
     let opts = CompletionOptions {
-        reasoning_effort: ReasoningEffort::Low,
+        reasoning_effort: effort,
     };
+    assert_eq!(provider.negotiated_api(), ModelApi::ChatCompletions);
 
     let mut out1 = String::new();
     let res1 = provider
@@ -290,6 +314,8 @@ async fn chat_completions_upgrades_to_responses_on_reasoning_tool_conflict() {
         .unwrap();
     assert_eq!(out1, "upgraded");
     assert_eq!(res1.usage.output_tokens, 2);
+    assert!(res1.usage.estimated);
+    assert_eq!(provider.negotiated_api(), ModelApi::Responses);
 
     let mut out2 = String::new();
     provider
@@ -303,4 +329,91 @@ async fn chat_completions_upgrades_to_responses_on_reasoning_tool_conflict() {
         *paths.lock().await,
         vec!["/chat/completions", "/responses", "/responses"]
     );
+}
+
+#[test]
+fn fallback_requires_the_correct_http_status_and_protocol_signal() {
+    let structured = json!({"error": {
+        "type": "invalid_request_error",
+        "param": "reasoning_effort",
+        "message": "Use /v1/responses with function calls."
+    }});
+    let conflict = anyhow!("LLM HTTP 400 Bad Request: {structured}");
+    assert!(should_upgrade_to_responses(&conflict, true, false));
+    assert!(!should_upgrade_to_responses(&conflict, false, false));
+    assert!(!should_upgrade_to_responses(&conflict, false, true));
+
+    for status in [
+        "401 Unauthorized",
+        "403 Forbidden",
+        "429 Too Many Requests",
+        "500 Internal Server Error",
+    ] {
+        let error = anyhow!("LLM HTTP {status}: {structured}");
+        assert!(!should_upgrade_to_responses(&error, true, false));
+        assert!(!should_upgrade_to_responses(&error, true, true));
+    }
+    let event_error = anyhow!("LLM provider error (invalid_request_error): 400 {structured}");
+    assert!(!should_upgrade_to_responses(&event_error, true, false));
+    assert!(!should_upgrade_to_responses(&event_error, true, true));
+
+    for (field, replacement) in [
+        ("type", "authentication_error"),
+        ("param", "temperature"),
+        ("message", "Choose a valid reasoning_effort value."),
+        ("message", "Reasoning effort conflicts with tools."),
+    ] {
+        let mut invalid = structured.clone();
+        invalid["error"][field] = json!(replacement);
+        let error = anyhow!("LLM HTTP 400 Bad Request: {invalid}");
+        assert!(!should_upgrade_to_responses(&error, true, false));
+    }
+    // Preserve the legacy explicit-parameter rejection shape.
+    let legacy = anyhow!("LLM HTTP 400 Bad Request: reasoning_effort conflicts with function tools");
+    assert!(should_upgrade_to_responses(&legacy, true, true));
+    assert!(!should_upgrade_to_responses(&legacy, true, false));
+}
+
+#[tokio::test]
+async fn a_failed_responses_fallback_is_not_negotiated() {
+    let (base, count, server) = serve(vec![
+        reasoning_tool_conflict(),
+        response("403 Forbidden", "text/plain", "", "denied"),
+        openai_json(),
+    ])
+    .await;
+    let mut provider = OpenAiCompatProvider::new(base, "offline-placeholder", "gpt-6.3-astra");
+    provider.client = no_proxy_client();
+    let ctx = lizi_context::ContextCompiler::new("offline LLM adapter test", 8_000).compile(&[]);
+    let tools = [ToolSpec {
+        name: "noop".into(),
+        description: "noop".into(),
+        input_schema: json!({"type":"object"}),
+    }];
+    let mut output = String::new();
+    let options = CompletionOptions::default();
+    let error = tokio::time::timeout(
+        Duration::from_secs(6),
+        provider.complete(
+            &ctx,
+            &tools,
+            &options,
+            &mut |text| output.push_str(text),
+            &mut |_| {},
+        ),
+    )
+    .await
+    .expect("loopback attempt timed out")
+    .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("400") && message.contains("403"));
+    assert!(output.is_empty());
+    assert_eq!(provider.negotiated_api(), ModelApi::ChatCompletions);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+
+    complete(&provider, &mut output).await.unwrap();
+    assert_eq!(output, "recovered");
+    assert_eq!(provider.negotiated_api(), ModelApi::ChatCompletions);
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    server.await.unwrap();
 }

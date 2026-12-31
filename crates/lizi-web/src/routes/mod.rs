@@ -12,9 +12,17 @@ mod policy;
 mod projects;
 mod remote;
 mod resources;
+mod revision;
 mod sessions;
 #[cfg(test)]
 mod tests;
+
+pub(crate) fn document_transport(
+    cfg: &lizi_store::HarnessConfig,
+) -> anyhow::Result<serde_json::Value> {
+    let transport = policy::doc_transport(cfg, &cfg.active_profile())?;
+    Ok(serde_json::to_value(transport)?)
+}
 
 use crate::security::local_origin_guard;
 use crate::startup::STUDIO_SERVICE;
@@ -75,7 +83,9 @@ const STYLES_CSS: &str = concat!(
     "\n",
     include_str!("../../assets/delivery.css"),
     "\n",
-    include_str!("../../assets/reconnect.css")
+    include_str!("../../assets/reconnect.css"),
+    "\n",
+    include_str!("../../assets/revision.css")
 );
 const APP_JS: &str = concat!(
     "(() => {\n",
@@ -115,6 +125,8 @@ const APP_JS: &str = concat!(
     "\n",
     include_str!("../../assets/js/easy.js"),
     "\n",
+    include_str!("../../assets/js/revision.js"),
+    "\n",
     include_str!("../../assets/app.js"),
     "\n})();\n",
 );
@@ -149,6 +161,7 @@ pub(super) fn build_router(state: AppState) -> Router {
         .merge(extensions::routes())
         .merge(remote::routes())
         .merge(office::routes())
+        .merge(revision::routes())
         .route("/api/mcp/status", get(get_mcp_status))
         .route("/api/projects", get(list_projects).post(add_project))
         .route("/api/projects/pick", post(pick_project_folder))

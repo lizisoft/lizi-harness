@@ -58,6 +58,9 @@ pub trait LlmProvider: Send + Sync {
     fn capabilities(&self) -> ModelCapabilities {
         model_capabilities(self.provider_name(), "", self.model_name())
     }
+    fn negotiated_api(&self) -> ModelApi {
+        self.capabilities().api
+    }
     async fn complete(
         &self,
         ctx: &CompiledContext,
@@ -91,7 +94,8 @@ pub struct OpenAiCompatProvider {
     model: String,
     capabilities: ModelCapabilities,
     history: responses::NativeOutputCache,
-    responses_fallback: std::sync::Arc<tokio::sync::Mutex<Option<OpenAiResponsesProvider>>>,
+    responses_fallback: OnceLock<OpenAiResponsesProvider>,
+    responses_fallback_gate: tokio::sync::Mutex<()>,
 }
 
 impl OpenAiCompatProvider {
@@ -110,7 +114,8 @@ impl OpenAiCompatProvider {
             model,
             capabilities,
             history: responses::NativeOutputCache::default(),
-            responses_fallback: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            responses_fallback: OnceLock::new(),
+            responses_fallback_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -557,6 +562,14 @@ impl LlmProvider for OpenAiCompatProvider {
         self.capabilities.clone()
     }
 
+    fn negotiated_api(&self) -> ModelApi {
+        if self.responses_fallback.get().is_some() {
+            ModelApi::Responses
+        } else {
+            ModelApi::ChatCompletions
+        }
+    }
+
     async fn complete(
         &self,
         ctx: &CompiledContext,
@@ -567,8 +580,8 @@ impl LlmProvider for OpenAiCompatProvider {
     ) -> Result<LlmCompletion> {
         self.capabilities.validate_input(ctx, tools)?;
         {
-            let guard = self.responses_fallback.lock().await;
-            if let Some(native) = guard.as_ref() {
+            let _guard = self.responses_fallback_gate.lock().await;
+            if let Some(native) = self.responses_fallback.get() {
                 return native
                     .complete(ctx, tools, opts, on_delta, on_reasoning_delta)
                     .await;
@@ -690,20 +703,31 @@ impl LlmProvider for OpenAiCompatProvider {
                 Err(err)
                     if should_upgrade_to_responses(&err, has_tools, has_reasoning_effort) =>
                 {
-                    let native = OpenAiResponsesProvider::new(&self.api_base, &self.api_key, &eff_model)
-                        .with_capabilities(self.capabilities.clone())
-                        .with_client(self.client.clone());
-                    let mut guard = self.responses_fallback.lock().await;
-                    let res = native
+                    let _guard = self.responses_fallback_gate.lock().await;
+                    // A concurrent request may already have negotiated this instance's transport.
+                    let candidate = self.responses_fallback.get().is_none().then(|| {
+                        OpenAiResponsesProvider::new(&self.api_base, &self.api_key, &eff_model)
+                            .with_capabilities(self.capabilities.clone())
+                            .with_client(self.client.clone())
+                    });
+                    let native = self
+                        .responses_fallback
+                        .get()
+                        .or(candidate.as_ref())
+                        .expect("existing or candidate Responses provider");
+                    match native
                         .complete(ctx, tools, opts, on_delta, on_reasoning_delta)
-                        .await;
-                    match res {
-                        Ok(completion) => {
-                            *guard = Some(native);
+                        .await
+                    {
+                        Ok(mut completion) => {
+                            if let Some(candidate) = candidate {
+                                let _ = self.responses_fallback.set(candidate);
+                            }
+                            // The unsuccessful Chat attempt has no reliable usage receipt.
+                            completion.usage.estimated = true;
                             return Ok(completion);
                         }
                         Err(fallback_err) => {
-                            *guard = None;
                             return Err(anyhow!(
                                 "{err}\n已尝试自动切换至 /v1/responses，但仍失败：{fallback_err}\n建议在「设置 → 模型连接」中将兼容格式改为「OpenAI · Responses」，或关闭思考强度。"
                             ));
@@ -721,13 +745,35 @@ fn should_upgrade_to_responses(
     has_tools: bool,
     has_reasoning_effort: bool,
 ) -> bool {
-    if !has_tools || !has_reasoning_effort {
+    if !has_tools {
         return false;
     }
-    let text = format!("{err:#}").to_ascii_lowercase();
-    text.contains("400")
+    // This prefix is produced by check_response for an actual HTTP status before
+    // a completion stream starts. Provider events and network errors cannot qualify.
+    let diagnostic = err.to_string();
+    let Some(body) = diagnostic.strip_prefix("LLM HTTP 400 Bad Request: ") else {
+        return false;
+    };
+    let text = body.to_ascii_lowercase();
+    if has_reasoning_effort
         && text.contains("reasoning_effort")
         && (text.contains("responses") || text.contains("conflict"))
+    {
+        return true;
+    }
+    // When the request omitted reasoning_effort, require the server to identify
+    // that parameter and direct the client to the other protocol explicitly.
+    let Ok(parsed) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let error = &parsed["error"];
+    error["type"] == "invalid_request_error"
+        && error["param"] == "reasoning_effort"
+        && error["message"].as_str().is_some_and(|message| {
+            message
+                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                .any(|word| word.eq_ignore_ascii_case("responses"))
+        })
 }
 
 fn estimated_output_tokens(content: &str, reasoning: &str, tools: &[ToolCall]) -> u64 {
@@ -1590,7 +1636,7 @@ impl LlmProvider for MockProvider {
         } else {
             (
                 format!(
-                    "当前处于「内置离线 Mock 演示模式」，收到了你的消息：“{}”。\n\n要接入真实大模型，请点击右上角 **模型与 API Key**，在左侧选择真实平台（如 DeepSeek / OpenAI / Anthropic）并保存。",
+                    "当前处于「离线体验模式」（尚未连接真实大模型），收到了你的消息：“{}”。\n\n要接入真实大模型，请点击左下角 **设置 → 模型管理**，或直接点击输入框右下角的 **离线体验** 选择「管理模型」，选好平台并填入密钥保存即可。",
                     prompt
                 ),
                 vec![],
@@ -1635,6 +1681,32 @@ impl LlmProvider for MockProvider {
 mod tests {
     use super::*;
     use lizi_protocol::ImageAttachment;
+
+    #[tokio::test]
+    async fn mock_provider_offline_echo_uses_model_management_guidance() {
+        let provider = MockProvider::new("mock");
+        let mut ctx = sample_multimodal_ctx();
+        ctx.messages = vec![Message::user("你好")];
+        let mut streamed = String::new();
+        let completion = provider
+            .complete(
+                &ctx,
+                &[],
+                &CompletionOptions {
+                    reasoning_effort: ReasoningEffort::Off,
+                },
+                &mut |delta| streamed.push_str(delta),
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            completion.content,
+            "当前处于「离线体验模式」（尚未连接真实大模型），收到了你的消息：“你好”。\n\n要接入真实大模型，请点击左下角 **设置 → 模型管理**，或直接点击输入框右下角的 **离线体验** 选择「管理模型」，选好平台并填入密钥保存即可。"
+        );
+        assert_eq!(streamed, completion.content);
+        assert!(completion.tool_calls.is_empty());
+    }
 
     fn sample_multimodal_ctx() -> CompiledContext {
         let img1 = ImageAttachment {

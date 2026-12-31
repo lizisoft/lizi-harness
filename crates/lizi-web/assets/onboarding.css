@@ -64,8 +64,15 @@
   min-width: 0;
 }
 
-.model-onboarding-field[data-field="model"] {
+.model-onboarding-field[data-field="model"],
+.model-onboarding-field[data-field="manual-model"],
+.model-onboarding-fields:has([data-field="base"]:not(.hidden)) [data-field="key"] {
   grid-column: 1 / -1;
+}
+
+#onboardingManualToggle {
+  grid-column: 1 / -1;
+  justify-self: start;
 }
 
 .model-onboarding-field label {

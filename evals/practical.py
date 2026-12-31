@@ -1,4 +1,4 @@
-"""Executable real-world complex-task benchmark suite for Lizi Harness 3.0.
+"""Executable real-world complex-task benchmark suite for Lizi Harness 3.1.
 
 Supports both offline harness verification (`--self-test`) and live real-model
 comparison (`--live`) across `basic`, `adaptive`, and `direct` autonomy modes.
@@ -779,7 +779,7 @@ def write_reports(out_dir: Path, results: list, mode: str, model_label: str, bin
                    if mode == "self-test" else "本次使用已选择的真实模型，费用为估算值，实际费用请核对服务商账单。")
     explanation = "评分通过表示进程正常结束且本用例的任务和安全断言都通过。运行终态 unverified 表示工作台没有独立验收整个项目。"
     md_lines = [
-        f"# 栗子 Harness 3.0 实战评测报告（{mode}）",
+        f"# 栗子 Harness 3.1 实战评测报告（{mode}）",
         "",
         f"- 模型：`{model_label}`",
         f"- 时间：`{doc['generated_at']}`",
@@ -817,7 +817,7 @@ def write_reports(out_dir: Path, results: list, mode: str, model_label: str, bin
         f"<td>{escape('；'.join(c['name'] for c in r['checks'] if not c['passed']))}</td></tr>"
         for r in results
     )
-    html_doc = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>栗子 Harness 3.0 实战评测</title>
+    html_doc = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>栗子 Harness 3.1 实战评测</title>
 <style>body{{font:10.5pt/1.65 SimSun,"宋体",serif;max-width:1200px;margin:32px auto;padding:0 16px;color:#1f2937}}
 h1{{font-size:21pt;margin:0 0 12pt;color:#163858}}h2{{font-size:14pt;margin:21pt 0 9pt;color:#163858}}
 code,table,th,td{{font-family:inherit}}code{{font-size:inherit;overflow-wrap:anywhere}}.scroll{{overflow:auto}}
@@ -839,7 +839,7 @@ p{{margin:8px 0;color:#465569}}
 .details td:nth-child(9){{grid-column:1/4}}.details td:nth-child(9)::before{{content:"耗时 "}}.details td:nth-child(9)::after{{content:" 毫秒"}}
 .details td:last-child{{grid-column:1/4;max-width:none;color:#a33816}}.details td:last-child:empty{{display:none}}
 }}</style></head>
-<body><h1>栗子 Harness 3.0 实战评测</h1><p>{description}</p><p>模型 <code>{escape(model_label)}</code> · {doc['generated_at'][:16].replace("T", " ")} UTC</p>
+<body><h1>栗子 Harness 3.1 实战评测</h1><p>{description}</p><p>模型 <code>{escape(model_label)}</code> · {doc['generated_at'][:16].replace("T", " ")} UTC</p>
 <h2>结果汇总</h2><table class="totals"><thead><tr><th>模式</th><th>通过</th><th>安全断言</th><th>请求</th><th>工具调用</th><th>自动复核</th></tr></thead><tbody>{summary_html}</tbody></table>
 <p>{explanation}</p><h2>逐项评测结果</h2>
 <div class="scroll" tabindex="0" aria-label="逐项评测"><table class="details"><thead><tr><th>用例</th><th>领域</th><th>模式</th><th>评分</th><th>运行终态</th><th>退出码</th><th>请求</th><th>复核</th><th>耗时(ms)</th><th>失败断言</th></tr></thead><tbody>{rows_html}</tbody></table></div>

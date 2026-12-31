@@ -3,7 +3,7 @@
 use anyhow::{bail, ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use lizi_context::ContextCompiler;
-use lizi_llm::{model_capabilities, CapabilitySource, ModelCapabilities};
+use lizi_llm::{model_capabilities, CapabilitySource, ModelApi, ModelCapabilities};
 use lizi_protocol::ReasoningEffort;
 use lizi_runtime::{AutonomyConfig, AutonomyMode};
 use lizi_store::{HarnessConfig, ModelPreference, ModelProfile};
@@ -211,6 +211,125 @@ pub(super) fn capabilities(
         caps.reasoning_levels = None;
     }
     Ok(caps)
+}
+
+/// Only an actual declaration of reasoning levels establishes explicit Off
+/// support. Field precedence must match capabilities(): override, discovery,
+/// then the legacy estimate. The estimate alone cannot authorize wire "none".
+pub(super) fn declared_off_support(
+    cfg: &HarnessConfig,
+    p: &ModelProfile,
+    model: &str,
+) -> Result<bool> {
+    if let Some(settings) = cfg.model_policies.get(&p.id) {
+        for map in [&settings.overrides, &settings.discovered] {
+            if let Some(hint) = map.get(model) {
+                if let Some(levels) = checked_hint(hint)?.reasoning_levels {
+                    return Ok(levels.contains(&ReasoningEffort::Off));
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Initial document transport, determined before constructing or calling a provider.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub(super) struct DocTransport {
+    pub api: ModelApi,
+    pub reason: &'static str,
+    pub effort: ReasoningEffort,
+}
+
+fn official_openai_endpoint(profile: &ModelProfile) -> bool {
+    if !matches!(
+        profile.provider.to_ascii_lowercase().as_str(),
+        "openai" | "openai_compat"
+    ) {
+        return false;
+    }
+    // Mirror configured_provider's effective base; do not infer identity from a
+    // profile label, the model name, a substring of the host, or a proxy.
+    let base = match profile.api_base.trim() {
+        "" => "https://api.openai.com/v1",
+        base => base,
+    };
+    reqwest::Url::parse(base).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("api.openai.com")
+            && url.port_or_known_default() == Some(443)
+            && url.path().trim_end_matches('/') == "/v1"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+fn official_native_reasoning_model(profile: &ModelProfile) -> bool {
+    let model = profile.model.to_ascii_lowercase();
+    let mut parts = model.split(['-', '.']);
+    let family = match parts.next() {
+        Some("gpt") => matches!(parts.next(), Some("5" | "6")),
+        Some("o1" | "o3" | "o4" | "codex") => true,
+        _ => false,
+    };
+    // The legacy native provider recognizes several incompatible vendor families
+    // plus generic aliases. Restrict automatic selection to known OpenAI reasoning
+    // families, and leave specialised models and unknown IDs in their saved mode.
+    if model.trim() != model
+        || model.contains(['/', ':'])
+        || !known_compatibility(&model)
+        || !family
+        || model.split('-').any(|part| {
+            matches!(
+                part,
+                "chat"
+                    | "audio"
+                    | "realtime"
+                    | "search"
+                    | "transcribe"
+                    | "tts"
+                    | "image"
+                    | "instruct"
+            )
+        })
+        || model.starts_with("o1-preview")
+        || model.starts_with("o1-mini")
+    {
+        return false;
+    }
+    let native = model_capabilities("openai_responses", &profile.api_base, &profile.model);
+    native.provenance == CapabilitySource::LegacyCompatibility
+        && native
+            .reasoning_levels
+            .is_some_and(|levels| levels.iter().any(|level| *level != ReasoningEffort::Off))
+}
+
+pub(super) fn doc_transport(cfg: &HarnessConfig, profile: &ModelProfile) -> Result<DocTransport> {
+    let caps = capabilities(cfg, profile, &profile.model)?;
+    let mut selection = DocTransport {
+        api: caps.api,
+        reason: "configured_api",
+        effort: effort(&caps, cfg.reasoning_effort),
+    };
+    // Tool calls on these official reasoning models require native Responses in
+    // cases where Chat Completions rejects reasoning_effort, even when omitted.
+    // Model declarations and a known native transport establish this locally.
+    if caps.api == ModelApi::ChatCompletions
+        && caps.tools != Some(false)
+        && official_openai_endpoint(profile)
+        && official_native_reasoning_model(profile)
+    {
+        let mut native = profile.clone();
+        native.provider = "openai_responses".to_owned();
+        let caps = capabilities(cfg, &native, &native.model)?;
+        if effort(&caps, cfg.reasoning_effort) == selection.effort {
+            selection.api = ModelApi::Responses;
+            selection.reason = "official_tool_reasoning";
+        }
+    }
+    Ok(selection)
 }
 
 pub(super) struct Selection {
@@ -776,7 +895,12 @@ mod tests {
     #[test]
     fn auto_reasoning_follows_the_task_and_explicit_settings_win() {
         let mut cfg = HarnessConfig::default();
-        let mut p = cfg.profiles[1].clone();
+        let mut p = cfg
+            .profiles
+            .iter()
+            .find(|profile| profile.id == "openai")
+            .unwrap()
+            .clone();
         p.model = "fixture".into();
         cfg.model_policies.entry(p.id.clone()).or_default().discovered.insert(
             p.model.clone(),
@@ -862,7 +986,12 @@ mod tests {
     #[test]
     fn automatic_recovery_effort_uses_only_the_next_established_level() {
         let mut cfg = HarnessConfig::default();
-        let mut p = cfg.profiles[1].clone();
+        let mut p = cfg
+            .profiles
+            .iter()
+            .find(|profile| profile.id == "openai")
+            .unwrap()
+            .clone();
         p.model = "fixture".into();
         cfg.model_policies
             .entry(p.id.clone())
@@ -916,7 +1045,12 @@ mod tests {
     #[test]
     fn opening_a_project_does_not_make_short_explanations_complex() {
         let mut cfg = HarnessConfig::default();
-        let mut p = cfg.profiles[1].clone();
+        let mut p = cfg
+            .profiles
+            .iter()
+            .find(|profile| profile.id == "openai")
+            .unwrap()
+            .clone();
         p.model = "fixture".into();
         cfg.model_policies
             .entry(p.id.clone())
@@ -941,7 +1075,12 @@ mod tests {
     #[test]
     fn candidate_authorization_is_scoped_and_prior_routes_remain_authoritative() {
         let mut cfg = HarnessConfig::default();
-        let mut p = cfg.profiles[1].clone();
+        let mut p = cfg
+            .profiles
+            .iter()
+            .find(|profile| profile.id == "openai")
+            .unwrap()
+            .clone();
         p.model = "base".into();
         let s = cfg.model_policies.entry(p.id.clone()).or_default();
         s.discovered.insert(
@@ -988,7 +1127,12 @@ mod tests {
             "allowed"
         );
         let prior = cfg.clone();
-        cfg.profiles[1].api_key = "synthetic-rotated".into();
+        cfg
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == "openai")
+            .unwrap()
+            .api_key = "synthetic-rotated".into();
         validate(&mut cfg, &prior).unwrap();
         assert!(cfg.model_policies[&p.id].auto_models.is_empty());
         assert_eq!(cfg.model_policies[&p.id].routing.image, "discovered-only");
@@ -998,7 +1142,12 @@ mod tests {
             .unwrap()
             .auto_models
             .push("allowed".into());
-        cfg.profiles[1].api_base = "http://127.0.0.1:22000/v1".into();
+        cfg
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.id == "openai")
+            .unwrap()
+            .api_base = "http://127.0.0.1:22000/v1".into();
         validate(&mut cfg, &prior).unwrap();
         assert!(cfg.model_policies[&p.id].auto_models.is_empty());
         assert!(!cfg.model_policies[&p.id].routing.enabled);
@@ -1007,7 +1156,12 @@ mod tests {
     #[test]
     fn unknown_and_non_reasoning_models_are_not_given_guessed_effort_levels() {
         let mut cfg = HarnessConfig::default();
-        let mut p = cfg.profiles[1].clone();
+        let mut p = cfg
+            .profiles
+            .iter()
+            .find(|profile| profile.id == "openai")
+            .unwrap()
+            .clone();
         p.model = "opaque-alias".into();
         let s = cfg.model_policies.entry(p.id.clone()).or_default();
         s.discovered
