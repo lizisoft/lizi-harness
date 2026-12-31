@@ -1,154 +1,122 @@
-<h1 align="center">🌰 Lizi Harness 3.1</h1>
+# 🌰 Lizi Harness
 
-<p align="center"><strong>Ask a question, edit a file, and review the change in one window.</strong></p>
-<p align="center"><a href="README.md">简体中文</a> · English</p>
-<p align="center"><a href="https://github.com/lizisoft/lizi-harness/releases">Published versions</a> · <a href="LICENSE">MIT license</a></p>
+[简体中文](README.md) · English · [Quick start](#quick-start) · [Model setup](#model-setup) · [MIT license](LICENSE)
 
-This branch contains **3.1.0**. Check the version on the Releases page before downloading. You can also download the temporary packages from a passing [CI run](https://github.com/lizisoft/lizi-harness/actions/workflows/ci.yml) or follow the build instructions below. Earlier screenshots show the 1.1 offline example.
+**Lizi is a personal AI workbench for code and Word documents.** Run it locally, connect a model, and review proposed edits, check results and recovery options in one place.
 
-## 3.1 Word editing · personal edition seed trial
+> “Change the egg price to 4.72 in this report. Keep my notes and all other rows intact.” Lizi shows the affected cells before you download a revised copy.
 
-1. Extract the entire portable Windows package and open `start-lizi.bat` (or `dist/lizi-studio.exe`). Connect a model that supports tool calls.
-2. Click Word 改稿 (Word editing) and choose a DOCX, or drag in a DOCX and click 按要求改稿 (Edit as requested).
-3. Describe your edits in plain language, for example, “Move the delivery date to next Friday and preserve the quotation and payment terms.” Confirm that the current model may receive the document content and your instructions. Model usage may incur charges.
-4. Review the actual differences and the status of protected content, then download the revised copy. Continue editing or undo changes as needed. The original is kept intact. If you edit the document outside Lizi, drop in the latest version before editing again.
-
-See the [document editing guide](docs/office.md) (in Chinese).
-
-## What's new in 3.0
-
-Ask Lizi to update a price in a document and on a page, keep the tax rate fixed, and report what it verified. Studio uses the same six settings categories.
-
-- **Check the work.** Lizi reads recorded writes back, checks supported file formats and catches selected broken local references. A failed command needs a matching successful retest. Subsequent edits can invalidate earlier evidence.
-- **Review the delivery.** See the files, checks and outstanding work in the conversation. Copy a path or preview changes before restoring a file. Simple chats stay uncluttered.
-- **Pick up where you left off.** After a refresh, the page reconnects to a running task and recovers pending approvals. Following a process interruption, the original tab may automatically resume a confirmed read-only checkpoint once within the remaining budget. Unknown writes, pending approvals and user stops require review.
-
-![Studio 3.0 delivery report showing verified file contents and incomplete overall acceptance](docs/screenshots/delivery-30.png)
-
-This example used a local fixture model and a real temporary file. The receipt confirms the file update. Checking the page and its calculations would require additional tests.
-
-## Direct mode and practical evaluations
-
-Direct mode (`--autonomy direct`) retains flexible planning alongside hard budgets, approval rules, isolation and automatic checks. [Ten practical scenarios](docs/evals.md) cover coding, spreadsheets and multi-file changes. The offline suite exercises the workflow and scoring logic. Live comparisons require explicit permission and may incur charges.
-
-## Working on complex tasks
-
-Describe the outcome, the files involved and what should stay unchanged. Adaptive project turns can reconcile a provisional answer with the working plan and recorded changes. A remaining gap may prompt a correction within the existing budget and permissions. A second review requires a new write and fewer open items. The workspace flags unresolved items and keeps earlier replies available as drafts. Simple questions incur no extra review request.
-
-On resumption, Lizi checks recent recorded writes and distinguishes interrupted operations, denials and confirmed receipts. A compacted turn retains references to earlier tools. Reviewed skills can be ranked using verification history across independent sessions. The six settings categories are unchanged. See [the execution rules](docs/autonomy.md) and [paired tasks](docs/evals.md).
-
-![Studio 2.2 detects a missing file edit and resumes work in a local test project](docs/screenshots/review-22.png)
-
-Before upgrading, quit the previous service from the system tray or menu bar. Closing the window leaves the service running.
-
-## Getting started
-
-Describe your task or drop DOCX, XLSX, PPTX or text-based PDF files into the composer. Extraction runs locally. Review the extracted content before sending it to your chosen provider. Open a project folder to create or edit files.
-
-![Studio 2.1 home screen with direct access to documents, knowledge and scheduled tasks](docs/screenshots/studio-21.png)
-
-Settings now groups controls into General, Models, Personalization, Extensions, Security and Advanced. The default adapts reasoning effort to the task. Switching to another model requires a saved rule or an authorized candidate on the same connection. Previously saved manual preferences, permissions and spending limits remain available.
-
-Adaptive runs check recorded file changes locally where possible. Format and integrity checks alone do not establish that an application works. Review test results and browser evidence separately.
-
-## Features
-
-- **Model policy** (模型策略) lets you use native Responses, compatible Chat Completions and Anthropic Messages, inspect provider metadata and set per-model overrides. Optional routing stays within the configured provider. Adaptive execution lets the model plan and delegate when helpful. Step limits and estimated spending limits still apply.
-- **Project tools** (项目工具) include isolated parallel edits and browser checks for local HTML or approved loopback previews. **Engineering** (工程分析) shows syntax-based definitions, references, calls and possible impact. The [VS Code extension](editors/vscode/README.md) uses the editor's language services.
-- **Office documents** (办公文档) supports natural-language Word editing with copy review alongside local DOCX, XLSX and PPTX creation, review, copy editing and aggregation. Text extraction from PDFs is limited. Office writes require separate confirmation. Spreadsheet formulas are stored without evaluation.
-- **Knowledge** (知识库) supports explicit per-document access, source citations, local search, optional local embeddings and reviewed skill revisions. **Extensions** (插件与角色) accepts versioned manifests and project role presets. Existing MCP controls remain available.
-- **Remote tasks** (远程任务) uses an optional self-hosted relay for approved, read-only jobs and messages. Free-form instructions require local review. Remote access starts disabled. **Paired evaluations** (对照评测) displays imported Basic and Adaptive results. Local scripted cases test harness behavior. They cannot establish the quality of a live model.
-- The portable ZIP includes the core desktop app. The optional evaluation and relay scripts use Python 3.10 or later. See [the 2.2 guide](README.md) for detailed module references.
-
-![Lizi Studio showing an approved edit and the file snapshot menu in the top right](docs/screenshots/review.png)
-
-**Start with a chat.** Ask a question, read a web page, or turn notes into a to-do list. When you want to work on files, click **＋** next to 工作空间 (Workspace), pick a folder, and describe what you want to change.
-
-In the screenshot, we asked Lizi to change an order’s status while keeping the order number and product name intact. The offline demo simulates the model’s replies. The approval, file edit, and restore all happened on a real sample file.
-
-## When is Lizi useful?
-
-| What you want to do | How Lizi helps |
+| Feature | What it gives you |
 | --- | --- |
-| Try it before signing up for a model service | Unzip the download, double-click the app, and try the offline demo. No developer tools or API key required. |
-| Explore an unfamiliar project without changing it | Choose 只看不改 (Read only). Ask “How do I run this project? Which file contains the home page?” |
-| Change one line without copying code between a chat and an editor | Keep 每次确认 (Ask each time) on. Check the file name and approve just that edit. |
-| Skip the running commentary | Choose 简洁 (Concise) to fold the steps into one line. Approval requests and failures stay visible. |
-| Try a different model | Connect a provider in 设置 → 模型管理 (Settings → Models), then switch models below the message box. You can also connect to Ollama running on your computer. |
+| Direct mode | The model plans and chooses tools. Approvals, isolation and budget limits stay in place. |
+| Snapshots without Git | Restore selected project files. Stale snapshots or subsequent manual edits can block an overwrite. |
+| Word revision | Edit text in paragraphs and table cells while preserving supported formatting and structure. |
+| Verification and repair | The model can retry failed checks. A delivery report distinguishes verified changes from unfinished work. |
 
-## Open Lizi for the first time
+## Quick start
 
-The current interface is in Chinese. The labels below match the buttons you’ll see.
+This guide covers [3.1.0 on `main`](Cargo.toml). The `v1.1.0+win.1` [release](https://github.com/lizisoft/lizi-harness/releases) predates Word revision.
 
-1. **[Download the ZIP](https://github.com/lizisoft/lizi-harness/releases)** and extract the entire archive to a folder you can write to. Open `dist` and double-click **`lizi-studio.exe`**. Lizi opens in a native desktop window (using WebView2 on Windows and WKWebView on macOS). Pass `--browser` to open in your default browser instead.
-2. **Pick a way to start.** Choose 先离线体验一下 (Try offline) for a guided example. For your own questions, pick a provider, paste the API key you got from that provider, and click 测试并开始 (Test and start). For Ollama, start the local service with a model installed first.
-3. **Ask a question.** For example, paste meeting notes and ask “Group the tasks by owner. Mark missing deadlines as unconfirmed.” You can chat without opening a project.
+- **Windows x64** — Sign in to GitHub, open the [3.1 build run](https://github.com/lizisoft/lizi-harness/actions/runs/52879093452) and download `Lizi-Studio-Windows-…` under **Artifacts**. Unpack it, extract the inner `Lizi-Studio-v3.1.0-windows-x64.zip` and double-click `start-lizi.bat`. The Windows job passed. The macOS packaging job failed.
+- **No artifact?** CI downloads expire after 14 days. [Run from source](#run-from-source) instead. GitHub’s **Download ZIP** contains source only.
 
-![First launch with a provider selector, an empty API key field, and the offline option](docs/screenshots/welcome.png)
-
-> Closing the desktop window hides Lizi to the Windows system tray or macOS menu bar while keeping the background service running. Click the tray icon to reopen the window, or right-click to open in a browser or quit.
-
-## Try a real edit without an API key
-
-Choose the offline demo. Create an empty folder and use Notepad to save a plain text file named `bug.txt` inside it. **Use a separate practice folder.** The demo writes to the file you give it.
-
-```text
-ORDER=1001
-STATUS=BROKEN
-ITEM=Coffee
-```
-
-### 1. Open the practice folder with ＋ and send this message
-
-> Please fix the order status in bug.txt. Change BROKEN to FIXED and leave the other lines alone.
-
-The offline demo follows a built-in example. Keep the file name and status values as shown. Connect a model for other tasks.
-
-### 2. Check the file name before approving
-
-With the default permissions, Lizi shows the file and the text it found. Click 允许本次 (Allow once) to approve this edit alone. If the file looks wrong, choose 拒绝 (Reject).
-
-![Approval card showing bug.txt and the original text STATUS=BROKEN](docs/screenshots/approval.png)
-
-### 3. Check the result and undo it
-
-Reopen the file in Notepad. The second line should now read `STATUS=FIXED`. If Git already tracks the file, click Git 变更 (Git changes) in the top right. Red shows what was removed and green shows what replaced it.
-
-![Only the status line changed. The order number and product stayed the same.](docs/screenshots/diff.png)
-
-To undo the edit, wait for the task to finish and choose **历史恢复 (History) → 恢复历史版本 / 回合 (Restore) → 确认恢复 (Confirm)**. Reopen the file to see `BROKEN` again. A snapshot covers that file edit. It can’t undo arbitrary commands, and Lizi won’t overwrite a file that has changed since the edit.
-
-## How it works
-
-```mermaid
-flowchart TD
-    A[Ask in the local workspace] --> B{Project open?}
-    B -->|No| C[Chat without project file tools]
-    B -->|Yes| D[Find relevant project files]
-    C --> E[Your cloud or local model]
-    D --> E
-    E -->|Answer| F[Review the result in chat]
-    E -->|Proposed edit| G[Ask you first by default]
-    G -->|Allow once| H[Local editor saves a snapshot and edits the file]
-    H --> F
-```
-
-**What stays on your computer?** Lizi stores conversations, attachments, and settings locally. Cloud providers receive your prompts and relevant context, including file excerpts, and may charge for usage. Your API key is stored in a local configuration file. Keep the `.lizi` folder private. External commands and extensions can use your system permissions, so approve only actions you trust.
+Under **连接一个模型**, choose a provider, enter your API key and click **测试并开始**. Select a model if prompted. Connection tests may incur charges.
 
 <details>
-<summary>For developers · CLI, source builds, and architecture</summary>
+<summary>Try an edit and restore without an API key</summary>
 
-Run `.\dist\lizi.exe ui` from the extracted folder. Lizi starts on port 7860 by default, tries another port if needed, and reuses an existing instance for the same workspace.
+1. Choose **先离线体验一下**. In a new practice folder, create `bug.txt` with one line, `STATUS=BROKEN`.
+2. Open the folder with **＋** beside **工作空间**. Keep **每次确认** enabled.
+3. Send `fix bug.txt`, review the diff and click **允许本次**. Check that the file now reads `STATUS=FIXED`.
+4. Preview and restore it under **历史恢复**.
 
-| Command | Purpose |
-| --- | --- |
-| `run "task" --provider mock` | Run an offline example |
-| `sessions` / `replay <session-id>` | List or review conversations |
-| `fork <session-id>` | Branch a conversation |
-| `rewind <session-id> <checkpoint-id>` | Restore a file snapshot |
-
-The CLI uses the current directory by default. Use `--workspace` to choose another folder and `run --help` to see options.
-
-To build from source on Windows, install Rust, a matching C toolchain, Python 3.11 or newer and Node.js, quit Lizi, and run `.\scripts\build-release.ps1` from the repository root. It checks, tests, builds and packages the app. Inno Setup 6 is required for the installer. The ZIP works without the installer. See the [nine Rust modules and their roles](LIZI.md) (in Chinese).
+The demo writes real files but uses scripted replies. Arbitrary tasks and Word revision require a model.
 
 </details>
+
+## Model setup
+
+Open **设置 → 模型管理** at the bottom left, then **连接真实模型** or **管理模型**. The composer shortcut is **离线体验 → 管理模型**.
+
+| Welcome screen group | Options |
+| --- | --- |
+| Mainland China | DeepSeek, Alibaba Cloud Model Studio (Qwen), Volcengine Ark (Doubao), SiliconFlow, Moonshot AI (Kimi), Zhipu AI (GLM) |
+| International | OpenAI, Claude, Gemini, OpenRouter |
+| Custom / local | OpenAI-compatible endpoint, local Ollama |
+
+- **Custom** — For OpenAI Chat Completions gateways such as New API, choose **自定义兼容接口**. Enter your key and Base URL, e.g. `https://gateway.example.com/team/v1`, without `/chat/completions`. Click **测试并开始**, select a model and confirm. Enter its ID manually if discovery fails.
+- **Local** — Connect to an existing Ollama service, normally `http://127.0.0.1:11434/v1`. Supply your own model.
+- **Other formats** — The connection editor supports OpenAI Responses and the native Claude API. File edits require a tool-capable model. [API guide](docs/models-v2.md)
+
+## Two tasks to try
+
+### Revise a contract, weekly report or proposal
+
+Open **Word 改稿**, or drop a `.docx` into the composer and choose **按要求改稿**. No project folder is required.
+
+> Update clause 4 and the schedule table to March 15, 2027. Preserve the price and penalty rate. Ask about conflicting dates.
+
+After authorization, Lizi reads back the candidate and runs a separate model review. Inspect the diff and registered protections, then download, continue editing or undo. Undo leaves downloaded files alone. **Reimport the latest file after manual edits.**
+
+Use unencrypted `.docx` files up to 16 MiB. Long documents may need splitting. Fields, tracked changes and complex tables can block edits. Check wording, unregistered constraints and pagination yourself. [Document limits](docs/office.md)
+
+### Fix a project and check the result
+
+Open a folder with **＋** beside **工作空间** and give a concrete acceptance criterion.
+
+> Fix the cart total after the last item is removed. Keep the payment API intact. Add and run a regression test, then list anything unverified.
+
+Check **交付与验收** after approving changes. A file check alone cannot prove a feature works. Dependencies, approvals and budgets can limit completion. [Verification and recovery](docs/autonomy.md)
+
+<details>
+<summary>Example delivery report from the 3.0 interface</summary>
+
+The price file was verified, but the task still needs an end-to-end check.
+
+![Price changed from 18 to 24. The file check passed while overall acceptance remains open.](docs/screenshots/delivery-30.png)
+
+</details>
+
+## Safety and privacy
+
+- Keep `.lizi/` private. It can contain API keys, conversations, attachments and file snapshots. On portable Windows builds, it sits in the extracted folder.
+- Cloud providers receive task context. Word revision may send the entire body and table text over multiple calls. Redact sensitive data and verify custom gateways.
+- Keep per-action approval on and maintain backups. Snapshots cannot undo external requests or background process side effects.
+
+## Run from source
+
+Install Git, stable Rust with Cargo and a C/C++ toolchain. Run these commands and open the printed local URL (default port `7860`).
+
+```sh
+git clone https://github.com/lizisoft/lizi-harness.git
+cd lizi-harness
+cargo run --locked -p lizi-cli --bin lizi -- ui
+```
+
+Build the CLI and desktop launcher in Cargo’s release directory (normally `target/release/`).
+
+```sh
+cargo build --locked --release -p lizi-cli --bins
+```
+
+CLI `run` defaults to a simulated model. Set `LIZI_PROVIDER`, `LIZI_MODEL` and `LIZI_API_KEY` for real use. For compatible gateways, use provider `openai` and set `LIZI_API_BASE`. Try direct mode in a read-only task.
+
+```sh
+cargo run --locked -p lizi-cli --bin lizi -- run --autonomy direct --mode plan "Find the project entry point and explain the evidence"
+```
+
+Building a portable package also requires Node.js and Python 3.11+. See the [developer guide](LIZI.md).
+
+<details>
+<summary>Version history</summary>
+
+- **1.x** — Project edits, approvals, diffs and file snapshots.
+- **2.x** — More workbench tools, multi-step tasks and direct mode.
+- **3.0** — Delivery evidence and recovery after interruptions.
+- **3.1** — Word paragraph and table revisions, more providers and custom connections.
+
+See [Releases](https://github.com/lizisoft/lizi-harness/releases) for published packages.
+
+</details>
+
+[MIT License](LICENSE) · [Developer guide](LIZI.md) · [Knowledge base](docs/library.md) · [Extensions](docs/extensions.md) · [Evaluations](docs/evals.md)
