@@ -15,7 +15,7 @@
 
 ## Quick start
 
-This guide covers [3.1.0 on `main`](Cargo.toml). The `v1.1.0+win.1` [release](https://github.com/lizisoft/lizi-harness/releases) predates Word revision.
+This guide covers [3.1.0 on `main`](Cargo.toml). To try these features, use the Windows build below or run from source.
 
 - **Windows x64** — Sign in to GitHub, open the [3.1 build run](https://github.com/lizisoft/lizi-harness/actions/runs/52879093452) and download `Lizi-Studio-Windows-…` under **Artifacts**. Unpack it, extract the inner `Lizi-Studio-v3.1.0-windows-x64.zip` and double-click `start-lizi.bat`. The Windows job passed. The macOS packaging job failed.
 - **No artifact?** CI downloads expire after 14 days. [Run from source](#run-from-source) instead. GitHub’s **Download ZIP** contains source only.
@@ -68,15 +68,6 @@ Open a folder with **＋** beside **工作空间** and give a concrete acceptanc
 
 Check **交付与验收** after approving changes. A file check alone cannot prove a feature works. Dependencies, approvals and budgets can limit completion. [Verification and recovery](docs/autonomy.md)
 
-<details>
-<summary>Example delivery report from the 3.0 interface</summary>
-
-The price file was verified, but the task still needs an end-to-end check.
-
-![Price changed from 18 to 24. The file check passed while overall acceptance remains open.](docs/screenshots/delivery-30.png)
-
-</details>
-
 ## Safety and privacy
 
 - Keep `.lizi/` private. It can contain API keys, conversations, attachments and file snapshots. On portable Windows builds, it sits in the extracted folder.
@@ -106,17 +97,5 @@ cargo run --locked -p lizi-cli --bin lizi -- run --autonomy direct --mode plan "
 ```
 
 Building a portable package also requires Node.js and Python 3.11+. See the [developer guide](LIZI.md).
-
-<details>
-<summary>Version history</summary>
-
-- **1.x** — Project edits, approvals, diffs and file snapshots.
-- **2.x** — More workbench tools, multi-step tasks and direct mode.
-- **3.0** — Delivery evidence and recovery after interruptions.
-- **3.1** — Word paragraph and table revisions, more providers and custom connections.
-
-See [Releases](https://github.com/lizisoft/lizi-harness/releases) for published packages.
-
-</details>
 
 [MIT License](LICENSE) · [Developer guide](LIZI.md) · [Knowledge base](docs/library.md) · [Extensions](docs/extensions.md) · [Evaluations](docs/evals.md)

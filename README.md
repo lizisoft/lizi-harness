@@ -15,7 +15,7 @@
 
 ## 快速上手
 
-本页介绍 [`main` 的 3.1.0 源码](Cargo.toml)。[GitHub Releases](https://github.com/lizisoft/lizi-harness/releases) 中的 `v1.1.0+win.1` 是旧版，不包含 3.1 的 Word 改稿。
+本页介绍 [`main` 的 3.1.0 源码](Cargo.toml)。体验本页功能，请使用下方的 3.1 Windows 构建或从源码运行。
 
 - **Windows x64 用户**可登录 GitHub，打开 [3.1 的 Windows 构建记录](https://github.com/lizisoft/lizi-harness/actions/runs/52879093452)，在 **Artifacts** 下载 `Lizi-Studio-Windows-…`。解压附件，再完整解压其中的 `Lizi-Studio-v3.1.0-windows-x64.zip`，双击 `start-lizi.bat`。这次 Windows 构建成功，macOS 打包未通过。附件只保留 14 天。
 - **附件已过期，或想直接运行当前源码**，请按下方的[源码运行与构建](#源码运行与构建)启动。GitHub 的 **Download ZIP** 只包含源码，不能直接双击启动桌面程序。
@@ -70,15 +70,6 @@
 
 先看审批卡，再看「交付与验收」中的文件和检查结果。文件内容通过检查，不代表整个功能已验收。缺少依赖、审批未通过或预算耗尽时，任务可能停在部分完成状态。[了解验收与接续](docs/autonomy.md)
 
-<details>
-<summary>看一份交付单示例（3.0 界面）</summary>
-
-下图中报价文件已核实，但整体验收仍未完成。点「复核与恢复」可再次检查当前文件。
-
-![报价从 18 元改为 24 元，文件检查通过，交付单仍提示尚未整体验收](docs/screenshots/delivery-30.png)
-
-</details>
-
 ## 安全与隐私
 
 - **数据留在哪里？** 工作台在本机运行。工作区的 `.lizi/` 可能包含服务商密钥、会话、附件和文件快照。Windows 便携版把它放在解压目录下。不要把配置过的整个文件夹转发给别人。
@@ -108,17 +99,5 @@ cargo run --locked -p lizi-cli --bin lizi -- run --autonomy direct --mode plan "
 ```
 
 生成便携包另需 Node.js 和 Python 3.11+，详见[开发指南](LIZI.md)。
-
-<details>
-<summary>版本沿革</summary>
-
-- **1.x**　项目文件修改、审批、差异和快照恢复。
-- **2.x**　扩展工作台工具、复杂任务处理和强模型直驱。
-- **3.0**　汇总交付证据，支持中断后的检查与接续。
-- **3.1**　支持 Word 正文与表格改稿，补齐国内模型和自定义连接入口。
-
-以上是源码演进记录，已发布的安装包以 [Releases](https://github.com/lizisoft/lizi-harness/releases) 为准。
-
-</details>
 
 [MIT License](LICENSE) · [开发指南](LIZI.md) · [知识库](docs/library.md) · [扩展工具](docs/extensions.md) · [评测说明](docs/evals.md)
